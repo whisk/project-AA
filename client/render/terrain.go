@@ -69,55 +69,58 @@ void main() {
     vec3 N = normalize(fragNormal);
     vec3 L = normalize(sunDir);
 
-    if (waterMask > 0.05) {
-        // Stylized top-down water with depth shading and shallow shoreline rim
-        float depth = clamp(waterMask, 0.0, 1.0);
-        vec3 shallowCol = albedo * 1.15;
-        vec3 deepCol = albedo * 0.48;
-        vec3 waterCol = mix(shallowCol, deepCol, depth);
-        float foam = smoothstep(0.24, 0.05, depth);
-        waterCol = mix(waterCol, vec3(0.76, 0.90, 0.98), foam * 0.50);
-        waterCol *= mix(0.68, 1.0, shadow);
-        finalColor = vec4(clamp(waterCol, 0.0, 1.0), 1.0);
-        return;
-    }
-
     float h = fragWorldPos.y;
+    float relH = max(0.0, h - waterLevel);
 
-    // 1. Height bands: clear terrace elevation steps readable from straight above
-    float bandIdx = floor(max(0.0, h - waterLevel) / max(1.0, heightBandInterval));
-    float bandT = clamp(bandIdx * 0.18, 0.0, 0.58);
-    vec3 col = mix(albedo, highTint, bandT);
-    // Slight step-brightness boost per terrace so higher plateaus clearly sit above lower ground
-    col *= (0.90 + clamp(bandIdx * 0.075, 0.0, 0.25));
+    // 1. Height bands: smooth elevation ramp with subtle terrace contrast aligned to relH
+    float bandPos = relH / max(1.0, heightBandInterval);
+    float bandIdx = floor(bandPos);
+    float bandSmooth = bandIdx + smoothstep(0.82, 1.0, fract(bandPos));
+    float bandT = clamp(bandSmooth * 0.17, 0.0, 0.56);
+    vec3 landCol = mix(albedo, highTint, bandT);
+    landCol *= (0.90 + clamp(bandSmooth * 0.07, 0.0, 0.24));
 
     // 2. Hillshading from NW directional sun + cast shadows
     float ndotl = clamp(dot(N, L), 0.0, 1.0);
     vec3 ambient = vec3(0.48, 0.52, 0.57);
     vec3 sunLight = vec3(0.76, 0.73, 0.65) * (0.20 + 0.80 * ndotl) * mix(0.30, 1.0, shadow);
-    col *= (ambient + sunLight);
+    landCol *= (ambient + sunLight);
 
-    // 3. Anti-aliased contour lines using screen-space derivatives
+    // 3. Anti-aliased contour lines aligned with height bands (using screen-space derivatives)
     float slope = length(N.xz) / max(0.05, N.y);
     if (contourInterval > 0.1) {
-        float cCoord = h / contourInterval;
+        float cCoord = relH / contourInterval;
         float distMinor = abs(fract(cCoord + 0.5) - 0.5) / max(fwidth(cCoord), 0.0001);
-        float minorLine = 1.0 - smoothstep(0.45, 1.25, distMinor);
+        float minorLine = 1.0 - smoothstep(0.45, 1.30, distMinor);
 
-        float mCoord = h / max(1.0, heightBandInterval);
+        float mCoord = relH / max(1.0, heightBandInterval);
         float distMajor = abs(fract(mCoord + 0.5) - 0.5) / max(fwidth(mCoord), 0.0001);
-        float majorLine = 1.0 - smoothstep(0.55, 1.40, distMajor);
+        float majorLine = 1.0 - smoothstep(0.55, 1.45, distMajor);
 
-        float flatMask = 1.0 - smoothstep(0.55, 1.2, slope);
-        col *= 1.0 - minorLine * 0.12 * flatMask;
-        col *= 1.0 - majorLine * 0.20 * flatMask;
+        float flatMask = 1.0 - smoothstep(0.42, 0.75, slope);
+        float dryMask = 1.0 - smoothstep(0.02, 0.14, waterMask);
+        landCol *= 1.0 - minorLine * 0.085 * flatMask * dryMask;
+        landCol *= 1.0 - majorLine * 0.14 * flatMask * dryMask;
     }
 
     // 4. Cliff crest dark outline + darkened base AO band
     float cliffFactor = clamp(1.0 - cliffAO, 0.0, 1.0);
-    col = mix(col, cliffEdgeColor, cliffFactor * 0.75);
+    landCol = mix(landCol, cliffEdgeColor, cliffFactor * 0.75);
 
-    finalColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    // 5. Smooth land-to-water shoreline blend (no hard cutoff hairline)
+    float waterBlend = smoothstep(0.04, 0.20, waterMask);
+    if (waterBlend > 0.001) {
+        float depth = clamp((waterMask - 0.08) / 0.92, 0.0, 1.0);
+        vec3 shallowCol = albedo * 1.08;
+        vec3 deepCol = albedo * 0.48;
+        vec3 waterCol = mix(shallowCol, deepCol, depth);
+        float shoreRipple = smoothstep(0.28, 0.04, depth) * smoothstep(0.0, 0.18, waterBlend);
+        waterCol = mix(waterCol, shallowCol * 1.18, shoreRipple * 0.28);
+        waterCol *= mix(0.68, 1.0, shadow);
+        landCol = mix(landCol, waterCol, waterBlend);
+    }
+
+    finalColor = vec4(clamp(landCol, 0.0, 1.0), 1.0);
 }
 `
 
@@ -141,7 +144,8 @@ type terrainChunk struct {
 type TerrainRenderer struct {
 	ter *terrain.Terrain
 
-	chunks []terrainChunk
+	chunks        []terrainChunk
+	sectorBorders []sectorPolyline
 
 	shader          rl.Shader
 	material        rl.Material
@@ -230,6 +234,7 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 		}
 	}
 	tr.TotalChunks = len(tr.chunks)
+	tr.sectorBorders = buildSectorBorderPolylines(ter)
 	return tr
 }
 
@@ -271,6 +276,9 @@ func (tr *TerrainRenderer) Draw(view sim.View, minX, minY, maxX, maxY, orthoHeig
 		vis++
 	}
 	tr.VisibleChunks = vis
+
+	// Draw thin vector sector border polylines draped over terrain
+	drawSectorBorders(tr.sectorBorders, minX, minY, maxX, maxY)
 
 	// Draw rock formations (flat-shaded tapered low-poly prisms)
 	drawRockFormations(ter, minX, minY, maxX, maxY)
@@ -384,16 +392,34 @@ func buildAlbedoImage(view sim.View) *image.RGBA {
 	sw, sh := ter.SurfCols, ter.SurfRows
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 
+	baseRGB := biome.Colors[biome.BaseSurface]
+	rockRGB, hasRock := biome.Colors["rock"]
+	if !hasRock {
+		rockRGB = baseRGB
+	}
+
 	for y := 0; y < h; y++ {
 		cy := clampInt(y/mapfmt.SurfaceCellSize, 0, sh-1)
 		for x := 0; x < w; x++ {
 			cx := clampInt(x/mapfmt.SurfaceCellSize, 0, sw-1)
 			sDef := ter.SurfaceAt(float64(x), float64(y))
-			rgb, ok := biome.Colors[sDef.Name]
-			if !ok {
-				rgb = biome.Colors[biome.BaseSurface]
+
+			var r, g, b float64
+			// Blend grass/base -> rock smoothly per pixel from continuous slope rather than
+			// snapping to discrete 2x2 surface-grid cells along ramps and cliffs.
+			if sDef.Name == biome.BaseSurface || sDef.Name == "rock" || sDef.Name == "ground" {
+				sl := ter.SlopeAt(float64(x), float64(y))
+				rockT := vec.Smoothstep(gd.Physics.GentleMaxSlope*1.10, gd.Physics.MaxSlope*1.05, sl)
+				r = vec.Lerp(float64(baseRGB[0]), float64(rockRGB[0]), rockT)
+				g = vec.Lerp(float64(baseRGB[1]), float64(rockRGB[1]), rockT)
+				b = vec.Lerp(float64(baseRGB[2]), float64(rockRGB[2]), rockT)
+			} else {
+				rgb, ok := biome.Colors[sDef.Name]
+				if !ok {
+					rgb = baseRGB
+				}
+				r, g, b = float64(rgb[0]), float64(rgb[1]), float64(rgb[2])
 			}
-			r, g, b := float64(rgb[0]), float64(rgb[1]), float64(rgb[2])
 
 			// Subtle deterministic organic grain on land so surfaces feel tactile, not plastic
 			if sDef.Name != "water" && sDef.Name != "lava" {
@@ -403,7 +429,7 @@ func buildAlbedoImage(view sim.View) *image.RGBA {
 				b += grain * 0.8
 			}
 
-			// Z-style sector ownership tint + crisp border lines
+			// Z-style sector ownership tint (borders are drawn separately as thin vector polylines)
 			if len(ter.SectorGrid) == sw*sh {
 				sid := int(ter.SectorGrid[cy*sw+cx])
 				owner := view.SectorOwner(sid)
@@ -415,12 +441,6 @@ func buildAlbedoImage(view sim.View) *image.RGBA {
 					r = vec.Lerp(r, 236, 0.16)
 					g = vec.Lerp(g, 74, 0.16)
 					b = vec.Lerp(b, 70, 0.16)
-				}
-
-				if isSectorEdge(ter.SectorGrid, sw, sh, cx, cy) {
-					r = vec.Lerp(r, 244, 0.42)
-					g = vec.Lerp(g, 242, 0.42)
-					b = vec.Lerp(b, 212, 0.42)
 				}
 			}
 
@@ -463,34 +483,29 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 			h0 := float64(ter.Heights[y*w+x])
 			surf := ter.SurfaceAt(float64(x), float64(y))
 
-			// 1. Cast shadow raymarch toward NW sun
+			// 1. Cast shadow raymarch toward NW sun (0.5-unit bilinear steps avoid dotted trails)
 			baseH := math.Max(h0, ter.WaterLevel)
 			shadowVal := 1.0
-			for d := 1.5; d <= 52.0; d += 1.5 {
+			for d := 0.75; d <= 52.0; d += 0.5 {
 				sx := float64(x) + stepXY.X*d
 				sy := float64(y) + stepXY.Y*d
 				if sx < 0 || sx >= float64(w-1) || sy < 0 || sy >= float64(h-1) {
 					break
 				}
-				shH := float64(ter.Heights[int(sy)*w+int(sx)])
+				shH := ter.HeightAt(sx, sy)
 				rayH := baseH + tanElev*d
-				if shH > rayH+0.30 {
+				if shH > rayH+0.25 {
 					shadowVal = 0.0
 					break
 				}
 			}
 
-			// 2. Cliff crest outline + base AO
+			// 2. Smooth cliff crest outline + base AO (continuous in slope so cliff cheeks taper cleanly)
 			sl := float64(slopes[y*w+x])
-			cliffAO := 1.0
-			if sl > maxSlope {
-				// Darken cliff face and especially the upper crest
-				t := vec.Clamp((sl-maxSlope)/0.7, 0, 1)
-				cliffAO = 1.0 - 0.80*t
-			} else {
-				// Check uphill/downhill neighbors within 3 units for cliff base ambient occlusion
-				nearHigherCliff := false
-				for dy := -3; dy <= 3 && !nearHigherCliff; dy++ {
+			cliffFace := vec.Smoothstep(maxSlope*0.88, maxSlope*1.65, sl)
+			cliffAO := 1.0 - 0.78*cliffFace
+			if cliffFace < 0.6 {
+				for dy := -3; dy <= 3; dy++ {
 					ny := y + dy
 					if ny < 0 || ny >= h {
 						continue
@@ -500,10 +515,12 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 						if nx < 0 || nx >= w {
 							continue
 						}
-						if float64(slopes[ny*w+nx]) > maxSlope && float64(ter.Heights[ny*w+nx]) > h0+1.2 {
+						nsl := float64(slopes[ny*w+nx])
+						if nsl > maxSlope*0.95 && float64(ter.Heights[ny*w+nx]) > h0+1.2 {
+							nStrength := vec.Smoothstep(maxSlope*0.95, maxSlope*1.45, nsl)
 							dist := math.Hypot(float64(dx), float64(dy))
 							if dist <= 3.2 {
-								ao := 0.58 + 0.42*(dist/3.2)
+								ao := 1.0 - 0.38*nStrength*(1.0-dist/3.2)
 								if ao < cliffAO {
 									cliffAO = ao
 								}
@@ -528,27 +545,31 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 		}
 	}
 
-	// Soften cast shadows slightly (1-px box blur on R channel) so shadow edges look crisp, not jagged
-	softShadow := make([]uint8, w*h)
+	// Soften cast shadows (R) and cliff AO (G) with a 1-px box blur so transitions stay smooth
+	softR := make([]uint8, w*h)
+	softG := make([]uint8, w*h)
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
-			sum := 0
-			cnt := 0
+			sumR, sumG, cnt := 0, 0, 0
 			for dy := -1; dy <= 1; dy++ {
 				ny := clampInt(y+dy, 0, h-1)
 				for dx := -1; dx <= 1; dx++ {
 					nx := clampInt(x+dx, 0, w-1)
-					sum += int(img.RGBAAt(nx, ny).R)
+					px := img.RGBAAt(nx, ny)
+					sumR += int(px.R)
+					sumG += int(px.G)
 					cnt++
 				}
 			}
-			softShadow[y*w+x] = uint8(sum / cnt)
+			softR[y*w+x] = uint8(sumR / cnt)
+			softG[y*w+x] = uint8(sumG / cnt)
 		}
 	}
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			c := img.RGBAAt(x, y)
-			c.R = softShadow[y*w+x]
+			c.R = softR[y*w+x]
+			c.G = softG[y*w+x]
 			img.SetRGBA(x, y, c)
 		}
 	}
@@ -598,16 +619,19 @@ func drawRockFormations(ter *terrain.Terrain, minX, minY, maxX, maxY float64) {
 		}
 
 		topCenter := rl.NewVector3(cx, topY+0.6, cz)
+		// Subtle per-stone colour variation so outcrops and scattered stones look natural
+		tint := hashNoise(obs.ID*17, obs.ID*31) * 14.0
+		baseR, baseG, baseB := 118.0+tint, 115.0+tint*0.95, 108.0+tint*0.8
 		for i := 0; i < n; i++ {
 			j := (i + 1) % n
 			// Side quad (two triangles) with flat-shaded directional lighting
 			a, b, c, d := botRing[i], botRing[j], topRing[j], topRing[i]
-			colSide := shadeFlat(a, b, c, sun, 118, 116, 110)
+			colSide := shadeFlat(a, b, c, sun, baseR, baseG, baseB)
 			rl.DrawTriangle3D(a, c, b, colSide)
 			rl.DrawTriangle3D(a, d, c, colSide)
 
 			// Top facet
-			colTop := shadeFlat(topCenter, topRing[i], topRing[j], sun, 134, 132, 124)
+			colTop := shadeFlat(topCenter, topRing[i], topRing[j], sun, baseR+16, baseG+16, baseB+14)
 			rl.DrawTriangle3D(topCenter, topRing[j], topRing[i], colTop)
 		}
 	}
@@ -688,17 +712,6 @@ func shadeFlat(a, b, c rl.Vector3, sun vec.Vec3, r, g, bl float64) rl.Color {
 
 func rgbToFloat3(c data.RGB) []float32 {
 	return []float32{float32(c[0]) / 255.0, float32(c[1]) / 255.0, float32(c[2]) / 255.0}
-}
-
-func isSectorEdge(grid []int16, sw, sh, cx, cy int) bool {
-	s := grid[cy*sw+cx]
-	if cx+1 < sw && grid[cy*sw+cx+1] != s {
-		return true
-	}
-	if cy+1 < sh && grid[(cy+1)*sw+cx] != s {
-		return true
-	}
-	return false
 }
 
 func hashNoise(x, y int) float64 {

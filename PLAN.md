@@ -10,7 +10,7 @@ The game is built in **phases** (see Phases near the end). Phase 1 is a small pl
  
 What the game is:
 - Z-like gameplay overall: territory control, factories in sectors, fast and aggressive.
-- Larger maps (128x128 to 1024x1024 world units, ~1 m per unit) and much richer terrain than Z: a detailed heightmap with plateaus, hills and cliffs, roads, rough ground, snow, sand, lava, destructible bridges, trees, rocks, boulders, ruins, walls and tank traps.
+- Larger maps (128x128 to 2048x2048 world units, ~1 m per unit; small 128–256 maps are kept for tests and sandbox scenes, while playable matches target 1024–2048) and much richer terrain than Z: a detailed heightmap with plateaus, hills and cliffs, roads, rough ground, snow, sand, lava, destructible bridges, trees, rocks, boulders, ruins, walls and tank traps.
 - Maps from a coarse sketch: hand-drawn, procedurally generated, or converted from existing RTS maps, refined into detailed terrain.
 - Diverse units that vary greatly in size, from a buggy up to a super-heavy tank.
 - Defensive structures.
@@ -92,7 +92,7 @@ data/files/         units.json, weapons.json, surfaces.json, obstacles.json, phy
 - When a package grows past about 3k lines or picks up a second responsibility, split it and note why in `DESIGN-NOTES.md`.
 ## Terrain
  
-- **Variable map size:** any width and height from 128 to 1024 units (1 unit is roughly 1 m), non-square allowed. Everything that depends on map size (heightmap, grids, fog, minimap, camera bounds, sector count) is derived from the map. Nothing assumes a fixed size.
+- **Variable map size:** any width and height from 128 to 2048 units (1 unit is roughly 1 m), non-square allowed. Small sizes (128–256) are used for unit tests and sandbox scenes; playable match maps target 1024–2048. Everything that depends on map size (heightmap, grids, fog, minimap, camera bounds, sector count) is derived from the map. Nothing assumes a fixed size.
 - **Continuous heightmap** as the source of truth: 1 sample per unit, stored as `float32`, height range about 0-60 units. Height is bilinearly interpolated, and the normal comes from the gradient. There are no fixed levels. Plateaus, terraces, hills, valleys and gentle or steep slopes all come from the heightmap itself.
 - **Slope classes** come from the gradient, with thresholds in `physics.json`:
   - **gentle:** full speed
@@ -113,14 +113,14 @@ data/files/         units.json, weapons.json, surfaces.json, obstacles.json, phy
   - Engineers rebuild a segment, drawing flow (cost per segment in `economy.json`).
   - Bridge width decides which size classes can cross: narrow (5.5 units, S/M only) and wide (14 units, all classes up to XL), enforced both physically and as an explicit size-class filter on bridge cells.
 - **Occluder raster:** a grid at 2-unit cells storing solid occluder height (terrain height plus rock formations, ruins and walls) separately from tree-canopy height (`+6` to `+14` units). Line-of-sight checks (fog, targeting) march over this raster: solid occluders block rays immediately, while canopy cells accumulate forest traversal distance so units inside or at a forest edge can see out without treating adjacent trees as solid walls. Updated locally when an obstacle is destroyed or a tree falls.
-- **Passability:** for pathfinding, a navigation grid at 2-unit cells with a **clearance map**: for each cell, the distance from the cell centre to the boundary of the nearest impassable cell or obstacle (cliff slope, water, lava, static obstacles, destroyed bridge segments), rather than centre-to-centre distance. A size class can use a cell only if the clearance is at least its radius. Trees count as passable for L/XL (they crush them) and as a high-cost blocker for S/M. The grid also maintains **connected-component IDs per size class** so unreachable goals fail or snap to the nearest reachable cell in `O(1)`, and pathfinding uses a **deterministic FIFO per-tick search budget** (ordered by unit ID) so burst repathing on 1024x1024 maps stays within the tick budget. Clearance and components are rebuilt locally when the terrain changes (a bridge falls or is rebuilt, trees are flattened, an obstacle is destroyed, a building appears), and affected units repath.
+- **Passability:** for pathfinding, a navigation grid at 2-unit cells with a **clearance map**: for each cell, the distance from the cell centre to the boundary of the nearest impassable cell or obstacle (cliff slope, water, lava, static obstacles, destroyed bridge segments), rather than centre-to-centre distance. A size class can use a cell only if the clearance is at least its radius. Trees count as passable for L/XL (they crush them) and as a high-cost blocker for S/M. The grid also maintains **connected-component IDs per size class** so unreachable goals fail or snap to the nearest reachable cell in `O(1)`, and pathfinding uses a **deterministic FIFO per-tick search budget** (ordered by unit ID) so burst repathing on 1024x1024–2048x2048 maps stays within the tick budget. Clearance and components are rebuilt locally when the terrain changes (a bridge falls or is rebuilt, trees are flattened, an obstacle is destroyed, a building appears), and affected units repath.
 - **Rendering, and how height reads from straight above.** Vertical cliff faces are invisible from directly overhead, so height has to come from other cues:
   - **Height bands:** subtle colour bands every N units of height (like contour bands), plus thin contour lines at a configurable interval.
   - **Hillshading:** a low directional light from the north-west lights up slopes and hills.
   - **Cliff edges:** a dark outline along the top of every cliff-class slope, plus a darkened band (fake ambient occlusion) at its base.
   - **Cast shadows:** a shadow texture precomputed at load by marching the heightmap toward the light, updated locally when terrain changes.
   - Surface colours and textures per biome. Water and lava planes (lava emissive).
-  - **Terrain mesh in chunks** (e.g. 64x64 units) with frustum culling and a coarser level of detail when zoomed out, since a 1024x1024 map has a million height samples.
+  - **Terrain mesh in chunks** (e.g. 64x64 units) with frustum culling and coarser levels of detail when zoomed out, since a 2048x2048 map has four million height samples.
 - Sector ownership is shown as a team-colour tint on the terrain, Z-style, with border lines.
 ## Obstacles
  
@@ -347,7 +347,7 @@ The same inputs, parameters, seed and generator version always produce the same 
 - `surfaces.png`: indexed surface layer
 - `map.json`: size, biome, seed, parameters, generator version, source and licence (for imported maps), obstacles, trees, bridges, sectors, flags, HQs, factories, abandoned vehicles
 ### Coarse sketch format
-A plain text file, easy to write by hand and easy for an LLM to produce from a screenshot or a description. One sketch cell covers 8-32 units (set per sketch).
+A plain text file, easy to write by hand and easy for an LLM to produce from a screenshot or a description. One sketch cell covers 8-64 units (set per sketch).
  
 ```
 size 512x384
@@ -393,7 +393,7 @@ Seeded and symmetric. It generates the layout at sketch resolution, where layout
 3. ramps that connect every plateau holding a sector; at least one XL route between the HQs, and some routes deliberately S/M-only
 4. HQs on defensible plateaus, then flags, factories and a road network between them
 5. obstacle zones from moisture and slope noise, with tank traps at chokepoints near homes and factories
-Parameters (presets small, medium, large, huge, e.g. 256x256, 512x384, 768x768, 1024x1024): size, biome, symmetry, terrace count, roughness, water and rivers, lava, forest coverage, obstacle densities, sector, factory, bridge and abandoned-vehicle counts. The generated sketch can be saved and hand-edited before refining.
+Parameters (playable presets medium, large, huge, e.g. 1024x1024, 1536x1024, 2048x2048; tiny/small 128–256 reserved for tests and sandbox): size, biome, symmetry, terrace count, roughness, water and rivers, lava, forest coverage, obstacle densities, sector, factory, bridge and abandoned-vehicle counts. The generated sketch can be saved and hand-edited before refining.
  
 ### Importing existing RTS maps
 - **From a heightmap** (Warzone 2100 via its maptools JSON export, BAR/Spring map archives, any grayscale PNG):
@@ -485,7 +485,7 @@ The smallest version that still feels like this game: territory, flow economy an
  
 **Phase 1 simplifications to the full spec:**
 - **Terrain:** the continuous heightmap and variable map sizes from the start. The sketch format and a first refiner (steps 1-4 and 8-9: levels, warped cliffs, ramps, detail noise, water, markers, sectors, validation). Surfaces: ground, rock and water only. Obstacles: rock formations only.
-- **Maps:** two hand-made sketches written by the agent: a main map of about 256 x 256 units with about 10 sectors (2 home, 4 with factories, 4 plain), mirrored, plus a tiny 128 x 128 test map to prove variable sizes.
+- **Maps:** a main playable hand-made sketch of 1024 x 1024 units with about 10 sectors (2 home, 4 with factories, 4 plain), mirrored, plus small 128 x 128 / 256 x 256 maps kept only for automated tests and sandbox scenes.
 - **Units:** light, medium and heavy tank only, all unlocked from the start. Gun turret only.
 - **Turrets:** no engineers yet. A "Build turret" button on the top bar puts a placement ghost in any owned sector (outside the flag no-build radius and away from nearby enemies). The turret builds in place from 10% HP up to full HP as flow is invested, firing only once complete, with the same limit of 3 friendly defences per sector.
 - **Targeting:** nearest visible enemy in range with a clear line of fire. No overkill avoidance, no stances.
@@ -496,12 +496,12 @@ The smallest version that still feels like this game: territory, flow economy an
 **Milestones:**
 1. **Foundations:** `vec`, `mapfmt`, the sketch format and the first refiner, `mapgen refine` and `mapgen preview`, terrain rendering with all the height cues (chunked mesh), top-down camera, picking, mouse and trackpad input.
 2. **Physics core and sandbox:** the backend spike in `cmd/physbench` (stop for the user's choice), the `phys.Physics` interface, the vertical layer, meshes for the three tanks, sandbox spawning and blasts, drive and turning, gravity, slopes, ledges and falling, landing damage, sinking in water, body collisions with mass, render interpolation, screenshot mode.
-3. **Orders and movement:** a minimal `client/ui` toolkit, selection and the selection strip, the basic controls, clearance map and connected components per size class, budgeted A*, group movement steered through physics, repathing.
+3. **Orders and movement:** a minimal `client/ui` toolkit, selection and the selection strip, the basic controls, clearance map and connected components per size class, hierarchical pathfinding (HPA*) with a budgeted A* queue behind `path.Pathfinder` (to keep 1024x1024–2048x2048 maps within the 5 ms tick budget), group movement steered through physics, repathing.
 4. **Weapons:** turret aiming, direct-fire projectiles against terrain, rock formations and bodies, line of fire, the high-ground bonus, blasts with knockback, friendly fire, wrecks, nearest-target auto-targeting, basic cosmetic effects (debris, flying turrets, smoke, muzzle flash).
 5. **Sectors, economy, factories, turrets:** flags and capture, the flow economy with proportional slowdown, factory popup and queues, rally points, top bar, turret placement, the phase 1 map.
 6. **Basic AI and a full match:** the scripted baseline AI, HQ win, simple minimap, headless AI-vs-AI, determinism tests. **Then stop, and play it for a while.**
 ### Phase 2: terrain variety, maps and units (~30-50 h)
-- **Maps:** the full refiner (roads, all surfaces, all obstacle zones, bridges), the procedural layout (`mapgen generate` with presets), importers (`mapgen import --to sketch|base`), `mapgen coarsen`, and a full-size default map of 512 x 384 with about 20 sectors. Hierarchical pathfinding (e.g. HPA*) behind `path.Pathfinder` once maps above 512 units make grid A* too slow.
+- **Maps:** the full refiner (roads, all surfaces, all obstacle zones, bridges), the procedural layout (`mapgen generate` with presets up to 2048x2048), importers (`mapgen import --to sketch|base`), `mapgen coarsen`, and a full-size default map of 1536 x 1536 or 2048 x 1536 with about 20 sectors.
 - **Surfaces:** roads, mud, sand, snow (low friction), rubble, lava, biomes.
 - **Obstacles:** trees (blocking, cover, crushing, falling, vision), boulders, ruins and buildings, walls and fences, tank traps.
 - **Destructible bridges** (rebuilding comes in phase 3).
@@ -546,7 +546,7 @@ Commit at the end of every milestone, with `go vet` and `go test ./...` passing 
   - Water cells end up below the surrounding ground.
   - Cliff borders aren't axis-aligned staircases (check the traced cliff polylines for non-grid angles).
   - Validation reports an unreachable flag with its sketch-cell coordinates.
-- **Variable sizes:** the 128 x 128 test map and a generated-from-sketch 1024 x 1024 map both load, render at 60 fps at default zoom, and run a sandbox scene.
+- **Variable sizes:** a 128 x 128 test/sandbox map and a generated-from-sketch 2048 x 2048 map both load, render at 60 fps at default zoom, and run a sandbox scene.
 - `go build ./cmd/rts` produces a working binary on macOS with only Go and the Xcode Command Line Tools installed.
 ### Phase 2
 - A full match on the full-size map finishes with a winner in roughly 15-25 minutes, well before the `-ticks 72000` max-tick timeout for the headless run.
