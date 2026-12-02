@@ -1,0 +1,8 @@
+/rts
+/mapgen
+/physbench
+/tourney
+*.png
+!data/files/maps/*/height.png
+!data/files/maps/*/surfaces.png
+.DS_Store

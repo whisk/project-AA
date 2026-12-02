@@ -1,0 +1,86 @@
+{
+  "highGroundRangeBonusPerUnit": 0.015,
+  "highGroundRangeBonusCap": 0.30,
+  "facingArmor": {
+    "front": 1.0,
+    "side": 1.25,
+    "rear": 1.5
+  },
+  "weapons": {
+    "buggy_mg": {
+      "kind": "ballistic",
+      "range": 18,
+      "damage": 6,
+      "reloadSec": 0.3,
+      "shellSpeed": 55,
+      "blastRadius": 0.5,
+      "blastImpulse": 4
+    },
+    "light_cannon": {
+      "kind": "ballistic",
+      "range": 22,
+      "damage": 10,
+      "reloadSec": 0.6,
+      "shellSpeed": 48,
+      "blastRadius": 1.2,
+      "blastImpulse": 18
+    },
+    "medium_cannon": {
+      "kind": "ballistic",
+      "range": 26,
+      "damage": 35,
+      "reloadSec": 1.5,
+      "shellSpeed": 44,
+      "blastRadius": 2.0,
+      "blastImpulse": 55
+    },
+    "howitzer": {
+      "kind": "artillery",
+      "range": 60,
+      "minRange": 15,
+      "damage": 70,
+      "reloadSec": 4.0,
+      "shellSpeed": 28,
+      "highArc": true,
+      "blastRadius": 4.0,
+      "blastImpulse": 140
+    },
+    "heavy_cannon_tank": {
+      "kind": "ballistic",
+      "range": 30,
+      "damage": 90,
+      "reloadSec": 3.0,
+      "shellSpeed": 42,
+      "blastRadius": 3.0,
+      "blastImpulse": 160
+    },
+    "super_heavy_twin": {
+      "kind": "ballistic",
+      "range": 34,
+      "damage": 150,
+      "salvo": 2,
+      "reloadSec": 3.0,
+      "shellSpeed": 40,
+      "blastRadius": 4.5,
+      "blastImpulse": 280
+    },
+    "turret_gun": {
+      "kind": "ballistic",
+      "range": 30,
+      "damage": 30,
+      "reloadSec": 1.2,
+      "shellSpeed": 50,
+      "blastRadius": 1.8,
+      "blastImpulse": 45
+    },
+    "static_heavy_cannon": {
+      "kind": "ballistic",
+      "range": 42,
+      "damage": 120,
+      "reloadSec": 3.5,
+      "shellSpeed": 46,
+      "blastRadius": 3.5,
+      "blastImpulse": 200
+    }
+  }
+}

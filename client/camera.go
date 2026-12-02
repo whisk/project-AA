@@ -1,0 +1,156 @@
+package client
+
+import (
+	"math"
+
+	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/sim/terrain"
+	"github.com/whisk/project-aa/vec"
+)
+
+// Camera manages the north-up top-down orthographic camera and world picking.
+type Camera struct {
+	X, Y        float64 // look-at point in sim world units (X east, Y south)
+	OrthoHeight float64 // visible world height in units (smaller = zoomed in)
+	PitchDeg    float64 // 90 = straight down; 75..90 supported
+	MinZoom     float64
+	MaxZoom     float64
+	MapW, MapH  float64
+}
+
+// NewCamera constructs a camera centred on the map at a sensible default zoom.
+func NewCamera(mapW, mapH int, pitchDeg float64) *Camera {
+	if pitchDeg < 45 || pitchDeg > 90 {
+		pitchDeg = 90
+	}
+	fw, fh := float64(mapW), float64(mapH)
+	// Default zoom shows ~180-220 world units vertically (or whole map if smaller than 200).
+	defaultZoom := math.Min(math.Max(fw, fh), 210.0)
+	if fh < defaultZoom {
+		defaultZoom = fh * 1.05
+	}
+	maxZoom := math.Max(fw, fh) * 1.15
+	if maxZoom < 140 {
+		maxZoom = 140
+	}
+	return &Camera{
+		X:           fw * 0.5,
+		Y:           fh * 0.5,
+		OrthoHeight: defaultZoom,
+		PitchDeg:    pitchDeg,
+		MinZoom:     36.0,
+		MaxZoom:     maxZoom,
+		MapW:        fw,
+		MapH:        fh,
+	}
+}
+
+// Clamp keeps camera target inside map bounds and zoom within [MinZoom, MaxZoom].
+func (c *Camera) Clamp() {
+	c.OrthoHeight = vec.Clamp(c.OrthoHeight, c.MinZoom, c.MaxZoom)
+	c.X = vec.Clamp(c.X, 0, c.MapW)
+	c.Y = vec.Clamp(c.Y, 0, c.MapH)
+}
+
+// Pan shifts the camera target in world units.
+func (c *Camera) Pan(dx, dy float64) {
+	c.X += dx
+	c.Y += dy
+	c.Clamp()
+}
+
+// ZoomAt scales the orthographic view around the normalized viewport point (nx, ny) in [0,1]x[0,1].
+func (c *Camera) ZoomAt(factor, nx, ny, aspect float64) {
+	oldH := c.OrthoHeight
+	oldW := oldH * aspect
+	newH := vec.Clamp(oldH*factor, c.MinZoom, c.MaxZoom)
+	newW := newH * aspect
+
+	// Keep the world point under (nx, ny) stationary as zoom changes.
+	c.X += (nx - 0.5) * (oldW - newW)
+	c.Y += (ny - 0.5) * (oldH - newH)
+	c.OrthoHeight = newH
+	c.Clamp()
+}
+
+// RaylibCamera returns the raylib Camera3D (mapping sim X->X, Z->Y up, Y->Z south).
+func (c *Camera) RaylibCamera() rl.Camera3D {
+	const camDist = 300.0
+	pitchRad := c.PitchDeg * math.Pi / 180.0
+	elev := camDist * math.Sin(pitchRad)
+	southOffset := camDist * math.Cos(pitchRad)
+
+	return rl.Camera3D{
+		Position:   rl.NewVector3(float32(c.X), float32(elev), float32(c.Y+southOffset)),
+		Target:     rl.NewVector3(float32(c.X), 0, float32(c.Y)),
+		Up:         rl.NewVector3(0, 0, -1), // North (-Z / -sim.Y) is always screen up
+		Fovy:       float32(c.OrthoHeight),
+		Projection: rl.CameraOrthographic,
+	}
+}
+
+// VisibleBounds returns the approximate world AABB [minX, minY, maxX, maxY] visible on screen
+// with a safety margin for height parallax and frustum culling.
+func (c *Camera) VisibleBounds(aspect float64) (minX, minY, maxX, maxY float64) {
+	halfH := c.OrthoHeight * 0.5
+	halfW := halfH * aspect
+	margin := 24.0
+	if c.PitchDeg < 89.5 {
+		margin += 64.0 / math.Max(0.2, math.Tan(c.PitchDeg*math.Pi/180.0))
+	}
+	return c.X - halfW - margin, c.Y - halfH - margin, c.X + halfW + margin, c.Y + halfH + margin
+}
+
+// ScreenToFramebuffer converts logical screen coordinates to Retina framebuffer coordinates.
+func ScreenToFramebuffer(mouseX, mouseY, scaleX, scaleY float64) (fbX, fbY float64) {
+	if scaleX <= 0 {
+		scaleX = 1
+	}
+	if scaleY <= 0 {
+		scaleY = 1
+	}
+	return mouseX * scaleX, mouseY * scaleY
+}
+
+// PickTerrain maps a framebuffer pixel (fbX, fbY) within a framebuffer of size (fbW, fbH)
+// to a world point on the terrain.
+// At 90 degrees pitch it unprojects directly; for tilted pitches it ray-marches the heightmap.
+func (c *Camera) PickTerrain(fbX, fbY, fbW, fbH float64, ter *terrain.Terrain) (vec.Vec3, bool) {
+	if fbW <= 0 || fbH <= 0 || ter == nil {
+		return vec.Vec3{}, false
+	}
+	nx := fbX / fbW
+	ny := fbY / fbH
+	aspect := fbW / fbH
+
+	viewW := c.OrthoHeight * aspect
+	viewH := c.OrthoHeight
+
+	// Offset from camera centre in camera-right (+X) and camera-down (+Y) plane.
+	offRight := (nx - 0.5) * viewW
+	offDown := (ny - 0.5) * viewH
+
+	if math.Abs(c.PitchDeg-90.0) < 0.05 {
+		wx := c.X + offRight
+		wy := c.Y + offDown
+		if wx < 0 || wx > float64(ter.Width) || wy < 0 || wy > float64(ter.Height) {
+			return vec.Vec3{}, false
+		}
+		return vec.V3(wx, wy, ter.HeightAt(wx, wy)), true
+	}
+
+	// General orthographic ray for pitch < 90 degrees in sim Z-up coordinates.
+	const camDist = 300.0
+	pitchRad := c.PitchDeg * math.Pi / 180.0
+	sinP, cosP := math.Sin(pitchRad), math.Cos(pitchRad)
+
+	// Camera forward (unit) points north (-Y) and down (-Z)
+	forward := vec.V3(0, -cosP, -sinP)
+	right := vec.V3(1, 0, 0)
+	// Screen-down vector orthogonal to forward and right
+	screenDown := vec.V3(0, sinP, -cosP)
+
+	camCenter := vec.V3(c.X, c.Y+camDist*cosP, camDist*sinP)
+	origin := camCenter.Add(right.Scale(offRight)).Add(screenDown.Scale(offDown))
+	return ter.Raycast(origin, forward, camDist*2.5)
+}

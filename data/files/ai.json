@@ -1,0 +1,15 @@
+{
+  "basic": {
+    "attackArmyValue": 2000,
+    "decisionIntervalSec": 1.0
+  },
+  "strong": {
+    "reactionDelayTicks": 8,
+    "apmCap": 150,
+    "strategyIntervalSec": 5.0,
+    "operationsIntervalSec": 1.0,
+    "tacticsIntervalTicks": 3,
+    "analysisIntervalSec": 0.5,
+    "beliefFadeSec": 30.0
+  }
+}

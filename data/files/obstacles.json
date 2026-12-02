@@ -1,0 +1,75 @@
+{
+  "obstacles": {
+    "rock": {
+      "height": 8.0,
+      "destructible": false,
+      "hp": 0,
+      "dynamic": false,
+      "blocksVision": true,
+      "blocksShells": true,
+      "crushClasses": [],
+      "pushClasses": []
+    },
+    "boulder": {
+      "height": 4.0,
+      "destructible": false,
+      "hp": 0,
+      "dynamic": true,
+      "mass": 90.0,
+      "blocksVision": false,
+      "blocksShells": true,
+      "crushClasses": [],
+      "pushClasses": ["L", "XL"]
+    },
+    "ruin": {
+      "height": 7.0,
+      "destructible": true,
+      "hp": 600,
+      "dynamic": false,
+      "blocksVision": true,
+      "blocksShells": true,
+      "crushClasses": [],
+      "pushClasses": []
+    },
+    "fence": {
+      "height": 1.2,
+      "destructible": true,
+      "hp": 60,
+      "dynamic": false,
+      "blocksVision": false,
+      "blocksShells": false,
+      "crushClasses": ["L", "XL"],
+      "pushClasses": []
+    },
+    "wall": {
+      "height": 4.5,
+      "destructible": true,
+      "hp": 450,
+      "dynamic": false,
+      "blocksVision": true,
+      "blocksShells": true,
+      "crushClasses": ["XL"],
+      "pushClasses": []
+    },
+    "tank_trap": {
+      "height": 1.4,
+      "destructible": true,
+      "hp": 250,
+      "dynamic": false,
+      "blocksVision": false,
+      "blocksShells": false,
+      "crushClasses": [],
+      "pushClasses": []
+    },
+    "tree": {
+      "height": 10.0,
+      "destructible": true,
+      "hp": 40,
+      "dynamic": false,
+      "blocksVision": true,
+      "blocksShells": true,
+      "crushClasses": ["L", "XL"],
+      "pushClasses": []
+    }
+  }
+}

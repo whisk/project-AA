@@ -1,0 +1,51 @@
+# Phase 1 Main Map: 256x256, 10 sectors (2 home, 4 factory, 4 plain), mirror-x
+# Authored left half: 8 cols x 16 rows (cell 16 -> full 16x16 cells = 256x256 units)
+size 256x256
+cell 16
+biome temperate
+symmetry mirror-x
+
+heights
+  22222211
+  22222211
+  22222211
+  22111111
+  22111222
+  22111222
+  22211222
+  22211111
+  22211111
+  22111000
+  22111000
+  11111000
+  11111111
+  11111111
+  11111100
+  11111100
+
+features
+  .......~
+  ...../..
+  ........
+  ..//....
+  ..../...
+  ..../...
+  .../....
+  .../....
+  .../....
+  ..../...
+  ..../..~
+  .......r
+  ..r....~
+  ........
+  ...../..
+  .......~
+
+markers
+  hq 1,7
+  flag 2,1
+  factory 4,1
+  flag 6,5
+  flag 6,9
+  flag 2,13
+  factory 4,13
