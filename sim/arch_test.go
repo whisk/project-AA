@@ -76,10 +76,11 @@ func TestArchitectureImports(t *testing.T) {
 				}
 			}
 
-			// physics library isolation
-			isPhysLib := strings.Contains(path, "gox2d") ||
-				strings.Contains(path, "box2d") ||
-				strings.Contains(path, "jakecoffman/cp")
+			// third-party physics library isolation: nothing outside sim/phys/<backend> may import one
+			isPhysLib := !strings.HasPrefix(path, "github.com/whisk/project-aa/sim/phys/") &&
+				(strings.Contains(path, "gox2d") ||
+					strings.Contains(path, "box2d") ||
+					strings.Contains(path, "jakecoffman/cp"))
 			if isPhysLib && !strings.HasPrefix(rel, "sim/phys/") {
 				t.Errorf("physics library imported outside sim/phys/<backend> in %s: %q", rel, path)
 			}

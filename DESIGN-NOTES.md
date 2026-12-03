@@ -31,3 +31,37 @@
 - **Secondary shader texture binding:** The precomputed shadow/cliff-AO/water cue texture is bound via `material.GetMap(rl.MapSpecular).Texture` (`uniform sampler2D texture1`) rather than `rl.SetMaterialTexture` (which triggers Go's strict cgo pointer check on nested struct pointers in `raylib-go v0.63.0`).
 - **Sector grid storage:** Stored inside `map.json` as compact run-length encoding (`sectorGridRle`) rather than adding a fourth file to the map package, keeping the exact 3-file package spec while ensuring identical sector boundaries across `mapgen` and `sim/terrain`.
 - **Phase 1 maps & scale:** Updated `PLAN.md` to support up to `2048x2048` (keeping `128–256` maps for tests/sandbox and `1024–2048` for playable matches, with HPA* pulled into Milestone 3). Refined `phase1_main`, `phase1_tiny`, and `phase1_huge` with rolling hills/dells, natural stone clusters, harmonic elliptic ramps (isotropic Red-Black SOR + rim feathering centred on exact cliff boundaries), continuous per-pixel slope-rock blending, and thin vector sector-border polylines (`client/render/sectors.go`).
+
+---
+
+## Phase 1 — Milestone 2 (Part A): Physics Backend Spike (`cmd/physbench`)
+
+ Evaluated two pure-Go 2D physics libraries behind the `sim/phys.Backend` interface + our custom 2.5D vertical layer (`sim/phys/phys.go`):
+1. **`box2d`** (`github.com/neguse/gox2d` — pure-Go Box2D v3.1.1 port, `float32` internals, MIT). Chosen over `oliverbestmann/box2d-go` to avoid pulling in `modernc.org/libc` (`ccgo`).
+2. **`chipmunk`** (`github.com/jakecoffman/cp/v2` v2.4.0 — pure-Go Chipmunk2D port, native `float64` internals, MIT).
+
+Both adapters run with `CGO_ENABLED=0` inside `sim/...` and expose zero backend types outside `sim/phys/<backend>`. Tanks and wrecks use **oriented box hulls** (`ShapeBox`) so off-centre collisions and blasts impart realistic yaw spin.
+
+### Benchmark & Determinism Results (Apple Silicon, 2000 ticks/run, 2 substeps/tick = 4000 solver steps)
+
+- **Sequential determinism:** 3 independent 2000-tick runs per scene -> **100% identical SHA-256 `StateHash()`** on all 6 scenes for **both** backends.
+- **Parallel goroutine safety & determinism:** 8 concurrent goroutines stepping independent `chokepoint` and `bench400` worlds simultaneously for 2000 ticks -> **100% identical SHA-256 `StateHash()`** matching sequential runs on **both** backends.
+  - *Implementation catch:* `gox2d` stores worlds in a package-global `var worlds [128]World` without synchronization; `sim/phys/box2d` serializes `CreateWorld`/`DestroyWorld` with a mutex (stepping distinct world slots concurrently is race-free, up to 128 simultaneous worlds). `cp/v2` allocates `*cp.Space` on the Go heap with per-space `shapeIDCounter` (unlimited simultaneous worlds, GC-managed); `sim/phys/chipmunk` serializes `NewBody` with a mutex because `cp/v2` increments a non-atomic debug `bodyCur` counter.
+
+| Scene | Bodies | `box2d` mean / p95 / max (ms/tick) | `chipmunk` mean / p95 / max (ms/tick) | Notes |
+|---|---:|---|---|---|
+| `push` | 22 | `0.074` / `0.088` / `0.492` | `0.070` / `0.103` / `0.267` | 2 heavies shoving through 20 light tanks (`0.00` overlap on both) |
+| `blast` | 22 | `0.040` / `0.046` / `0.203` | `0.027` / `0.032` / `0.163` | Airborne inner ring flies cleanly over outer ring |
+| `cliff` | 10 | `0.038` / `0.044` / `0.222` | `0.037` / `0.044` / `0.147` | Upper tanks launch/fall off cliff; lower tanks blocked |
+| `wrecks` | 11 | `0.054` / `0.067` / `0.271` | `0.042` / `0.051` / `0.211` | Heavies clear 6 wrecks blocking a canyon ramp |
+| `chokepoint` | **300** | **`1.920`** / **`2.232`** / `19.31` (`ovlp 0.02`) | `2.172` / `2.745` / **`3.139`** (`ovlp 0.00`) | 150 vs 150 piled into narrow pass: 0 NaNs/explosions on both |
+| `bench400` | **300 + 100 wrecks** | **`2.337`** / **`2.803`** / **`3.296`** | `3.007` / `4.412` / `25.88` | Full terrain + cliffs + rocks + blasts every 200 ticks (budget < 5–6 ms) |
+
+### Expressiveness & Feel Comparison
+- **One-way cliffs & airborne pass-over:** Clean and concise in both (~25 lines). `box2d` uses `World_SetPreSolveCallback` (requires `EnablePreSolveEvents: true` on dynamic `ShapeDef`s); `chipmunk` uses typed `NewCollisionHandler(collTypeBody, collTypeCliff)` / `(collTypeBody, collTypeBody)` `PreSolveFunc`s.
+- **Visual feel:** Remarkably close across all 4 scenes (`push`, `blast`, `cliff`, `wrecks`). `box2d`'s Soft Step solver feels slightly heavier/damped when shoving dense packs; `chipmunk`'s impulse solver has slightly crisper zero-overlap separation in tight 300-unit chokepoints and slightly faster small-world step times (`0.027–0.042 ms`, nice for Phase 5 `NewRegionWorld` lookahead).
+
+### Recommendation
+- **Primary recommendation: `box2d` (`neguse/gox2d`) as default**, **while keeping `chipmunk` (`jakecoffman/cp/v2`) wired behind `-phys chipmunk`**.
+  - *Why `box2d` default:* ~22% faster mean step time and tighter p95 (`2.34 ms` / `2.80 ms` vs `3.01 ms` / `4.41 ms`) on the 400-body full-map benchmark, leaving more headroom in the 5–6 ms sim tick budget for pathfinding and AI on `1024x1024`–`2048x2048` maps, plus built-in speculative CCD.
+  - *Why keep `chipmunk` adapter too:* It is only ~260 lines of pure Go with zero external transitive deps, uses native `float64` end-to-end with unlimited GC-managed worlds (no 128-world global pool limit), and has zero overlap in 300-body chokepoints — making it a valuable cross-check and fallback if 128+ concurrent lookahead worlds or `2048x2048` `float64` precision ever matter.
