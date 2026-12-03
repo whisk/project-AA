@@ -65,3 +65,23 @@ Both adapters run with `CGO_ENABLED=0` inside `sim/...` and expose zero backend 
 - **Primary recommendation: `box2d` (`neguse/gox2d`) as default**, **while keeping `chipmunk` (`jakecoffman/cp/v2`) wired behind `-phys chipmunk`**.
   - *Why `box2d` default:* ~22% faster mean step time and tighter p95 (`2.34 ms` / `2.80 ms` vs `3.01 ms` / `4.41 ms`) on the 400-body full-map benchmark, leaving more headroom in the 5–6 ms sim tick budget for pathfinding and AI on `1024x1024`–`2048x2048` maps, plus built-in speculative CCD.
   - *Why keep `chipmunk` adapter too:* It is only ~260 lines of pure Go with zero external transitive deps, uses native `float64` end-to-end with unlimited GC-managed worlds (no 128-world global pool limit), and has zero overlap in 300-body chokepoints — making it a valuable cross-check and fallback if 128+ concurrent lookahead worlds or `2048x2048` `float64` precision ever matter.
+
+
+---
+
+## Phase 1 — Milestone 2 (Part B): `sim.World`, Real-Time Shadows, Interpolation & Sandbox
+
+### Implemented
+- **Authoritative `sim.World` (`sim/world.go`, `sim/sandbox.go`, `sim/view.go`):**
+  - Runs deterministically at 30 Hz (`2` physics substeps/tick) using `box2d` by default (`-phys chipmunk` supported), own SplitMix64 seeded PRNG, strictly ascending `UnitID` slice order, and SHA-256 `StateHash()`.
+  - All mutations (including sandbox unit spawning, blasts, and clear) route through `sim.Command` applied deterministically at tick start.
+  - **Weight, friction & 5-part progressive breakup:** Rebalanced tank masses (`light_tank` 18, `medium_tank` 38, `heavy_tank` 95, `super_heavy_tank` 380) and gravity (`30 u/s²`), and added anisotropic Coulomb dry ground friction + touchdown impact damping in `sim/phys/phys.go` so sliding tanks/wrecks bite into the ground and stop crisply instead of drifting indefinitely. Every tank is explicitly composed of 5 modular parts (`MaskHull`, `MaskTrackLeft`, `MaskTrackRight`, `MaskTurret`, `MaskGun`), each rendered as an independent cached GPU `rl.Mesh`. Destruction breaks tanks down progressively across 3 tiers: **Tier 1** (persistent scorched wreck hull + detached tumbling turret + detached track/gun) → **Tier 2** (persistent medium hull/turret/track chunks) → **Tier 3** (small non-blocking scrap shards that alone gradually shrink & disappear).
+  - **60+ fps render interpolation:** every `UnitSnapshot` carries `PrevPos/PrevZ/PrevAngle/PrevTurretAngle` snapshotted before each tick, interpolated with wrap-safe shortest-arc angles in `client/app.go`.
+- **Unified GPU `rl.Mesh` & Real-Time Orthographic Shadow Map (`client/render/meshbuilder.go`, `shadow.go`, `shaders.go`, `units.go`, `terrain.go`):**
+  - Replaced immediate-mode `DrawTriangle3D`/`DrawCube` unit/rock/building rendering with cached GPU VBO meshes (`MeshBuilder`, cgo-safe `runtime.Pinner`) rendered with a shared GLSL `#version 330` lit + shadowed shader.
+  - Added a `2048×2048` texel-snapped directional depth FBO (`ShadowMap`) rendering closed solid casters (`tanks`, `wrecks`, `rocks`, `HQs`, `factories`, `flags`) with front-face culling (`GL_FRONT`) and 4-tap bilinear PCF filtering.
+  - Terrain chunks are excluded from the dynamic depth map (static terrain self-shadowing comes cleanly from `cueTex.r`, with 3D cliff shadow ceiling height stored in `cueTex.a` so grounded units darken inside cliff shadows while airborne tanks brighten above them). This eliminates both grazing-slope shadow acne and rock/HQ Peter Panning while cutting shadow-pass triangles ~90%.
+  - Tight main-camera orthographic clip planes (`rl.SetClipPlanes(5.0, 260.0)`) eliminate depth-buffer Z-fighting on tilted tank decks/turrets.
+- **Interactive Sandbox & `2048×2048` Support (`cmd/rts/main.go`, `mapfmt/`, `terrain.go`):**
+  - `./rts -sandbox` supports free-play spawning (`1–3` Light/Medium/Heavy, `Shift` opposite team, `T` toggle team, `X` blast at cursor, `Space/P` pause, `.` single-step, `C` clear, `R` reset) plus `-scene push|blast|cliff|wrecks|water` and `-screenshot out.png -ticks N`.
+  - Extended `mapfmt` limits to `2048×2048` (cell sizes `8..64`) and added chunked terrain `LOD 2` (`4`-unit step for strategic zoom `> 720`).

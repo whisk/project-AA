@@ -48,6 +48,7 @@ type BodySpec struct {
 	MaxAccel    float64 // max drive acceleration (u/s^2)
 	TurnRate    float64 // max turn rate (rad/s)
 	Wheeled     bool
+	NonBlocking bool // tiny Tier-3 scrap shards do not collide with living vehicles
 }
 
 // BodyState2D is the horizontal kinematic state owned by the 2D physics backend.
@@ -279,6 +280,25 @@ func (w *World) ClearDrive(id BodyID) {
 	}
 }
 
+// SetBodyMotion updates the 3D velocity and airborne state of an existing body (e.g. preserving
+// momentum when a living tank converts into a tumbling wreck).
+func (w *World) SetBodyMotion(id BodyID, vel vec.Vec2, angVel, vz float64, airborne bool) {
+	b, ok := w.bodies[id]
+	if !ok || b.Spec.Static {
+		return
+	}
+	b.Vel = vel
+	b.AngVel = angVel
+	b.VZ = vz
+	b.Airborne = airborne
+	w.backend.SetState2D(id, BodyState2D{
+		Pos:    b.Pos,
+		Vel:    vel,
+		Angle:  b.Angle,
+		AngVel: angVel,
+	})
+}
+
 // Body returns a read-only copy of a body's state.
 func (w *World) Body(id BodyID) (BodyState, bool) {
 	b, ok := w.bodies[id]
@@ -322,6 +342,9 @@ func (w *World) AllowBodyBody(idA, idB BodyID) bool {
 	a, okA := w.bodies[idA]
 	b, okB := w.bodies[idB]
 	if !okA || !okB {
+		return false
+	}
+	if a.Spec.NonBlocking || b.Spec.NonBlocking {
 		return false
 	}
 	topA := a.Z + a.Spec.BodyHeight
@@ -474,10 +497,10 @@ func (w *World) stepSub(dt float64) {
 		fric := math.Max(0.05, surf.Friction)
 		w.backend.SetFriction(id, fric*b.Spec.Friction)
 		if b.HasDrive {
-			w.backend.SetDamping(id, 0.9*fric, 3.5)
+			w.backend.SetDamping(id, 0.35*fric, 2.2)
 		} else {
-			// Idle units or wrecks settle realistically under ground friction
-			w.backend.SetDamping(id, 2.8*fric, 4.5)
+			// Modest viscous damping paired with real Coulomb dry ground friction below
+			w.backend.SetDamping(id, 0.55*fric, 2.6)
 		}
 
 		// Stage 2: Downhill component of gravity as 2D force: -m * g * grad / sqrt(1 + |grad|^2)
@@ -490,6 +513,48 @@ func (w *World) stepSub(dt float64) {
 			}
 			fSlope := grad.Scale(-b.Spec.Mass * grav * slopeScale / denom)
 			w.backend.ApplyForce(id, fSlope)
+		}
+
+		// Stage 2b: Simple anisotropic dry ground friction for grounded non-driving bodies.
+		// Intact tracked/wheeled vehicles roll much more freely along their heading (forward/back)
+		// than sideways across their treads/tires; dead wrecks and metal debris scrape isotropically.
+		if !b.HasDrive && slope <= maxSlope*1.05 {
+			fwd := vec.FromAngle(b.Angle)
+			lat := fwd.Perp()
+			vFwd := b.Vel.Dot(fwd)
+			vLat := b.Vel.Dot(lat)
+
+			var muFwd, muLat, angMu float64
+			if b.Spec.Friction >= 0.90 {
+				// Dead wrecks and detached metal chunks scrape heavily in every direction
+				muFwd = 1.10 * fric
+				muLat = 1.25 * fric
+				angMu = 1.25 * fric
+			} else if b.Spec.Wheeled {
+				// Wheeled vehicles roll fairly easily along wheel axis, resist sideways skidding strongly
+				muFwd = 0.28 * fric
+				muLat = 1.55 * fric
+				angMu = 0.95 * fric
+			} else {
+				// Tracked tanks roll along treads much easier than sliding broadside
+				muFwd = 0.42 * fric
+				muLat = 1.75 * fric
+				angMu = 1.05 * fric
+			}
+
+			maxDecelFwd := muFwd * grav
+			maxDecelLat := muLat * grav
+
+			accFwd := vec.Clamp(-vFwd/dt, -maxDecelFwd, maxDecelFwd)
+			accLat := vec.Clamp(-vLat/dt, -maxDecelLat, maxDecelLat)
+			fricForce := fwd.Scale(b.Spec.Mass * accFwd).Add(lat.Scale(b.Spec.Mass * accLat))
+			w.backend.ApplyForce(id, fricForce)
+
+			// Rotational Coulomb ground friction stops spinning hulls/debris crisply
+			maxAngDecel := 9.5 * angMu
+			angAcc := vec.Clamp(-b.AngVel/dt, -maxAngDecel, maxAngDecel)
+			inertia := 0.5 * b.Spec.Mass * b.Spec.Radius * b.Spec.Radius
+			w.backend.ApplyTorque(id, inertia*angAcc)
 		}
 
 		// Stage 1: Drive force & steering torque (grounded non-sinking units only)
@@ -577,6 +642,15 @@ func (w *World) stepSub(dt float64) {
 					b.Z = groundZ
 					b.VZ = 0
 					b.Airborne = false
+					// Heavy ground touchdown absorbs part of horizontal skid & spin immediately
+					if impact > 2.5 {
+						damp := vec.Clamp(1.0-impact*0.024, 0.48, 0.85)
+						b.Vel = b.Vel.Scale(damp)
+						b.AngVel *= 0.62
+						w.backend.SetState2D(id, BodyState2D{
+							Pos: b.Pos, Vel: b.Vel, Angle: b.Angle, AngVel: b.AngVel,
+						})
+					}
 					if impact > 6.0 {
 						w.landings = append(w.landings, LandingEvent{ID: id, ImpactSpeed: impact})
 					}

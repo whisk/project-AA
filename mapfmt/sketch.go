@@ -39,9 +39,9 @@ type SketchMarker struct {
 
 // Sketch is the coarse editable map description format.
 type Sketch struct {
-	Width       int // world units (128..1024)
-	Height      int // world units (128..1024)
-	CellSize    int // world units per sketch cell (8..32)
+	Width       int // world units (128..2048)
+	Height      int // world units (128..2048)
+	CellSize    int // world units per sketch cell (8..64)
 	Biome       string
 	Symmetry    Symmetry
 	LevelHeight float64 // optional override; 0 means default from physics.json
@@ -215,11 +215,11 @@ func parseMarkerLine(trimmed string, lineNum int) (SketchMarker, error) {
 }
 
 func (s *Sketch) validateAndPopulate(heightLines, featureLines []string) error {
-	if s.Width < 128 || s.Width > 1024 || s.Height < 128 || s.Height > 1024 {
-		return fmt.Errorf("map size %dx%d out of range [128..1024]", s.Width, s.Height)
+	if s.Width < 128 || s.Width > 2048 || s.Height < 128 || s.Height > 2048 {
+		return fmt.Errorf("map size %dx%d out of range [128..2048]", s.Width, s.Height)
 	}
-	if s.CellSize < 8 || s.CellSize > 32 {
-		return fmt.Errorf("cell size %d out of range [8..32]", s.CellSize)
+	if s.CellSize < 8 || s.CellSize > 64 {
+		return fmt.Errorf("cell size %d out of range [8..64]", s.CellSize)
 	}
 	if s.Width%s.CellSize != 0 || s.Height%s.CellSize != 0 {
 		return fmt.Errorf("map size %dx%d must be divisible by cell size %d", s.Width, s.Height, s.CellSize)

@@ -279,8 +279,8 @@ func ReadPackageFS(fsys fs.FS, dir string) (*MapPackage, error) {
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		return nil, fmt.Errorf("parse map.json: %w", err)
 	}
-	if meta.Width < 128 || meta.Width > 1024 || meta.Height < 128 || meta.Height > 1024 {
-		return nil, fmt.Errorf("map size %dx%d out of range [128..1024]", meta.Width, meta.Height)
+	if meta.Width < 128 || meta.Width > 2048 || meta.Height < 128 || meta.Height > 2048 {
+		return nil, fmt.Errorf("map size %dx%d out of range [128..2048]", meta.Width, meta.Height)
 	}
 	if meta.MaxHeight <= 0 {
 		meta.MaxHeight = DefaultMaxHeight

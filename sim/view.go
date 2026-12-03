@@ -6,7 +6,7 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-// CommandKind identifies a player or AI command applied at the start of a tick.
+// CommandKind identifies a player, AI, or sandbox command applied at the start of a tick.
 type CommandKind uint8
 
 const (
@@ -20,6 +20,10 @@ const (
 	CmdDequeueUnit
 	CmdSetRally
 	CmdBuildDefence
+	// Sandbox commands (still routed through Command so determinism and replay stay intact)
+	CmdSandboxSpawn
+	CmdSandboxBlast
+	CmdSandboxClear
 )
 
 // Command is the sole interface for mutating simulation state.
@@ -29,8 +33,56 @@ type Command struct {
 	Kind    CommandKind
 	UnitIDs []uint32
 	Target  vec.Vec2
-	Arg     string
+	Arg     string  // unit type key for CmdSandboxSpawn / CmdQueueUnit / CmdBuildDefence
+	Value   float64 // optional scalar (e.g. initial heading or blast scale)
 	Queue   bool
+}
+
+// UnitSnapshot is a read-only view of one living vehicle, wreck, detached part, or scrap shard,
+// carrying both previous-tick and current-tick poses so the client interpolates smoothly at 60+ fps.
+type UnitSnapshot struct {
+	ID              uint32
+	TypeKey         string
+	Team            int // 0 = player 0 (blue), 1 = player 1 (red), -1 = neutral/wreck
+	Wreck           bool
+	PartKind        PartKind
+	Parts           PartMask // attached sub-parts (Hull, TrackLeft, TrackRight, Turret, Gun)
+	BreakTier       uint8    // 0 = intact vehicle, 1 = major wreck/part, 2 = medium chunk, 3 = small fading scrap
+	HP              float64
+	MaxHP           float64
+	Radius          float64
+	Pos             vec.Vec2
+	PrevPos         vec.Vec2
+	Z               float64
+	PrevZ           float64
+	Angle           float64
+	PrevAngle       float64
+	TurretAngle     float64
+	PrevTurretAngle float64
+	Pitch           float64
+	PrevPitch       float64
+	Roll            float64
+	PrevRoll        float64
+	SuspZ           float64 // vertical hull+turret bounce on suspension springs (tracks stay grounded)
+	PrevSuspZ       float64
+	SuspPitch       float64 // hull+turret suspension pitch rock (radians)
+	PrevSuspPitch   float64
+	SuspRoll        float64 // hull+turret suspension roll rock (radians)
+	PrevSuspRoll    float64
+	Scale           float64 // 1.0 normally; fades 1.0 -> 0.0 for Tier-3 scrap before removal
+	PrevScale       float64
+	VZ              float64
+	Airborne        bool
+	Sinking         bool
+	SinkProgress    float64 // 0..1 while submerged
+}
+
+// BlastEvent describes a recent explosion for short-lived visual flash/shockwave effects.
+type BlastEvent struct {
+	Tick   int64
+	Pos    vec.Vec2
+	Z      float64
+	Radius float64
 }
 
 // View is the read-only interface exposed by sim to the client renderer and UI.
@@ -39,10 +91,13 @@ type View interface {
 	Terrain() *terrain.Terrain
 	GameData() *data.GameData
 	SectorOwner(sectorID int) int // -1 neutral, 0 player 0, 1 player 1
+	Units() []UnitSnapshot
+	RecentBlasts() []BlastEvent
+	BackendName() string
 }
 
-// StaticView is a minimal read-only View backed by a loaded Terrain (used in Milestone 1
-// before the full World simulation loop is wired in Milestone 2).
+// StaticView is a minimal read-only View backed by a loaded Terrain (used when viewing
+// static maps without a running World).
 type StaticView struct {
 	terrain *terrain.Terrain
 	gd      *data.GameData
@@ -71,3 +126,6 @@ func (v *StaticView) SectorOwner(sectorID int) int {
 	}
 	return v.owners[sectorID]
 }
+func (v *StaticView) Units() []UnitSnapshot      { return nil }
+func (v *StaticView) RecentBlasts() []BlastEvent { return nil }
+func (v *StaticView) BackendName() string        { return "none" }

@@ -1,7 +1,7 @@
 {
   "tickRate": 30,
   "substeps": 2,
-  "gravity": 25.0,
+  "gravity": 30.0,
   "gentleMaxSlope": 0.30,
   "maxSlope": 0.65,
   "stepHeight": 1.2,

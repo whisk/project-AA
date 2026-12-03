@@ -191,7 +191,8 @@ type terrainChunk struct {
 	minX, minY float64
 	maxX, maxY float64
 	lod0       meshBuf // 1-unit step
-	lod1       meshBuf // 2-unit step (when zoomed out)
+	lod1       meshBuf // 2-unit step (zoomed out)
+	lod2       meshBuf // 4-unit step (full-map strategic zoom on 1024-2048 maps)
 }
 
 // TerrainRenderer renders the chunked 3D heightmap terrain with all height cues,
@@ -343,6 +344,7 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 				maxY: float64(y1),
 				lod0: buildChunkMesh(ter, cx, cy, x1, y1, 1),
 				lod1: buildChunkMesh(ter, cx, cy, x1, y1, 2),
+				lod2: buildChunkMesh(ter, cx, cy, x1, y1, 4),
 			}
 			tr.chunks = append(tr.chunks, ch)
 		}
@@ -363,6 +365,7 @@ func (tr *TerrainRenderer) Unload() {
 	for i := range tr.chunks {
 		tr.chunks[i].lod0.unload()
 		tr.chunks[i].lod1.unload()
+		tr.chunks[i].lod2.unload()
 	}
 	tr.chunks = nil
 	if tr.rockMesh.VertexCount > 0 {
@@ -454,12 +457,13 @@ func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, 
 		rl.SetShaderValue(tr.propShader, tr.propLocShadowOn, []float32{0.0}, rl.ShaderUniformFloat)
 	}
 
-	useLOD1 := orthoHeight > 320.0
-	if useLOD1 {
-		tr.ActiveLOD = 1
-	} else {
-		tr.ActiveLOD = 0
+	lod := 0
+	if orthoHeight > 720.0 {
+		lod = 2
+	} else if orthoHeight > 320.0 {
+		lod = 1
 	}
+	tr.ActiveLOD = lod
 
 	vis := 0
 	for i := range tr.chunks {
@@ -467,9 +471,12 @@ func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, 
 		if ch.maxX < minX || ch.minX > maxX || ch.maxY < minY || ch.minY > maxY {
 			continue
 		}
-		if useLOD1 {
+		switch lod {
+		case 2:
+			rl.DrawMesh(ch.lod2.mesh, tr.material, ident)
+		case 1:
 			rl.DrawMesh(ch.lod1.mesh, tr.material, ident)
-		} else {
+		default:
 			rl.DrawMesh(ch.lod0.mesh, tr.material, ident)
 		}
 		vis++

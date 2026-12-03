@@ -13,18 +13,25 @@ import (
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/mapgen"
 	"github.com/whisk/project-aa/sim"
+	"github.com/whisk/project-aa/sim/phys"
+	"github.com/whisk/project-aa/sim/phys/box2d"
+	"github.com/whisk/project-aa/sim/phys/chipmunk"
 	"github.com/whisk/project-aa/sim/terrain"
 )
 
 func main() {
-	mapFlag := flag.String("map", "phase1_main", "built-in map name (phase1_main, phase1_tiny) or path to map package dir / sketch .txt")
-	seedFlag := flag.Int64("seed", 42, "seed (used when loading a raw sketch)")
+	mapFlag := flag.String("map", "phase1_main", "built-in map name (phase1_main, phase1_tiny, phase1_huge) or path to map package dir / sketch .txt")
+	seedFlag := flag.Int64("seed", 42, "seed (used for simulation and raw sketches)")
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
 	screenshotFlag := flag.String("screenshot", "", "render one frame to PNG and exit")
+	ticksFlag := flag.Int("ticks", 0, "simulation ticks to step before taking -screenshot")
 	cameraFlag := flag.String("camera", "", "optional camera override x,y,zoom")
 	widthFlag := flag.Int("width", 1280, "window/screenshot width")
 	heightFlag := flag.Int("height", 720, "window/screenshot height")
+	sandboxFlag := flag.Bool("sandbox", false, "run interactive physics sandbox mode (spawn units with 1-3, blasts with X)")
+	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water (implies -sandbox)")
+	physFlag := flag.String("phys", "box2d", "physics backend: box2d | chipmunk")
 	flag.Parse()
 
 	gd, err := data.LoadEmbedded()
@@ -33,24 +40,82 @@ func main() {
 		os.Exit(1)
 	}
 
-	pkg, err := loadMap(*mapFlag, *seedFlag, gd)
+	factory, err := parsePhysBackend(*physFlag)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "load map %q: %v\n", *mapFlag, err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(2)
 	}
 
-	ter := terrain.New(pkg, gd)
-	view := sim.NewStaticView(ter, gd)
+	isSandbox := *sandboxFlag || *sceneFlag != ""
+
+	var view sim.View
+	var world *sim.World
+	var resetFn func() (*sim.World, error)
+	var title string
+	var defaultCam sim.SandboxCamHint
+	var hasDefaultCam bool
+
+	if *sceneFlag != "" {
+		w, hint, err := sim.BuildSandboxScene(*sceneFlag, *seedFlag, gd, factory)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sandbox scene %q: %v\n", *sceneFlag, err)
+			os.Exit(1)
+		}
+		world = w
+		view = w
+		defaultCam = hint
+		hasDefaultCam = true
+		title = fmt.Sprintf("rts-demo — sandbox:%s (%s)", *sceneFlag, w.BackendName())
+		sceneCopy := *sceneFlag
+		seedCopy := *seedFlag
+		resetFn = func() (*sim.World, error) {
+			nw, _, err := sim.BuildSandboxScene(sceneCopy, seedCopy, gd, factory)
+			return nw, err
+		}
+	} else {
+		pkg, err := loadMap(*mapFlag, *seedFlag, gd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load map %q: %v\n", *mapFlag, err)
+			os.Exit(1)
+		}
+		ter := terrain.New(pkg, gd)
+		if isSandbox {
+			world = sim.NewWorld(ter, gd, sim.WorldConfig{Seed: *seedFlag, PhysFactory: factory})
+			view = world
+			title = fmt.Sprintf("rts-demo — sandbox %s (%dx%d, %s)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, world.BackendName())
+			seedCopy := *seedFlag
+			resetFn = func() (*sim.World, error) {
+				return sim.NewWorld(ter, gd, sim.WorldConfig{Seed: seedCopy, PhysFactory: factory}), nil
+			}
+		} else {
+			view = sim.NewStaticView(ter, gd)
+			title = fmt.Sprintf("rts-demo — %s (%dx%d)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height)
+		}
+	}
+	defer func() {
+		if world != nil {
+			world.Destroy()
+		}
+	}()
 
 	cfg := client.AppConfig{
-		Title:          fmt.Sprintf("rts-demo — %s (%dx%d)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height),
-		Width:          int32(*widthFlag),
-		Height:         int32(*heightFlag),
-		InputMode:      parseInputMode(*inputFlag),
-		PitchDeg:       *pitchFlag,
-		ScreenshotPath: *screenshotFlag,
+		Title:           title,
+		Width:           int32(*widthFlag),
+		Height:          int32(*heightFlag),
+		InputMode:       parseInputMode(*inputFlag),
+		PitchDeg:        *pitchFlag,
+		ScreenshotPath:  *screenshotFlag,
+		ScreenshotTicks: *ticksFlag,
+		World:           world,
+		Sandbox:         isSandbox,
+		SceneName:       *sceneFlag,
+		ResetWorld:      resetFn,
 	}
 
+	if hasDefaultCam {
+		cfg.HasCamOverride = true
+		cfg.CamX, cfg.CamY, cfg.CamZoom = defaultCam.X, defaultCam.Y, defaultCam.Zoom
+	}
 	if *cameraFlag != "" {
 		x, y, z, err := parseCamera(*cameraFlag)
 		if err != nil {
@@ -64,6 +129,17 @@ func main() {
 	if err := client.Run(view, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "run client: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func parsePhysBackend(name string) (phys.Factory, error) {
+	switch strings.ToLower(name) {
+	case "", "box2d":
+		return box2d.New, nil
+	case "chipmunk":
+		return chipmunk.New, nil
+	default:
+		return nil, fmt.Errorf("unknown -phys backend %q (expected box2d or chipmunk)", name)
 	}
 }
 
@@ -82,7 +158,7 @@ func loadMap(spec string, seed int64, gd *data.GameData) (*mapfmt.MapPackage, er
 		return mapfmt.ReadPackage(localPkg)
 	}
 
-	// 3. Check embedded built-in maps (phase1_main, phase1_tiny)
+	// 3. Check embedded built-in maps (phase1_main, phase1_tiny, phase1_huge)
 	if pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/"+spec); err == nil {
 		return pkg, nil
 	}

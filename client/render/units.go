@@ -4,11 +4,12 @@ import (
 	"math"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/sim"
 	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
-// UnitKind identifies the visual archetype for GPU-meshed low-poly tank/wreck rendering.
+// UnitKind identifies the chassis archetype for GPU-meshed low-poly tank/wreck rendering.
 type UnitKind uint8
 
 const (
@@ -21,39 +22,78 @@ const (
 	unitKindCount
 )
 
-// UnitRenderItem holds the interpolated 3D state needed to render one tank or wreck.
+type chassisClass uint8
+
+const (
+	chassisLight chassisClass = iota
+	chassisMedium
+	chassisHeavy
+	chassisCount
+)
+
+// UnitRenderItem holds the interpolated 3D state needed to render one assembled multi-part tank,
+// a persistent wreck/detached part, a medium chunk, or a gradually fading small scrap shard.
 type UnitRenderItem struct {
 	Kind        UnitKind
-	Team        int     // 0 = blue, 1 = red, -1 = neutral/wreck
+	Team        int          // 0 = blue, 1 = red, -1 = neutral/wreck
+	PartKind    sim.PartKind // PartAssembled for intact tanks, or specific detached part / chunk / scrap
+	Parts       sim.PartMask // bitmask of attached sub-parts (0 defaults based on Kind)
 	Pos         vec.Vec2
-	Z           float64 // world elevation of hull bottom
-	Angle       float64 // hull heading in radians (0 = +X east, pi/2 = +Y south)
+	Z           float64 // world elevation of bottom
+	Angle       float64 // heading in radians (0 = +X east, pi/2 = +Y south)
 	TurretAngle float64 // world turret heading in radians
+	Pitch       float64 // extra 3D tumble pitch (radians, for flying detached parts/debris)
+	Roll        float64 // extra 3D tumble roll (radians)
+	SuspZ       float64 // vertical bounce of sprung hull+turret relative to grounded tracks
+	SuspPitch   float64 // pitch rock of sprung hull+turret on suspension springs
+	SuspRoll    float64 // roll rock of sprung hull+turret on suspension springs
+	Scale       float64 // visual scale (<=0 treated as 1.0; fades 1.0 -> 0.0 for Tier-3 scrap)
 	Radius      float64
 	VZ          float64 // vertical velocity (used for smooth airborne pitch tilt)
 	Airborne    bool
 }
 
-// UnitRenderer caches GPU-resident low-poly meshes for all unit archetypes and renders them
-// with unified directional lighting and real-time PCF shadows.
-type UnitRenderer struct {
-	hullMeshes   [unitKindCount]rl.Mesh
-	turretMeshes [unitKindCount]rl.Mesh
-	turretOffY   [unitKindCount]float64
+// tankPartMeshes holds modular GPU meshes for one tank chassis class (5 core parts + breakup tiers).
+type tankPartMeshes struct {
+	// 5 modular core tank parts (each independently attachable & detachable!)
+	hullIntact rl.Mesh
+	hullWreck  rl.Mesh
+	track      rl.Mesh // centered at local (0, trackH/2, 0); offset ±trackOff when attached
+	turret     rl.Mesh // centered at local Y=[0..turH]
+	gun        rl.Mesh // centered at local (0, barrelW/2, 0); offset forward+up when attached to turret
 
-	shader              rl.Shader
-	material            rl.Material
-	locLightVP          int32
-	locSunDir           int32
-	locTeamColor        int32
-	locTeamAccent       int32
-	locShadowEnabled    int32
-	locShadowTexelSize  int32
-	locTerrainSize      int32
-	locHasTerrainCue    int32
+	// Tier-2 shattered medium wreckage chunks
+	hullFront    rl.Mesh
+	hullRear     rl.Mesh
+	turretChunk  rl.Mesh
+	trackSegment rl.Mesh
+
+	// Mounting offsets for assembled vehicles
+	trackOffZ  float64
+	turretOffY float64
+	gunOffX    float64
+	gunOffY    float64
 }
 
-// NewUnitRenderer compiles the unified unit/prop lit+shadowed shader and uploads cached GPU meshes.
+// UnitRenderer caches modular GPU-resident low-poly meshes for all tank parts and breakup debris
+// and renders them with unified directional lighting and real-time PCF shadows.
+type UnitRenderer struct {
+	classes    [chassisCount]tankPartMeshes
+	scrapShard [3]rl.Mesh // Tier-3 small jagged scrap shards
+
+	shader             rl.Shader
+	material           rl.Material
+	locLightVP         int32
+	locSunDir          int32
+	locTeamColor       int32
+	locTeamAccent      int32
+	locShadowEnabled   int32
+	locShadowTexelSize int32
+	locTerrainSize     int32
+	locHasTerrainCue   int32
+}
+
+// NewUnitRenderer compiles the unified unit/prop lit+shadowed shader and uploads all modular GPU meshes.
 // sunDir points TOWARD the sun in raylib Y-up coordinates (e.g. (-0.65, 0.52, -0.55)).
 func NewUnitRenderer(sunDir vec.Vec3) *UnitRenderer {
 	ur := &UnitRenderer{}
@@ -74,9 +114,12 @@ func NewUnitRenderer(sunDir vec.Vec3) *UnitRenderer {
 	ur.material = rl.LoadMaterialDefault()
 	ur.material.Shader = ur.shader
 
-	for k := UnitKind(0); k < unitKindCount; k++ {
-		ur.hullMeshes[k], ur.turretMeshes[k], ur.turretOffY[k] = buildTankArchetype(k)
+	for c := chassisClass(0); c < chassisCount; c++ {
+		ur.classes[c] = buildChassisPartMeshes(c)
 	}
+	ur.scrapShard[0] = buildScrapShardMesh(0)
+	ur.scrapShard[1] = buildScrapShardMesh(1)
+	ur.scrapShard[2] = buildScrapShardMesh(2)
 	return ur
 }
 
@@ -97,13 +140,25 @@ func (ur *UnitRenderer) Unload() {
 	if ur == nil {
 		return
 	}
-	for k := UnitKind(0); k < unitKindCount; k++ {
-		if ur.hullMeshes[k].VertexCount > 0 {
-			rl.UnloadMesh(&ur.hullMeshes[k])
+	unloadIfValid := func(m *rl.Mesh) {
+		if m.VertexCount > 0 {
+			rl.UnloadMesh(m)
 		}
-		if ur.turretMeshes[k].VertexCount > 0 {
-			rl.UnloadMesh(&ur.turretMeshes[k])
-		}
+	}
+	for c := chassisClass(0); c < chassisCount; c++ {
+		pm := &ur.classes[c]
+		unloadIfValid(&pm.hullIntact)
+		unloadIfValid(&pm.hullWreck)
+		unloadIfValid(&pm.track)
+		unloadIfValid(&pm.turret)
+		unloadIfValid(&pm.gun)
+		unloadIfValid(&pm.hullFront)
+		unloadIfValid(&pm.hullRear)
+		unloadIfValid(&pm.turretChunk)
+		unloadIfValid(&pm.trackSegment)
+	}
+	for i := range ur.scrapShard {
+		unloadIfValid(&ur.scrapShard[i])
 	}
 	if ur.shader.ID > 0 {
 		rl.UnloadShader(ur.shader)
@@ -111,7 +166,7 @@ func (ur *UnitRenderer) Unload() {
 	}
 }
 
-// DrawShadowPass renders all visible unit hulls and turrets into the active shadow depth FBO.
+// DrawShadowPass renders all visible vehicles, detached parts, chunks, and scrap into the shadow depth FBO.
 func (ur *UnitRenderer) DrawShadowPass(sm *ShadowMap, ter *terrain.Terrain, items []UnitRenderItem, minX, minY, maxX, maxY float64) {
 	if ur == nil || sm == nil || !sm.Valid() {
 		return
@@ -120,25 +175,15 @@ func (ur *UnitRenderer) DrawShadowPass(sm *ShadowMap, ter *terrain.Terrain, item
 	mat := sm.DepthMaterial()
 	for i := range items {
 		it := &items[i]
-		if it.Pos.X+it.Radius*2.5 < minX || it.Pos.X-it.Radius*2.5 > maxX ||
-			it.Pos.Y+it.Radius*2.5 < minY || it.Pos.Y-it.Radius*2.5 > maxY {
+		if !itemVisible(it, minX, minY, maxX, maxY) {
 			continue
 		}
-		if it.Kind >= unitKindCount {
-			continue
-		}
-		hullMat, turMat, hasTur := computeUnitMatrices(ter, it, ur.turretOffY[it.Kind])
-		if ur.hullMeshes[it.Kind].VertexCount > 0 {
-			rl.DrawMesh(ur.hullMeshes[it.Kind], mat, hullMat)
-		}
-		if hasTur && ur.turretMeshes[it.Kind].VertexCount > 0 {
-			rl.DrawMesh(ur.turretMeshes[it.Kind], mat, turMat)
-		}
+		ur.drawItemMeshes(ter, it, mat)
 	}
 	sm.SetSolidCasterCulling(false)
 }
 
-// Draw renders all visible 3D tanks and wrecks with directional lighting and PCF shadow receiving.
+// Draw renders all visible vehicles, detached parts, chunks, and scrap with lighting and shadows.
 func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRenderItem, minX, minY, maxX, maxY float64) {
 	if ur == nil {
 		return
@@ -146,32 +191,160 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 	ur.bindShadowUniforms(sm)
 
 	lastTeam := -999
-	lastWreck := false
+	lastScorched := false
 	for i := range items {
 		it := &items[i]
-		if it.Pos.X+it.Radius*2.5 < minX || it.Pos.X-it.Radius*2.5 > maxX ||
-			it.Pos.Y+it.Radius*2.5 < minY || it.Pos.Y-it.Radius*2.5 > maxY {
+		if !itemVisible(it, minX, minY, maxX, maxY) {
 			continue
 		}
-		if it.Kind >= unitKindCount {
-			continue
-		}
-		isWreck := it.Kind == UnitWreckLight || it.Kind == UnitWreckMedium || it.Kind == UnitWreckHeavy
-		if it.Team != lastTeam || isWreck != lastWreck {
-			hullRGB, accentRGB := unitPalette(it.Team, isWreck)
+		scorched := isItemScorched(it)
+		if it.Team != lastTeam || scorched != lastScorched {
+			hullRGB, accentRGB := unitPalette(it.Team, scorched)
 			rl.SetShaderValue(ur.shader, ur.locTeamColor, hullRGB[:], rl.ShaderUniformVec3)
 			rl.SetShaderValue(ur.shader, ur.locTeamAccent, accentRGB[:], rl.ShaderUniformVec3)
 			lastTeam = it.Team
-			lastWreck = isWreck
+			lastScorched = scorched
+		}
+		ur.drawItemMeshes(ter, it, ur.material)
+	}
+}
+
+func itemVisible(it *UnitRenderItem, minX, minY, maxX, maxY float64) bool {
+	if it.Scale > 0 && it.Scale < 0.02 {
+		return false
+	}
+	pad := math.Max(2.0, it.Radius*2.5)
+	return !(it.Pos.X+pad < minX || it.Pos.X-pad > maxX || it.Pos.Y+pad < minY || it.Pos.Y-pad > maxY)
+}
+
+func isItemScorched(it *UnitRenderItem) bool {
+	if it.PartKind != sim.PartAssembled {
+		return true
+	}
+	return it.Kind == UnitWreckLight || it.Kind == UnitWreckMedium || it.Kind == UnitWreckHeavy
+}
+
+func chassisForKind(kind UnitKind) chassisClass {
+	switch kind {
+	case UnitLightTank, UnitWreckLight:
+		return chassisLight
+	case UnitMediumTank, UnitWreckMedium:
+		return chassisMedium
+	default:
+		return chassisHeavy
+	}
+}
+
+func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem, mat rl.Material) {
+	cls := chassisForKind(it.Kind)
+	pm := &ur.classes[cls]
+
+	scale := it.Scale
+	if scale <= 0 {
+		scale = 1.0
+	}
+
+	// Determine effective partKind and attached PartMask (preserving physbench backward compatibility)
+	partKind := it.PartKind
+	parts := it.Parts
+	if partKind == sim.PartAssembled && parts == 0 {
+		if it.Kind == UnitWreckLight || it.Kind == UnitWreckMedium || it.Kind == UnitWreckHeavy {
+			partKind = sim.PartWreckHull
+			parts = sim.MaskHull | sim.MaskTrackLeft | sim.MaskTrackRight
+		} else {
+			parts = sim.MaskAllTankParts
+		}
+	}
+
+	switch partKind {
+	case sim.PartAssembled, sim.PartWreckHull:
+		origin, fwd, up, right := computeChassisPose(ter, it, cls)
+
+		// Tracks stay planted firmly on the terrain surface (unsprung running gear)
+		if parts.Has(sim.MaskTrackLeft) {
+			lOrig := origin.Sub(right.Scale(pm.trackOffZ))
+			rl.DrawMesh(pm.track, mat, BasisMatrix(lOrig, fwd, up, right))
+		}
+		if parts.Has(sim.MaskTrackRight) {
+			rOrig := origin.Add(right.Scale(pm.trackOffZ))
+			rl.DrawMesh(pm.track, mat, BasisMatrix(rOrig, fwd, up, right))
 		}
 
-		hullMat, turMat, hasTur := computeUnitMatrices(ter, it, ur.turretOffY[it.Kind])
-		if ur.hullMeshes[it.Kind].VertexCount > 0 {
-			rl.DrawMesh(ur.hullMeshes[it.Kind], ur.material, hullMat)
+		// Sprung upper body (Hull + Turret + Gun) bounces & rocks on suspension springs!
+		sOrig := origin
+		sFwd, sUp, sRight := fwd, up, right
+		if partKind == sim.PartAssembled && (it.SuspZ != 0 || it.SuspPitch != 0 || it.SuspRoll != 0) {
+			sOrig = origin.Add(up.Scale(it.SuspZ))
+			sFwd, sUp, sRight = tiltBasis(fwd, up, right, it.SuspPitch, it.SuspRoll)
 		}
-		if hasTur && ur.turretMeshes[it.Kind].VertexCount > 0 {
-			rl.DrawMesh(ur.turretMeshes[it.Kind], ur.material, turMat)
+		hullMat := BasisMatrix(sOrig, sFwd, sUp, sRight)
+
+		if parts.Has(sim.MaskHull) {
+			if partKind == sim.PartWreckHull {
+				rl.DrawMesh(pm.hullWreck, mat, hullMat)
+			} else {
+				rl.DrawMesh(pm.hullIntact, mat, hullMat)
+			}
 		}
+		if parts.Has(sim.MaskTurret) {
+			relTur := it.TurretAngle - it.Angle
+			cosT, sinT := math.Cos(relTur), math.Sin(relTur)
+			tFwd := sFwd.Scale(cosT).Add(sRight.Scale(sinT)).Norm()
+			tRight := sRight.Scale(cosT).Sub(sFwd.Scale(sinT)).Norm()
+			turOrig := sOrig.Add(sUp.Scale(pm.turretOffY))
+			rl.DrawMesh(pm.turret, mat, BasisMatrix(turOrig, tFwd, sUp, tRight))
+			if parts.Has(sim.MaskGun) {
+				gunOrig := turOrig.Add(tFwd.Scale(pm.gunOffX)).Add(sUp.Scale(pm.gunOffY))
+				rl.DrawMesh(pm.gun, mat, BasisMatrix(gunOrig, tFwd, sUp, tRight))
+			}
+		}
+
+	case sim.PartTurret:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		rl.DrawMesh(pm.turret, mat, BasisMatrixScaled(origin, fwd, up, right, scale))
+		if parts.Has(sim.MaskGun) {
+			gunOrig := origin.Add(fwd.Scale(pm.gunOffX * scale)).Add(up.Scale(pm.gunOffY * scale))
+			rl.DrawMesh(pm.gun, mat, BasisMatrixScaled(gunOrig, fwd, up, right, scale))
+		}
+
+	case sim.PartTrackLeft, sim.PartTrackRight:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		rl.DrawMesh(pm.track, mat, BasisMatrixScaled(origin, fwd, up, right, scale))
+
+	case sim.PartGun:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		rl.DrawMesh(pm.gun, mat, BasisMatrixScaled(origin, fwd, up, right, scale))
+
+	case sim.PartHullFront:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		rl.DrawMesh(pm.hullFront, mat, BasisMatrixScaled(origin, fwd, up, right, scale))
+
+	case sim.PartHullRear:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		rl.DrawMesh(pm.hullRear, mat, BasisMatrixScaled(origin, fwd, up, right, scale))
+
+	case sim.PartTurretChunk:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		rl.DrawMesh(pm.turretChunk, mat, BasisMatrixScaled(origin, fwd, up, right, scale))
+
+	case sim.PartTrackSegment:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		rl.DrawMesh(pm.trackSegment, mat, BasisMatrixScaled(origin, fwd, up, right, scale))
+
+	case sim.PartScrapA:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		s := scale * math.Max(0.75, it.Radius*2.2)
+		rl.DrawMesh(ur.scrapShard[0], mat, BasisMatrixScaled(origin, fwd, up, right, s))
+
+	case sim.PartScrapB:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		s := scale * math.Max(0.75, it.Radius*2.2)
+		rl.DrawMesh(ur.scrapShard[1], mat, BasisMatrixScaled(origin, fwd, up, right, s))
+
+	case sim.PartScrapC:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		s := scale * math.Max(0.75, it.Radius*2.2)
+		rl.DrawMesh(ur.scrapShard[2], mat, BasisMatrixScaled(origin, fwd, up, right, s))
 	}
 }
 
@@ -187,10 +360,10 @@ func (ur *UnitRenderer) bindShadowUniforms(sm *ShadowMap) {
 	}
 }
 
-func unitPalette(team int, isWreck bool) (hull [3]float32, accent [3]float32) {
-	if isWreck {
-		return [3]float32{64.0 / 255.0, 60.0 / 255.0, 56.0 / 255.0},
-			[3]float32{88.0 / 255.0, 68.0 / 255.0, 54.0 / 255.0}
+func unitPalette(team int, scorched bool) (hull [3]float32, accent [3]float32) {
+	if scorched {
+		return [3]float32{62.0 / 255.0, 58.0 / 255.0, 54.0 / 255.0},
+			[3]float32{86.0 / 255.0, 68.0 / 255.0, 56.0 / 255.0}
 	}
 	switch team {
 	case 0: // Blue
@@ -205,106 +378,144 @@ func unitPalette(team int, isWreck bool) (hull [3]float32, accent [3]float32) {
 	}
 }
 
-// buildTankArchetype constructs watertight, non-overlapping GPU meshes for a tank hull and turret.
-func buildTankArchetype(kind UnitKind) (hullMesh, turretMesh rl.Mesh, turretOffY float64) {
-	isWreck := kind == UnitWreckLight || kind == UnitWreckMedium || kind == UnitWreckHeavy
-
-	var hullLen, hullW, hullH, trackW, turR, barrelLen, barrelW float64
-	switch kind {
-	case UnitLightTank, UnitWreckLight:
-		hullLen, hullW, hullH = 2.7, 1.9, 0.88
-		trackW = 0.42
-		turR, barrelLen, barrelW = 0.68, 1.85, 0.19
-	case UnitMediumTank, UnitWreckMedium:
-		hullLen, hullW, hullH = 3.7, 2.6, 1.12
-		trackW = 0.56
-		turR, barrelLen, barrelW = 0.96, 2.65, 0.25
-	default: // Heavy
-		hullLen, hullW, hullH = 5.5, 4.1, 1.48
-		trackW = 0.85
-		turR, barrelLen, barrelW = 1.46, 3.85, 0.35
+func chassisDims(cls chassisClass) (hullLen, hullW, hullH, trackW, turR, barrelLen, barrelW float64) {
+	switch cls {
+	case chassisLight:
+		return 2.7, 1.9, 0.88, 0.42, 0.68, 1.85, 0.19
+	case chassisMedium:
+		return 3.7, 2.6, 1.12, 0.56, 0.96, 2.65, 0.25
+	default:
+		return 5.5, 4.1, 1.48, 0.85, 1.46, 3.85, 0.35
 	}
+}
 
-	// Color convention for unitLitFS:
-	//   A=0   -> literal RGB (tracks, gun barrels, dark trim)
-	//   A=160 -> primary teamColor * (R/255)
-	//   A=240 -> bright teamAccent * (R/255)
+// buildChassisPartMeshes constructs separate watertight GPU meshes for each of a tank's 5 parts
+// (hull, track, turret, gun) plus its Tier-2 shattered medium chunks.
+func buildChassisPartMeshes(cls chassisClass) tankPartMeshes {
+	hullLen, hullW, hullH, trackW, turR, barrelLen, barrelW := chassisDims(cls)
+
 	trackCol := rl.NewColor(44, 47, 52, 0)
+	trackTreadCol := rl.NewColor(34, 36, 40, 0)
 	barrelCol := rl.NewColor(48, 52, 58, 0)
+	charredCol := rl.NewColor(32, 30, 28, 0)
 	hullCol := rl.NewColor(255, 255, 255, 160)
 	deckCol := rl.NewColor(232, 232, 232, 240)
 	turretCol := rl.NewColor(255, 255, 255, 240)
 	mantletCol := rl.NewColor(215, 215, 215, 160)
-	if isWreck {
-		trackCol = rl.NewColor(34, 32, 30, 0)
-		deckCol = rl.NewColor(190, 190, 190, 240)
-	}
 
-	var hb MeshBuilder
-	// 1. Left (-Z) and right (+Z) tracks resting on Y=0, flush outside the armored hull
-	trackOff := hullW*0.5 + trackW*0.50
-	trackH := hullH * 0.72
-	hb.AddBox(0, trackH*0.5, -trackOff, hullLen*1.04, trackH, trackW, trackCol)
-	hb.AddBox(0, trackH*0.5, +trackOff, hullLen*1.04, trackH, trackW, trackCol)
+	var pm tankPartMeshes
+	pm.trackOffZ = hullW*0.5 + trackW*0.50
 
-	// 2. Main armored hull body spanning Y = [0.16*hullH .. 0.96*hullH]
+	// 1. Intact Hull (main armored body + raised engine deck)
 	hullBot := hullH * 0.16
 	hullTop := hullH * 0.96
-	hb.AddBox(0, (hullBot+hullTop)*0.5, 0, hullLen, hullTop-hullBot, hullW, hullCol)
-
-	// 3. Raised rear engine deck sitting cleanly on top of hullTop (distinct non-coplanar step)
 	deckH := hullH * 0.18
 	deckTop := hullTop + deckH
+	pm.turretOffY = deckTop
+
+	var hb MeshBuilder
+	hb.AddBox(0, (hullBot+hullTop)*0.5, 0, hullLen, hullTop-hullBot, hullW, hullCol)
 	hb.AddBox(-hullLen*0.10, hullTop+deckH*0.5, 0, hullLen*0.64, deckH, hullW*0.74, deckCol)
+	pm.hullIntact = hb.Upload()
 
-	if isWreck {
-		// Scorched turret-ring crater sitting cleanly atop deckTop
-		capH := 0.16
-		hb.AddBox(0, deckTop+capH*0.5, 0, turR*1.15, capH, turR*1.15, trackCol)
-		return hb.Upload(), rl.Mesh{}, deckTop
-	}
+	// 1b. Scorched Wreck Hull (hull + darkened burnt turret-ring crater)
+	var wb MeshBuilder
+	wb.AddBox(0, (hullBot+hullTop)*0.5, 0, hullLen, hullTop-hullBot, hullW, hullCol)
+	wb.AddBox(-hullLen*0.10, hullTop+deckH*0.5, 0, hullLen*0.64, deckH, hullW*0.74, deckCol)
+	wb.AddBox(0, deckTop+0.08, 0, turR*1.12, 0.16, turR*1.12, charredCol)
+	pm.hullWreck = wb.Upload()
 
-	// 4. Separate Turret + Gun Barrel mesh anchored at local Y=0 (= world deckTop)
-	var tb MeshBuilder
+	// 2. Single Track Assembly (reused for TrackLeft, TrackRight, and detached PartTrackLeft/Right)
+	trackH := hullH * 0.72
+	var trb MeshBuilder
+	trb.AddBox(0, trackH*0.5, 0, hullLen*1.04, trackH, trackW, trackCol)
+	// Subtle road-wheel/fender upper strip so detached tracks read unmistakably as caterpillar treads
+	trb.AddBox(0, trackH+0.05, 0, hullLen*0.88, 0.10, trackW*0.82, trackTreadCol)
+	pm.track = trb.Upload()
+
+	// 3. Turret Housing + Front Gun Mantlet (anchored at local Y = [0..turH])
 	turH := hullH * 0.56
 	turLen := turR * 1.72
 	turW := turR * 1.54
-	tb.AddBox(0, turH*0.5, 0, turLen, turH, turW, turretCol)
-
-	// Front armored gun mantlet flush against turret front (+X)
 	mantLen := turR * 0.24
-	tb.AddBox(turLen*0.5+mantLen*0.5, turH*0.50, 0, mantLen, turH*0.64, turW*0.62, mantletCol)
+	var tub MeshBuilder
+	tub.AddBox(0, turH*0.5, 0, turLen, turH, turW, turretCol)
+	tub.AddBox(turLen*0.5+mantLen*0.5, turH*0.50, 0, mantLen, turH*0.64, turW*0.62, mantletCol)
+	pm.turret = tub.Upload()
 
-	barrelX := turLen*0.5 + mantLen + barrelLen*0.5
-	if kind == UnitHeavyTank {
-		tb.AddBox(barrelX, turH*0.52, -0.38, barrelLen, barrelW, barrelW, barrelCol)
-		tb.AddBox(barrelX, turH*0.52, +0.38, barrelLen, barrelW, barrelW, barrelCol)
+	// 4. Gun Barrel(s) (centered at local (0, 0, 0) along X so standalone PartGun tumbles around its CoM!)
+	pm.gunOffX = turLen*0.5 + mantLen + barrelLen*0.5
+	pm.gunOffY = turH * 0.52
+	var gb MeshBuilder
+	if cls == chassisHeavy {
+		gb.AddBox(0, 0, -0.38, barrelLen, barrelW, barrelW, barrelCol)
+		gb.AddBox(0, 0, +0.38, barrelLen, barrelW, barrelW, barrelCol)
+		// Twin-gun collar block at breech
+		gb.AddBox(-barrelLen*0.42, 0, 0, barrelLen*0.18, barrelW*1.2, 0.96, charredCol)
 	} else {
-		tb.AddBox(barrelX, turH*0.52, 0, barrelLen, barrelW, barrelW, barrelCol)
+		gb.AddBox(0, 0, 0, barrelLen, barrelW, barrelW, barrelCol)
+		gb.AddBox(barrelLen*0.44, 0, 0, barrelLen*0.14, barrelW*1.35, barrelW*1.35, charredCol) // muzzle brake
 	}
+	pm.gun = gb.Upload()
 
-	return hb.Upload(), tb.Upload(), deckTop
+	// 5. Tier-2 Medium Breakup Chunks
+	var hf MeshBuilder
+	hf.AddBox(0, hullH*0.36, 0, hullLen*0.46, hullH*0.64, hullW*0.88, hullCol)
+	hf.AddBox(-hullLen*0.12, hullH*0.72, 0, hullLen*0.22, hullH*0.16, hullW*0.60, charredCol)
+	pm.hullFront = hf.Upload()
+
+	var hr MeshBuilder
+	hr.AddBox(0, hullH*0.38, 0, hullLen*0.48, hullH*0.68, hullW*0.84, deckCol)
+	hr.AddBox(hullLen*0.08, hullH*0.76, 0, hullLen*0.30, hullH*0.16, hullW*0.58, charredCol)
+	pm.hullRear = hr.Upload()
+
+	var tc MeshBuilder
+	tc.AddBox(0, turH*0.42, 0, turLen*0.58, turH*0.78, turW*0.54, turretCol)
+	tc.AddBox(turLen*0.16, turH*0.36, 0, turLen*0.20, turH*0.52, turW*0.42, charredCol)
+	pm.turretChunk = tc.Upload()
+
+	var ts MeshBuilder
+	ts.AddBox(0, trackH*0.36, 0, hullLen*0.46, trackH*0.65, trackW*0.95, trackCol)
+	ts.AddBox(0, trackH*0.70, 0, hullLen*0.36, 0.08, trackW*0.75, charredCol)
+	pm.trackSegment = ts.Upload()
+
+	return pm
 }
 
-func hullDimensions(kind UnitKind) (hullLen, hullW, hullH, trackW float64) {
-	switch kind {
-	case UnitLightTank, UnitWreckLight:
-		return 2.7, 1.9, 0.88, 0.42
-	case UnitMediumTank, UnitWreckMedium:
-		return 3.7, 2.6, 1.12, 0.56
+// buildScrapShardMesh builds one of 3 small angular scorched steel scrap shards (Tier 3).
+func buildScrapShardMesh(variant int) rl.Mesh {
+	var mb MeshBuilder
+	colA := rl.NewColor(66, 60, 54, 0)
+	colB := rl.NewColor(46, 42, 38, 0)
+	switch variant {
+	case 0:
+		mb.AddBox(0, 0.14, 0, 0.85, 0.24, 0.52, colA)
+		mb.AddBox(0.18, 0.24, 0.10, 0.36, 0.18, 0.28, colB)
+	case 1:
+		mb.AddBox(0, 0.12, 0, 0.95, 0.18, 0.34, colB)
+		mb.AddBox(-0.15, 0.20, -0.06, 0.44, 0.16, 0.38, colA)
 	default:
-		return 5.5, 4.1, 1.48, 0.85
+		mb.AddBox(0, 0.15, 0, 0.64, 0.26, 0.58, colA)
+		mb.AddBox(0.05, 0.26, 0, 0.32, 0.14, 0.32, colB)
 	}
+	return mb.Upload()
 }
 
-// computeUnitMatrices returns identical world transforms for both the shadow pass and lit draw pass.
-func computeUnitMatrices(ter *terrain.Terrain, it *UnitRenderItem, turretOffY float64) (hullMat, turMat rl.Matrix, hasTurret bool) {
-	hullLen, hullW, _, trackW := hullDimensions(it.Kind)
+// BasisMatrixScaled builds a world transform from orthonormal (fwd, up, right) with uniform scale.
+func BasisMatrixScaled(origin, fwd, up, right vec.Vec3, scale float64) rl.Matrix {
+	sf := fwd.Scale(scale)
+	su := up.Scale(scale)
+	sr := right.Scale(scale)
+	return BasisMatrix(origin, sf, su, sr)
+}
+
+func computeChassisPose(ter *terrain.Terrain, it *UnitRenderItem, cls chassisClass) (origin, fwd, up, right vec.Vec3) {
+	hullLen, hullW, _, trackW, _, _, _ := chassisDims(cls)
 	halfL := hullLen * 0.52
 	halfW := hullW*0.5 + trackW*0.95
 
 	fwd2 := vec.FromAngle(it.Angle)
-	right2 := fwd2.Perp() // starboard (+Z when heading +X)
+	right2 := fwd2.Perp()
 
 	flP := it.Pos.Add(fwd2.Scale(halfL)).Sub(right2.Scale(halfW))
 	frP := it.Pos.Add(fwd2.Scale(halfL)).Add(right2.Scale(halfW))
@@ -317,7 +528,6 @@ func computeUnitMatrices(ter *terrain.Terrain, it *UnitRenderItem, turretOffY fl
 	zBR := meshSurfaceHeightAt(ter, brP.X, brP.Y)
 	maxCornerGround := math.Max(math.Max(zFL, zFR), math.Max(zBL, zBR))
 
-	// Moderate pitch/roll keeps 90° top-down silhouettes crisp while showing slopes and cliff tips
 	cornerPitch := vec.Clamp(math.Atan2(0.5*(zFL+zFR)-0.5*(zBL+zBR), 2.0*halfL), -0.36, 0.34)
 	cornerRoll := vec.Clamp(math.Atan2(0.5*(zFL+zBL)-0.5*(zFR+zBR), 2.0*halfW), -0.28, 0.28)
 
@@ -333,24 +543,9 @@ func computeUnitMatrices(ter *terrain.Terrain, it *UnitRenderItem, turretOffY fl
 		roll = cornerRoll
 	}
 
-	cp, sp := math.Cos(pitch), math.Sin(pitch)
-	cr, sr := math.Cos(roll), math.Sin(roll)
+	fwd, up, right = eulerBasis(fwd2, right2, pitch, roll)
 
-	fwd := vec.V3(fwd2.X*cp, sp, fwd2.Y*cp).Norm()
-	flatRight := vec.V3(right2.X, 0, right2.Y)
-	baseUp := flatRight.Cross(fwd).Norm() // right-handed: fwd(+X) x up(+Y) = right(+Z) => right x fwd = +up
-	if baseUp.Y < 0 {
-		baseUp = baseUp.Scale(-1)
-	}
-	right := flatRight.Scale(cr).Sub(baseUp.Scale(sr)).Norm()
-	up := right.Cross(fwd).Norm()
-	if up.Y < 0 {
-		up = up.Scale(-1)
-	}
-
-	origin := vec.V3(it.Pos.X, it.Z, it.Pos.Y)
-	// Exact rendered-triangle clearance check across 5x3 hull footprint absorbs diagonal/brink
-	// differences between bilinear HeightAt and the chunk triangle mesh.
+	origin = vec.V3(it.Pos.X, it.Z, it.Pos.Y)
 	maxLift := 0.0
 	fracsL := [5]float64{-1.0, -0.5, 0.0, 0.5, 1.0}
 	fracsW := [3]float64{-1.0, 0.0, 1.0}
@@ -361,27 +556,94 @@ func computeUnitMatrices(ter *terrain.Terrain, it *UnitRenderItem, turretOffY fl
 			if !it.Airborne && th < ter.WaterLevel && it.Z >= ter.WaterLevel-0.2 {
 				th = ter.WaterLevel
 			}
-			if diff := (th + 0.08) - wp.Y; diff > maxLift {
+			if diff := (th + 0.06) - wp.Y; diff > maxLift {
 				maxLift = diff
 			}
 		}
 	}
 	origin.Y += maxLift
+	return origin, fwd, up, right
+}
 
-	hullMat = BasisMatrix(origin, fwd, up, right)
+func computeDebrisPose(ter *terrain.Terrain, it *UnitRenderItem) (origin, fwd, up, right vec.Vec3) {
+	fwd2 := vec.FromAngle(it.Angle)
+	right2 := fwd2.Perp()
 
-	isWreck := it.Kind == UnitWreckLight || it.Kind == UnitWreckMedium || it.Kind == UnitWreckHeavy
-	if isWreck {
-		return hullMat, rl.MatrixIdentity(), false
+	// Combine terrain slope attitude when grounded with true 3D tumble (Pitch/Roll) while flying!
+	pitch := it.Pitch
+	roll := it.Roll
+	if !it.Airborne {
+		r := math.Max(0.5, it.Radius*0.8)
+		zF := meshSurfaceHeightAt(ter, it.Pos.X+fwd2.X*r, it.Pos.Y+fwd2.Y*r)
+		zB := meshSurfaceHeightAt(ter, it.Pos.X-fwd2.X*r, it.Pos.Y-fwd2.Y*r)
+		zL := meshSurfaceHeightAt(ter, it.Pos.X-right2.X*r, it.Pos.Y-right2.Y*r)
+		zR := meshSurfaceHeightAt(ter, it.Pos.X+right2.X*r, it.Pos.Y+right2.Y*r)
+		pitch += vec.Clamp(math.Atan2(zF-zB, 2.0*r), -0.45, 0.45)
+		roll += vec.Clamp(math.Atan2(zL-zR, 2.0*r), -0.45, 0.45)
 	}
 
-	relTur := it.TurretAngle - it.Angle
-	cosT, sinT := math.Cos(relTur), math.Sin(relTur)
-	tFwd := fwd.Scale(cosT).Add(right.Scale(sinT)).Norm()
-	tRight := right.Scale(cosT).Sub(fwd.Scale(sinT)).Norm()
-	turOrigin := origin.Add(up.Scale(turretOffY))
-	turMat = BasisMatrix(turOrigin, tFwd, up, tRight)
-	return hullMat, turMat, true
+	fwd, up, right = eulerBasisFull(fwd2, right2, pitch, roll)
+
+	th := meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+	y := it.Z
+	if !it.Airborne && y < th+0.02 {
+		y = th + 0.02
+	}
+	// Slight lift when standing PartGun is centered vertically around 0
+	if it.PartKind == sim.PartGun {
+		y += 0.14
+	}
+	return vec.V3(it.Pos.X, y, it.Pos.Y), fwd, up, right
+}
+
+func eulerBasis(fwd2, right2 vec.Vec2, pitch, roll float64) (fwd, up, right vec.Vec3) {
+	cp, sp := math.Cos(pitch), math.Sin(pitch)
+	cr, sr := math.Cos(roll), math.Sin(roll)
+	fwd = vec.V3(fwd2.X*cp, sp, fwd2.Y*cp).Norm()
+	flatRight := vec.V3(right2.X, 0, right2.Y)
+	baseUp := flatRight.Cross(fwd).Norm()
+	if baseUp.Y < 0 {
+		baseUp = baseUp.Scale(-1)
+	}
+	right = flatRight.Scale(cr).Sub(baseUp.Scale(sr)).Norm()
+	up = right.Cross(fwd).Norm()
+	if up.Y < 0 {
+		up = up.Scale(-1)
+	}
+	return fwd, up, right
+}
+
+// tiltBasis applies local pitch (around right) and roll (around fwd) to an existing orthonormal basis.
+func tiltBasis(fwd, up, right vec.Vec3, pitch, roll float64) (nf, nu, nr vec.Vec3) {
+	cp, sp := math.Cos(pitch), math.Sin(pitch)
+	f1 := fwd.Scale(cp).Add(up.Scale(sp))
+	u1 := up.Scale(cp).Sub(fwd.Scale(sp))
+
+	cr, sr := math.Cos(roll), math.Sin(roll)
+	nr = right.Scale(cr).Sub(u1.Scale(sr)).Norm()
+	nu = u1.Scale(cr).Add(right.Scale(sr)).Norm()
+	nf = f1.Norm()
+	return nf, nu, nr
+}
+
+// eulerBasisFull supports arbitrary 360° 3D tumble pitch & roll without flipping upright.
+func eulerBasisFull(fwd2, right2 vec.Vec2, pitch, roll float64) (fwd, up, right vec.Vec3) {
+	// Start from yaw-aligned orthonormal frame (X0=fwd, Y0=+Y, Z0=right)
+	x0 := vec.V3(fwd2.X, 0, fwd2.Y)
+	y0 := vec.V3(0, 1, 0)
+	z0 := vec.V3(right2.X, 0, right2.Y)
+
+	// Pitch around z0 (right)
+	cp, sp := math.Cos(pitch), math.Sin(pitch)
+	x1 := x0.Scale(cp).Add(y0.Scale(sp))
+	y1 := y0.Scale(cp).Sub(x0.Scale(sp))
+
+	// Roll around x1 (fwd)
+	cr, sr := math.Cos(roll), math.Sin(roll)
+	right = z0.Scale(cr).Sub(y1.Scale(sr)).Norm()
+	up = y1.Scale(cr).Add(z0.Scale(sr)).Norm()
+	fwd = x1.Norm()
+	return fwd, up, right
 }
 
 // meshSurfaceHeightAt returns the exact Y height of the rendered terrain triangle at (wx, wz),
