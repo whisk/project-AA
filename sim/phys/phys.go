@@ -314,7 +314,10 @@ func (w *World) LastLandings() []LandingEvent { return w.landings }
 // LastContacts returns sorted contact events from the latest StepTick.
 func (w *World) LastContacts() []ContactEvent { return w.contacts }
 
-// AllowBodyBody implements ContactFilter: bodies collide only when their vertical extents overlap.
+// AllowBodyBody implements ContactFilter: bodies collide when their vertical extents overlap.
+// Blast-launched bodies high above terrain fly freely over grounded neighbours; bodies near the
+// ground on slopes or cliff brinks use a sloped clearance window so shoving tanks never phase
+// through each other mid-brink while high-plateau vs low-valley units stay independent.
 func (w *World) AllowBodyBody(idA, idB BodyID) bool {
 	a, okA := w.bodies[idA]
 	b, okB := w.bodies[idB]
@@ -323,7 +326,52 @@ func (w *World) AllowBodyBody(idA, idB BodyID) bool {
 	}
 	topA := a.Z + a.Spec.BodyHeight
 	topB := b.Z + b.Spec.BodyHeight
-	return a.Z < topB && b.Z < topA
+	if a.Z < topB && b.Z < topA {
+		return true
+	}
+	// If either body is flying well above the terrain, only collide on true 3D vertical overlap.
+	aHigh := a.Airborne && a.Z > w.ter.HeightAt(a.Pos.X, a.Pos.Y)+1.8
+	bHigh := b.Airborne && b.Z > w.ter.HeightAt(b.Pos.X, b.Pos.Y)+1.8
+	if aHigh || bHigh {
+		return false
+	}
+	// Both are close to the ground (e.g., on a ramp or tipping over a cliff brink together):
+	// prevent horizontal phasing across moderate elevation differences (< 5.2u), while still
+	// keeping plateau-top (Z~14) and valley-floor (Z~2) units separated.
+	slopeTol := math.Max(a.Spec.BodyHeight+b.Spec.BodyHeight, 5.2)
+	return math.Abs(a.Z-b.Z) < slopeTol
+}
+
+// footprintClearZ returns the minimum world Z that keeps a body's hull above the terrain
+// (accounting for up to ~24° pitch/roll tilt) so large hulls never sink into a steep cliff face.
+func (w *World) footprintClearZ(b *BodyState) float64 {
+	centerZ := w.ter.HeightAt(b.Pos.X, b.Pos.Y)
+	if b.Spec.Static {
+		return centerZ
+	}
+	halfL := b.Spec.HalfExtents.X
+	halfW := b.Spec.HalfExtents.Y
+	if halfL <= 0 {
+		halfL = b.Spec.Radius
+		halfW = b.Spec.Radius
+	}
+	fwd := vec.FromAngle(b.Angle)
+	right := fwd.Perp()
+	// Maximum vertical relief a hull corner can accommodate via ~22° pitch/roll without clipping
+	pitchSlack := halfL * 0.40
+	rollSlack := halfW * 0.34
+	best := centerZ
+	for _, sl := range [2]float64{-1, 1} {
+		for _, sw := range [2]float64{-1, 1} {
+			p := b.Pos.Add(fwd.Scale(sl * halfL)).Add(right.Scale(sw * halfW))
+			h := w.ter.HeightAt(p.X, p.Y)
+			req := h - pitchSlack - rollSlack*0.35
+			if req > best {
+				best = req
+			}
+		}
+	}
+	return best
 }
 
 // AllowBodyCliff implements ContactFilter: oriented one-way cliffs block low-side uphill approaches
@@ -496,6 +544,7 @@ func (w *World) stepSub(dt float64) {
 		b.AngVel = s2.AngVel
 
 		groundZ := w.ter.HeightAt(b.Pos.X, b.Pos.Y)
+		clearZ := w.footprintClearZ(b)
 		if b.Sinking {
 			// Gradually submerge below water surface
 			b.Z -= 1.2 * dt
@@ -505,15 +554,15 @@ func (w *World) stepSub(dt float64) {
 		if b.Airborne {
 			b.VZ -= grav * dt
 			b.Z += b.VZ * dt
-			if b.Z <= groundZ {
+			if b.Z <= clearZ {
 				impact := -b.VZ
 				grad := w.ter.GradientAt(b.Pos.X, b.Pos.Y)
 				slope := grad.Len()
 				if slope > maxSlope {
-					// Never stick or clip on a sheer cliff face: deflect outward downhill so
-					// falling tanks tumble cleanly onto the valley floor.
+					// Never stick or clip into a sheer cliff face: deflect briskly downhill so
+					// falling hulls (including heavies) clear the cliff wall cleanly onto flat ground.
 					downhill := grad.Norm().Neg()
-					outSpeed := math.Max(5.5, impact*0.35)
+					outSpeed := math.Max(math.Max(7.8, b.Spec.Radius*3.1), impact*0.48)
 					curDown := b.Vel.Dot(downhill)
 					if curDown < outSpeed {
 						b.Vel = b.Vel.Add(downhill.Scale(outSpeed - curDown))
@@ -521,20 +570,24 @@ func (w *World) stepSub(dt float64) {
 							Pos: b.Pos, Vel: b.Vel, Angle: b.Angle, AngVel: b.AngVel,
 						})
 					}
-					b.Z = groundZ + 0.15
-					b.VZ = math.Max(1.8, impact*0.20)
+					b.Z = clearZ + 0.20
+					b.VZ = math.Max(1.8, impact*0.18)
 					// Stay airborne until clear of the cliff wall
-				} else {
+				} else if b.Z <= groundZ {
 					b.Z = groundZ
 					b.VZ = 0
 					b.Airborne = false
 					if impact > 6.0 {
 						w.landings = append(w.landings, LandingEvent{ID: id, ImpactSpeed: impact})
 					}
+				} else {
+					// Rear corner still brushing cliff base while center is already over flat ground:
+					// nudge forward gently and keep Z above the brink until tail clears.
+					b.Z = clearZ
 				}
 			}
-			// If an airborne body is descending directly onto another body's footprint, nudge it
-			// horizontally off the roof so it slides clear instead of clipping inside on touchdown.
+			// If an airborne body is descending onto another body's footprint, separate both
+			// horizontally before their vertical extents meet so neither clips on touchdown.
 			for _, otherID := range w.order {
 				if otherID == id {
 					continue
@@ -543,10 +596,10 @@ func (w *World) stepSub(dt float64) {
 				if o.Spec.Static || o.Sunk {
 					continue
 				}
-				if b.Z > o.Z+o.Spec.BodyHeight+0.6 || b.Z+b.Spec.BodyHeight < o.Z {
+				if b.Z > o.Z+o.Spec.BodyHeight+2.5 || b.Z+b.Spec.BodyHeight < o.Z {
 					continue
 				}
-				minSep := (b.Spec.Radius + o.Spec.Radius) * 0.85
+				minSep := (b.Spec.Radius + o.Spec.Radius) * 1.05
 				delta := b.Pos.Sub(o.Pos)
 				dist := delta.Len()
 				if dist < minSep {
@@ -556,31 +609,34 @@ func (w *World) stepSub(dt float64) {
 					} else {
 						pushDir = vec.V2(1, 0)
 					}
-					// Bias push downhill if on a slope so neither tank gets wedged into a cliff
-					grad := w.ter.GradientAt(b.Pos.X, b.Pos.Y)
-					if grad.Len() > maxSlope*0.5 {
-						pushDir = pushDir.Add(grad.Norm().Neg().Scale(1.2)).Norm()
-					}
-					b.Vel = b.Vel.Add(pushDir.Scale(6.0 * dt * 60.0 * 0.18))
+					overlapFrac := (minSep - dist) / minSep
+					impulse := 16.0 * dt * (0.4 + overlapFrac)
+					b.Vel = b.Vel.Add(pushDir.Scale(impulse))
 					w.backend.SetState2D(id, BodyState2D{
 						Pos: b.Pos, Vel: b.Vel, Angle: b.Angle, AngVel: b.AngVel,
 					})
+					if !o.Spec.Static {
+						o.Vel = o.Vel.Sub(pushDir.Scale(impulse * (b.Spec.Mass / (b.Spec.Mass + o.Spec.Mass))))
+						w.backend.SetState2D(otherID, BodyState2D{
+							Pos: o.Pos, Vel: o.Vel, Angle: o.Angle, AngVel: o.AngVel,
+						})
+					}
 				}
 			}
 		} else {
 			drop := b.Z - groundZ
 			grad := w.ter.GradientAt(b.Pos.X, b.Pos.Y)
 			slope := grad.Len()
-			// Detach into free-fall when ground drops away by > stepHeight OR when crossing over
-			// a cliff brink (slope > maxSlope) moving downhill, instead of gluing to the cliff face.
-			goingOffBrink := slope > maxSlope && (grad.Dot(b.Vel) < -0.3 || drop > 0.25)
+			// Any body whose centre is on a cliff face (slope > maxSlope) must slide/launch off
+			// into the valley rather than stalling halfway down the cliff wall.
+			goingOffBrink := slope > maxSlope
 			if drop > stepH || goingOffBrink {
 				b.Airborne = true
-				// Ensure enough outward downhill momentum to clear the cliff wall cleanly
 				if slope > maxSlope {
 					downhill := grad.Norm().Neg()
-					if b.Vel.Dot(downhill) < 4.5 {
-						b.Vel = b.Vel.Add(downhill.Scale(4.5 - b.Vel.Dot(downhill)))
+					launchSpeed := math.Max(7.2, b.Spec.Radius*2.8)
+					if b.Vel.Dot(downhill) < launchSpeed {
+						b.Vel = b.Vel.Add(downhill.Scale(launchSpeed - b.Vel.Dot(downhill)))
 						w.backend.SetState2D(id, BodyState2D{
 							Pos: b.Pos, Vel: b.Vel, Angle: b.Angle, AngVel: b.AngVel,
 						})
@@ -589,13 +645,16 @@ func (w *World) stepSub(dt float64) {
 				b.VZ = math.Max(-1.5, math.Min(0, grad.Dot(b.Vel)*0.12))
 				b.VZ -= grav * dt
 				b.Z += b.VZ * dt
+				if b.Z < clearZ {
+					b.Z = clearZ
+				}
 				if b.Z <= groundZ && slope <= maxSlope {
 					b.Z = groundZ
 					b.VZ = 0
 					b.Airborne = false
 				}
 			} else {
-				b.Z = groundZ
+				b.Z = math.Max(groundZ, clearZ)
 				b.VZ = 0
 			}
 		}

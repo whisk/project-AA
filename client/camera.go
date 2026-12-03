@@ -75,7 +75,7 @@ func (c *Camera) ZoomAt(factor, nx, ny, aspect float64) {
 
 // RaylibCamera returns the raylib Camera3D (mapping sim X->X, Z->Y up, Y->Z south).
 func (c *Camera) RaylibCamera() rl.Camera3D {
-	const camDist = 300.0
+	const camDist = 110.0
 	pitchRad := c.PitchDeg * math.Pi / 180.0
 	elev := camDist * math.Sin(pitchRad)
 	southOffset := camDist * math.Cos(pitchRad)
@@ -87,6 +87,18 @@ func (c *Camera) RaylibCamera() rl.Camera3D {
 		Fovy:       float32(c.OrthoHeight),
 		Projection: rl.CameraOrthographic,
 	}
+}
+
+// Begin3D sets tight orthographic clip planes (for crisp depth precision across stacked meshes)
+// and begins 3D rendering with this camera.
+func (c *Camera) Begin3D() {
+	rl.SetClipPlanes(5.0, 260.0)
+	rl.BeginMode3D(c.RaylibCamera())
+}
+
+// End3D ends the 3D camera rendering block.
+func (c *Camera) End3D() {
+	rl.EndMode3D()
 }
 
 // VisibleBounds returns the approximate world AABB [minX, minY, maxX, maxY] visible on screen
@@ -140,7 +152,7 @@ func (c *Camera) PickTerrain(fbX, fbY, fbW, fbH float64, ter *terrain.Terrain) (
 	}
 
 	// General orthographic ray for pitch < 90 degrees in sim Z-up coordinates.
-	const camDist = 300.0
+	const camDist = 110.0
 	pitchRad := c.PitchDeg * math.Pi / 180.0
 	sinP, cosP := math.Sin(pitchRad), math.Cos(pitchRad)
 

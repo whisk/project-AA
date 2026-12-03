@@ -64,6 +64,9 @@ func Run(view sim.View, cfg AppConfig) error {
 	tr := render.NewTerrainRenderer(view)
 	defer tr.Unload()
 
+	sm := render.NewShadowMap(render.ShadowMapResolution)
+	defer sm.Unload()
+
 	input := NewInputState(cfg.InputMode)
 	showPerf := true // show compact info bar by default in Milestone 1; toggleable with F5
 
@@ -104,10 +107,17 @@ func Run(view sim.View, cfg AppConfig) error {
 		minX, minY, maxX, maxY := cam.VisibleBounds(aspect)
 
 		rl.BeginDrawing()
+
+		// Pass 1: Directional shadow depth pass (must run before main 3D pass)
+		sMinX, sMinY, sMaxX, sMaxY := sm.BeginPass(tr.SunDir(), minX, minY, maxX, maxY, ter.WaterLevel+6.0)
+		tr.DrawShadowPass(sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight)
+		sm.EndPass()
+
+		// Pass 2: Main shaded & shadowed scene pass
 		rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
 
-		rl.BeginMode3D(cam.RaylibCamera())
-		tr.Draw(view, minX, minY, maxX, maxY, cam.OrthoHeight)
+		cam.Begin3D()
+		tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight)
 
 		// Draw hover cursor ring and click ping to verify Retina HiDPI picking
 		if hoverOK {
@@ -124,7 +134,7 @@ func Run(view sim.View, cfg AppConfig) error {
 				r, r, 0.15, 20, rl.NewColor(90, 245, 130, alpha),
 			)
 		}
-		rl.EndMode3D()
+		cam.End3D()
 
 		if showPerf {
 			drawPerfOverlay(ter, cam, tr, input, hoverPos, hoverOK)
@@ -145,17 +155,26 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	tr := render.NewTerrainRenderer(view)
 	defer tr.Unload()
 
+	sm := render.NewShadowMap(render.ShadowMapResolution)
+	defer sm.Unload()
+
 	rt := rl.LoadRenderTexture(cfg.Width, cfg.Height)
 	defer rl.UnloadRenderTexture(rt)
 
 	aspect := float64(cfg.Width) / math.Max(1, float64(cfg.Height))
 	minX, minY, maxX, maxY := cam.VisibleBounds(aspect)
 
+	// Pass 1: Shadow depth pass BEFORE binding offscreen color target rt
+	sMinX, sMinY, sMaxX, sMaxY := sm.BeginPass(tr.SunDir(), minX, minY, maxX, maxY, view.Terrain().WaterLevel+6.0)
+	tr.DrawShadowPass(sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight)
+	sm.EndPass()
+
+	// Pass 2: Main shaded & shadowed scene pass into rt
 	rl.BeginTextureMode(rt)
 	rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
-	rl.BeginMode3D(cam.RaylibCamera())
-	tr.Draw(view, minX, minY, maxX, maxY, cam.OrthoHeight)
-	rl.EndMode3D()
+	cam.Begin3D()
+	tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight)
+	cam.End3D()
 	rl.EndTextureMode()
 
 	img := rl.LoadImageFromTexture(rt.Texture)

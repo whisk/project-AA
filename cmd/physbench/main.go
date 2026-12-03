@@ -257,6 +257,9 @@ func renderSequences(outDir string, gd *data.GameData) error {
 	rt := rl.LoadRenderTexture(frameW, frameH)
 	defer rl.UnloadRenderTexture(rt)
 
+	sm := render.NewShadowMap(render.ShadowMapResolution)
+	defer sm.Unload()
+
 	type seqSpec struct {
 		scene string
 		ticks []int
@@ -283,6 +286,7 @@ func renderSequences(outDir string, gd *data.GameData) error {
 			}
 			view := sim.NewStaticView(sc.Terrain, gd)
 			tr := render.NewTerrainRenderer(view)
+			ur := render.NewUnitRenderer(tr.SunDir())
 
 			cam := client.NewCamera(sc.Terrain.Width, sc.Terrain.Height, 90.0)
 			cam.X, cam.Y = sc.DefaultCamX, sc.DefaultCamY
@@ -295,18 +299,26 @@ func renderSequences(outDir string, gd *data.GameData) error {
 			maxTick := sp.ticks[len(sp.ticks)-1]
 			for t := 0; t <= maxTick; t++ {
 				if frameIdx < len(sp.ticks) && t == sp.ticks[frameIdx] {
+					items := sc.RenderItems()
+
+					// Pass 1: Directional shadow depth pass BEFORE binding offscreen color target rt
+					sMinX, sMinY, sMaxX, sMaxY := sm.BeginPass(tr.SunDir(), minX, minY, maxX, maxY, sc.Terrain.WaterLevel+6.0)
+					tr.DrawShadowPass(sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight)
+					ur.DrawShadowPass(sm, sc.Terrain, items, sMinX, sMinY, sMaxX, sMaxY)
+					sm.EndPass()
+
+					// Pass 2: Main shaded & shadowed scene pass into rt
 					rl.BeginTextureMode(rt)
 					rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
-					rl.BeginMode3D(cam.RaylibCamera())
-					tr.Draw(view, minX, minY, maxX, maxY, cam.OrthoHeight)
-					items := sc.RenderItems()
-					render.DrawUnits(sc.Terrain, items, minX, minY, maxX, maxY)
+					cam.Begin3D()
+					tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight)
+					ur.Draw(sm, sc.Terrain, items, minX, minY, maxX, maxY)
 					// Visual blast flash ring on blast scene right after detonation
 					if sp.scene == "blast" && t >= 6 && t <= 16 {
 						r := float32(2.0 + float64(t-6)*1.5)
 						rl.DrawCylinderWires(rl.NewVector3(64, float32(sc.Terrain.HeightAt(64, 64))+0.5, 64), r, r, 0.2, 24, rl.NewColor(255, 190, 70, 220))
 					}
-					rl.EndMode3D()
+					cam.End3D()
 
 					// Crisp corner badge with backend + tick
 					rl.DrawRectangle(6, 6, 172, 24, rl.NewColor(10, 14, 20, 195))
@@ -329,6 +341,7 @@ func renderSequences(outDir string, gd *data.GameData) error {
 				sc.Step()
 			}
 
+			ur.Unload()
 			tr.Unload()
 			sc.Destroy()
 		}
@@ -363,11 +376,18 @@ func runInteractive(initialScene, initialBackend string, gd *data.GameData) erro
 
 	var sc *BenchScene
 	var tr *render.TerrainRenderer
+	var ur *render.UnitRenderer
 	var view sim.View
 	var cam *client.Camera
 	input := client.NewInputState(client.InputAuto)
 
+	sm := render.NewShadowMap(render.ShadowMapResolution)
+	defer sm.Unload()
+
 	reload := func() error {
+		if ur != nil {
+			ur.Unload()
+		}
 		if tr != nil {
 			tr.Unload()
 		}
@@ -381,6 +401,7 @@ func runInteractive(initialScene, initialBackend string, gd *data.GameData) erro
 		}
 		view = sim.NewStaticView(sc.Terrain, gd)
 		tr = render.NewTerrainRenderer(view)
+		ur = render.NewUnitRenderer(tr.SunDir())
 		cam = client.NewCamera(sc.Terrain.Width, sc.Terrain.Height, 90.0)
 		cam.X, cam.Y = sc.DefaultCamX, sc.DefaultCamY
 		cam.OrthoHeight = sc.DefaultZoom
@@ -390,6 +411,9 @@ func runInteractive(initialScene, initialBackend string, gd *data.GameData) erro
 		return err
 	}
 	defer func() {
+		if ur != nil {
+			ur.Unload()
+		}
 		if tr != nil {
 			tr.Unload()
 		}
@@ -458,13 +482,22 @@ func runInteractive(initialScene, initialBackend string, gd *data.GameData) erro
 
 		aspect := fbW / math.Max(1, fbH)
 		minX, minY, maxX, maxY := cam.VisibleBounds(aspect)
+		items := sc.RenderItems()
 
 		rl.BeginDrawing()
+
+		// Pass 1: Directional shadow depth pass
+		sMinX, sMinY, sMaxX, sMaxY := sm.BeginPass(tr.SunDir(), minX, minY, maxX, maxY, sc.Terrain.WaterLevel+6.0)
+		tr.DrawShadowPass(sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight)
+		ur.DrawShadowPass(sm, sc.Terrain, items, sMinX, sMinY, sMaxX, sMaxY)
+		sm.EndPass()
+
+		// Pass 2: Main shaded & shadowed scene pass
 		rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
-		rl.BeginMode3D(cam.RaylibCamera())
-		tr.Draw(view, minX, minY, maxX, maxY, cam.OrthoHeight)
-		render.DrawUnits(sc.Terrain, sc.RenderItems(), minX, minY, maxX, maxY)
-		rl.EndMode3D()
+		cam.Begin3D()
+		tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight)
+		ur.Draw(sm, sc.Terrain, items, minX, minY, maxX, maxY)
+		cam.End3D()
 
 		rl.DrawRectangle(10, 10, 620, 62, rl.NewColor(12, 16, 22, 195))
 		rl.DrawText(fmt.Sprintf("Backend: %s (B to swap) | Scene: %s (1-5) | Tick: %d | Bodies: %d | FPS: %d",

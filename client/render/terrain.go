@@ -26,16 +26,20 @@ in vec3 vertexNormal;
 
 uniform mat4 mvp;
 uniform mat4 matModel;
+uniform mat4 lightVP;
 
 out vec3 fragWorldPos;
 out vec2 fragTexCoord;
 out vec3 fragNormal;
+out vec4 fragLightSpace;
 
 void main() {
     vec4 wp = matModel * vec4(vertexPosition, 1.0);
     fragWorldPos = wp.xyz;
     fragTexCoord = vertexTexCoord;
     fragNormal = normalize(mat3(matModel) * vertexNormal);
+    // Normal offset avoids terrain self-shadow acne on rolling hills and cliff rims
+    fragLightSpace = lightVP * vec4(wp.xyz + fragNormal * 0.22, 1.0);
     gl_Position = mvp * vec4(vertexPosition, 1.0);
 }
 `
@@ -45,9 +49,11 @@ const terrainFS = `#version 330
 in vec3 fragWorldPos;
 in vec2 fragTexCoord;
 in vec3 fragNormal;
+in vec4 fragLightSpace;
 
-uniform sampler2D texture0; // albedo + biome grain + sector tint/borders
-uniform sampler2D texture1; // R=cast shadow, G=cliff edge/AO, B=water depth
+uniform sampler2D texture0; // albedo + biome grain + sector tint
+uniform sampler2D texture1; // R=baked terrain shadow, G=cliff edge/AO, B=water depth
+uniform sampler2D texture2; // real-time directional shadow depth map (bound via MapNormal)
 
 uniform vec3 sunDir;
 uniform float contourInterval;
@@ -55,16 +61,41 @@ uniform float heightBandInterval;
 uniform float waterLevel;
 uniform vec3 highTint;
 uniform vec3 cliffEdgeColor;
+uniform float shadowEnabled;
+uniform float shadowTexelSize;
 
 out vec4 finalColor;
+
+float sampleShadowPCF(vec4 lightPos, float ndotl) {
+    if (shadowEnabled < 0.5) return 1.0;
+    vec3 proj = lightPos.xyz / max(lightPos.w, 0.0001);
+    proj = proj * 0.5 + 0.5;
+    if (proj.x <= 0.0 || proj.x >= 1.0 || proj.y <= 0.0 || proj.y >= 1.0 || proj.z > 1.0 || proj.z < 0.0) {
+        return 1.0;
+    }
+    // Smooth fade over outer 4% border so distant zoomed-out terrain falls back cleanly to baked shadow
+    float edge = min(min(proj.x, 1.0 - proj.x), min(proj.y, 1.0 - proj.y));
+    float borderFade = smoothstep(0.0, 0.04, edge);
+
+    float bias = max(0.0018 * (1.0 - ndotl), 0.00055);
+    float lit = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float d = texture(texture2, proj.xy + vec2(float(x), float(y)) * shadowTexelSize).r;
+            lit += (proj.z - bias <= d) ? 1.0 : 0.0;
+        }
+    }
+    float pcf = lit / 9.0;
+    return mix(1.0, pcf, borderFade);
+}
 
 void main() {
     vec3 albedo = texture(texture0, fragTexCoord).rgb;
     vec3 cue = texture(texture1, fragTexCoord).rgb;
 
-    float shadow = cue.r;     // 1.0 = sunlit, 0.0 = cast shadow
-    float cliffAO = cue.g;    // 1.0 = open, lower = cliff edge / base AO
-    float waterMask = cue.b;  // > 0.05 = underwater
+    float bakedShadow = cue.r; // 1.0 = sunlit, 0.0 = terrain cast shadow
+    float cliffAO = cue.g;     // 1.0 = open, lower = cliff edge / base AO
+    float waterMask = cue.b;   // > 0.05 = underwater
 
     vec3 N = normalize(fragNormal);
     vec3 L = normalize(sunDir);
@@ -80,10 +111,13 @@ void main() {
     vec3 landCol = mix(albedo, highTint, bandT);
     landCol *= (0.90 + clamp(bandSmooth * 0.07, 0.0, 0.24));
 
-    // 2. Hillshading from NW directional sun + cast shadows
+    // 2. Hillshading from NW directional sun + combined real-time & baked cast shadows
     float ndotl = clamp(dot(N, L), 0.0, 1.0);
+    float dynShadow = sampleShadowPCF(fragLightSpace, ndotl);
+    float shadow = min(dynShadow, bakedShadow);
+
     vec3 ambient = vec3(0.48, 0.52, 0.57);
-    vec3 sunLight = vec3(0.76, 0.73, 0.65) * (0.20 + 0.80 * ndotl) * mix(0.30, 1.0, shadow);
+    vec3 sunLight = vec3(0.76, 0.73, 0.65) * (0.20 + 0.80 * ndotl) * mix(0.32, 1.0, shadow);
     landCol *= (ambient + sunLight);
 
     // 3. Anti-aliased contour lines aligned with height bands (using screen-space derivatives)
@@ -116,7 +150,7 @@ void main() {
         vec3 waterCol = mix(shallowCol, deepCol, depth);
         float shoreRipple = smoothstep(0.28, 0.04, depth) * smoothstep(0.0, 0.18, waterBlend);
         waterCol = mix(waterCol, shallowCol * 1.18, shoreRipple * 0.28);
-        waterCol *= mix(0.68, 1.0, shadow);
+        waterCol *= mix(0.66, 1.0, shadow);
         landCol = mix(landCol, waterCol, waterBlend);
     }
 
@@ -140,31 +174,56 @@ type terrainChunk struct {
 }
 
 // TerrainRenderer renders the chunked 3D heightmap terrain with all height cues,
-// rock formations, and map markers.
+// GPU-meshed rock formations, and shadowed map markers.
 type TerrainRenderer struct {
-	ter *terrain.Terrain
+	ter    *terrain.Terrain
+	sunDir vec.Vec3 // unit vector toward sun in raylib Y-up coordinates
 
 	chunks        []terrainChunk
 	sectorBorders []sectorPolyline
 
-	shader          rl.Shader
-	material        rl.Material
-	albedoTex       rl.Texture2D
-	cueTex          rl.Texture2D
-	locCueTex       int32
-	locSunDir       int32
-	locContour      int32
-	locBand         int32
-	locWaterLevel   int32
-	locHighTint     int32
-	locCliffEdgeCol int32
+	// Baked static GPU prop meshes (single rock batch + shared HQ/factory/flag archetypes)
+	rockMesh    rl.Mesh
+	hqMesh      rl.Mesh
+	factoryMesh rl.Mesh
+	flagMesh    rl.Mesh
+
+	shader             rl.Shader
+	material           rl.Material
+	albedoTex          rl.Texture2D
+	cueTex             rl.Texture2D
+	locCueTex          int32
+	locSunDir          int32
+	locContour         int32
+	locBand            int32
+	locWaterLevel      int32
+	locHighTint        int32
+	locCliffEdgeCol    int32
+	locLightVP         int32
+	locShadowEnabled   int32
+	locShadowTexelSize int32
+
+	// Lit + shadowed shader for static props (rocks, HQs, factories, flags)
+	propShader          rl.Shader
+	propMat             rl.Material
+	propLocLightVP      int32
+	propLocSunDir       int32
+	propLocTeamColor    int32
+	propLocTeamAccent   int32
+	propLocShadowOn     int32
+	propLocShadowTexel  int32
 
 	VisibleChunks int
 	TotalChunks   int
 	ActiveLOD     int
 }
 
-// NewTerrainRenderer builds chunked meshes, precomputed shadow/cue textures, and the GLSL 330 shader.
+// SunDir returns the normalized sun direction vector in raylib Y-up coordinates.
+func (tr *TerrainRenderer) SunDir() vec.Vec3 {
+	return tr.sunDir
+}
+
+// NewTerrainRenderer builds chunked meshes, baked GPU rock/marker meshes, cue textures, and GLSL 330 shaders.
 func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	ter := view.Terrain()
 	gd := view.GameData()
@@ -180,20 +239,36 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	tr.locWaterLevel = rl.GetShaderLocation(tr.shader, "waterLevel")
 	tr.locHighTint = rl.GetShaderLocation(tr.shader, "highTint")
 	tr.locCliffEdgeCol = rl.GetShaderLocation(tr.shader, "cliffEdgeColor")
+	tr.locLightVP = rl.GetShaderLocation(tr.shader, "lightVP")
+	tr.locShadowEnabled = rl.GetShaderLocation(tr.shader, "shadowEnabled")
+	tr.locShadowTexelSize = rl.GetShaderLocation(tr.shader, "shadowTexelSize")
 
 	// Set static shader uniforms from physics.json and biome palette
 	// Map sim sunDir (X east, Y south, Z up) to raylib (X east, Y up, Z south)
 	s := gd.Physics.SunDir
-	// Sun direction points TOWARD the light source (north-west and up: -X, +Y_up, -Z_north)
 	sunVec := vec.V3(s[0], s[2], s[1]).Norm()
+	tr.sunDir = sunVec
 	rl.SetShaderValue(tr.shader, tr.locSunDir, []float32{float32(sunVec.X), float32(sunVec.Y), float32(sunVec.Z)}, rl.ShaderUniformVec3)
 	rl.SetShaderValue(tr.shader, tr.locContour, []float32{float32(gd.Physics.ContourInterval)}, rl.ShaderUniformFloat)
 	rl.SetShaderValue(tr.shader, tr.locBand, []float32{float32(gd.Physics.HeightBandInterval)}, rl.ShaderUniformFloat)
 	rl.SetShaderValue(tr.shader, tr.locWaterLevel, []float32{float32(ter.WaterLevel)}, rl.ShaderUniformFloat)
+	rl.SetShaderValue(tr.shader, tr.locShadowEnabled, []float32{0.0}, rl.ShaderUniformFloat)
 
 	biome := gd.Surfaces.Biome(ter.Biome)
 	rl.SetShaderValue(tr.shader, tr.locHighTint, rgbToFloat3(biome.HighTint), rl.ShaderUniformVec3)
 	rl.SetShaderValue(tr.shader, tr.locCliffEdgeCol, rgbToFloat3(biome.CliffEdge), rl.ShaderUniformVec3)
+
+	// 1b. Load unified lit/shadowed prop shader for rocks, HQs, factories, flags
+	tr.propShader = rl.LoadShaderFromMemory(unitLitVS, unitLitFS)
+	tr.propLocLightVP = rl.GetShaderLocation(tr.propShader, "lightVP")
+	tr.propLocSunDir = rl.GetShaderLocation(tr.propShader, "sunDir")
+	tr.propLocTeamColor = rl.GetShaderLocation(tr.propShader, "teamColor")
+	tr.propLocTeamAccent = rl.GetShaderLocation(tr.propShader, "teamAccent")
+	tr.propLocShadowOn = rl.GetShaderLocation(tr.propShader, "shadowEnabled")
+	tr.propLocShadowTexel = rl.GetShaderLocation(tr.propShader, "shadowTexelSize")
+	rl.SetShaderValue(tr.propShader, tr.propLocSunDir, []float32{float32(sunVec.X), float32(sunVec.Y), float32(sunVec.Z)}, rl.ShaderUniformVec3)
+	tr.propMat = rl.LoadMaterialDefault()
+	tr.propMat.Shader = tr.propShader
 
 	// 2. Build albedo/sector texture and shadow/cliff-AO/water cue texture
 	albedoImg := buildAlbedoImage(view)
@@ -235,25 +310,116 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	}
 	tr.TotalChunks = len(tr.chunks)
 	tr.sectorBorders = buildSectorBorderPolylines(ter)
+
+	// 4. Bake static rock formations & building archetypes into GPU meshes
+	tr.rockMesh = buildRockBatchMesh(ter)
+	tr.hqMesh = buildHQMesh()
+	tr.factoryMesh = buildFactoryMesh()
+	tr.flagMesh = buildFlagMesh()
 	return tr
 }
 
-// Unload frees GPU meshes, textures, and shader.
+// Unload frees GPU meshes, textures, and shaders.
 func (tr *TerrainRenderer) Unload() {
 	for i := range tr.chunks {
 		tr.chunks[i].lod0.unload()
 		tr.chunks[i].lod1.unload()
 	}
 	tr.chunks = nil
+	if tr.rockMesh.VertexCount > 0 {
+		rl.UnloadMesh(&tr.rockMesh)
+	}
+	if tr.hqMesh.VertexCount > 0 {
+		rl.UnloadMesh(&tr.hqMesh)
+	}
+	if tr.factoryMesh.VertexCount > 0 {
+		rl.UnloadMesh(&tr.factoryMesh)
+	}
+	if tr.flagMesh.VertexCount > 0 {
+		rl.UnloadMesh(&tr.flagMesh)
+	}
 	rl.UnloadTexture(tr.albedoTex)
 	rl.UnloadTexture(tr.cueTex)
 	rl.UnloadShader(tr.shader)
+	if tr.propShader.ID > 0 {
+		rl.UnloadShader(tr.propShader)
+	}
 }
 
-// Draw renders visible terrain chunks, rock formations, and map markers inside an active BeginMode3D block.
-func (tr *TerrainRenderer) Draw(view sim.View, minX, minY, maxX, maxY, orthoHeight float64) {
+// DrawShadowPass renders terrain chunks, rock formations, and map structures into the active shadow FBO.
+func (tr *TerrainRenderer) DrawShadowPass(sm *ShadowMap, minX, minY, maxX, maxY, orthoHeight float64) {
+	if tr == nil || sm == nil || !sm.Valid() {
+		return
+	}
+	ident := rl.MatrixIdentity()
+	mat := sm.DepthMaterial()
+	useLOD1 := orthoHeight > 320.0
+
+	for i := range tr.chunks {
+		ch := &tr.chunks[i]
+		if ch.maxX < minX || ch.minX > maxX || ch.maxY < minY || ch.minY > maxY {
+			continue
+		}
+		if useLOD1 {
+			rl.DrawMesh(ch.lod1.mesh, mat, ident)
+		} else {
+			rl.DrawMesh(ch.lod0.mesh, mat, ident)
+		}
+	}
+	if tr.rockMesh.VertexCount > 0 {
+		rl.DrawMesh(tr.rockMesh, mat, ident)
+	}
+	ter := tr.ter
+	for _, hq := range ter.Meta.HQs {
+		if hq.Pos.X+12 < minX || hq.Pos.X-12 > maxX || hq.Pos.Y+12 < minY || hq.Pos.Y-12 > maxY {
+			continue
+		}
+		y := ter.HeightAt(hq.Pos.X, hq.Pos.Y)
+		rl.DrawMesh(tr.hqMesh, mat, rl.MatrixTranslate(float32(hq.Pos.X), float32(y), float32(hq.Pos.Y)))
+	}
+	for _, fac := range ter.Meta.Factories {
+		if fac.Pos.X+10 < minX || fac.Pos.X-10 > maxX || fac.Pos.Y+10 < minY || fac.Pos.Y-10 > maxY {
+			continue
+		}
+		y := ter.HeightAt(fac.Pos.X, fac.Pos.Y)
+		rl.DrawMesh(tr.factoryMesh, mat, rl.MatrixTranslate(float32(fac.Pos.X), float32(y), float32(fac.Pos.Y)))
+	}
+	for _, sec := range ter.Meta.Sectors {
+		if !sec.HasFlag {
+			continue
+		}
+		if sec.FlagPos.X+8 < minX || sec.FlagPos.X-8 > maxX || sec.FlagPos.Y+8 < minY || sec.FlagPos.Y-8 > maxY {
+			continue
+		}
+		y := ter.HeightAt(sec.FlagPos.X, sec.FlagPos.Y)
+		rl.DrawMesh(tr.flagMesh, mat, rl.MatrixTranslate(float32(sec.FlagPos.X), float32(y), float32(sec.FlagPos.Y)))
+	}
+}
+
+// Draw renders visible terrain chunks, sector borders, shadowed rock formations, and map markers
+// inside an active BeginMode3D block.
+func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, maxY, orthoHeight float64) {
 	ter := view.Terrain()
 	ident := rl.MatrixIdentity()
+
+	if sm != nil && sm.Valid() {
+		texel := float32(1.0 / float64(sm.Size()))
+		tr.material.GetMap(rl.MapNormal).Texture = sm.DepthTexture()
+		rl.SetShaderValueMatrix(tr.shader, tr.locLightVP, sm.LightVP())
+		rl.SetShaderValue(tr.shader, tr.locShadowEnabled, []float32{1.0}, rl.ShaderUniformFloat)
+		rl.SetShaderValue(tr.shader, tr.locShadowTexelSize, []float32{texel}, rl.ShaderUniformFloat)
+
+		tr.propMat.GetMap(rl.MapNormal).Texture = sm.DepthTexture()
+		rl.SetShaderValueMatrix(tr.propShader, tr.propLocLightVP, sm.LightVP())
+		rl.SetShaderValue(tr.propShader, tr.propLocShadowOn, []float32{1.0}, rl.ShaderUniformFloat)
+		rl.SetShaderValue(tr.propShader, tr.propLocShadowTexel, []float32{texel}, rl.ShaderUniformFloat)
+	} else {
+		tr.material.GetMap(rl.MapNormal).Texture = rl.Texture2D{}
+		rl.SetShaderValue(tr.shader, tr.locShadowEnabled, []float32{0.0}, rl.ShaderUniformFloat)
+
+		tr.propMat.GetMap(rl.MapNormal).Texture = rl.Texture2D{}
+		rl.SetShaderValue(tr.propShader, tr.propLocShadowOn, []float32{0.0}, rl.ShaderUniformFloat)
+	}
 
 	useLOD1 := orthoHeight > 320.0
 	if useLOD1 {
@@ -280,11 +446,14 @@ func (tr *TerrainRenderer) Draw(view sim.View, minX, minY, maxX, maxY, orthoHeig
 	// Draw thin vector sector border polylines draped over terrain
 	drawSectorBorders(tr.sectorBorders, minX, minY, maxX, maxY)
 
-	// Draw rock formations (flat-shaded tapered low-poly prisms)
-	drawRockFormations(ter, minX, minY, maxX, maxY)
+	// Draw baked GPU rock formations (1 draw call, full directional lighting + shadow receiving)
+	if tr.rockMesh.VertexCount > 0 {
+		rl.DrawMesh(tr.rockMesh, tr.propMat, ident)
+	}
 
-	// Draw HQs, factories, and sector flags
-	drawMapMarkers(view, minX, minY, maxX, maxY)
+	// Draw HQs, factories, and sector flags using GPU meshes + shadow shader
+	tr.drawMapMarkers(view, minX, minY, maxX, maxY)
+	_ = ter
 }
 
 func buildChunkMesh(ter *terrain.Terrain, x0, y0, x1, y1, step int) meshBuf {
@@ -587,86 +756,116 @@ func uploadRGBA(img *image.RGBA) rl.Texture2D {
 	return tex
 }
 
-func drawRockFormations(ter *terrain.Terrain, minX, minY, maxX, maxY float64) {
-	sun := vec.V3(-0.65, 0.52, -0.55).Norm() // raylib Y-up
+// buildRockBatchMesh bakes all static map rock obstacles into a single GPU-resident flat-shaded mesh.
+func buildRockBatchMesh(ter *terrain.Terrain) rl.Mesh {
+	var mb MeshBuilder
 	for _, obs := range ter.Meta.Obstacles {
 		if obs.Type != "rock" || len(obs.Polygon) < 3 {
 			continue
 		}
-		if obs.Pos.X+obs.Scale*2 < minX || obs.Pos.X-obs.Scale*2 > maxX ||
-			obs.Pos.Y+obs.Scale*2 < minY || obs.Pos.Y-obs.Scale*2 > maxY {
-			continue
-		}
-		baseY := float32(ter.HeightAt(obs.Pos.X, obs.Pos.Y)) - 0.5
-		topY := baseY + float32(obs.Height)
-		cx, cz := float32(obs.Pos.X), float32(obs.Pos.Y)
-
-		// Soft blob shadow offset away from NW sun (+X, +Z)
-		rl.DrawCylinder(
-			rl.NewVector3(cx+float32(obs.Height)*0.32, baseY+0.6, cz+float32(obs.Height)*0.28),
-			float32(obs.Scale)*0.95, float32(obs.Scale)*0.95, 0.1, 8,
-			rl.NewColor(18, 22, 24, 95),
-		)
-
-		// Tapered prism: top ring inset 38% toward center for clean flat-shaded facets
+		baseY := ter.HeightAt(obs.Pos.X, obs.Pos.Y) - 0.5
+		topY := baseY + obs.Height
 		n := len(obs.Polygon)
-		topRing := make([]rl.Vector3, n)
-		botRing := make([]rl.Vector3, n)
-		for i, p := range obs.Polygon {
-			botRing[i] = rl.NewVector3(float32(p.X), baseY, float32(p.Y))
-			tp := obs.Pos.Lerp(p, 0.62)
-			topRing[i] = rl.NewVector3(float32(tp.X), topY, float32(tp.Y))
+
+		// Ensure polygon winds CCW in (X, Z) when viewed from +Y so side normals point outward
+		signedArea := 0.0
+		for i := 0; i < n; i++ {
+			a := obs.Polygon[i]
+			b := obs.Polygon[(i+1)%n]
+			signedArea += a.X*b.Y - b.X*a.Y
+		}
+		pts := make([]vec.Vec2, n)
+		if signedArea > 0 {
+			// In raylib (X right, Z down), clockwise in screen-down (X,Y) is CCW from +Y above;
+			// flip order if signedArea > 0 so bot[i]->top[i]->top[j]->bot[j] faces outward!
+			for i := 0; i < n; i++ {
+				pts[i] = obs.Polygon[n-1-i]
+			}
+		} else {
+			copy(pts, obs.Polygon)
 		}
 
-		topCenter := rl.NewVector3(cx, topY+0.6, cz)
-		// Subtle per-stone colour variation so outcrops and scattered stones look natural
+		botRing := make([]vec.Vec3, n)
+		topRing := make([]vec.Vec3, n)
+		for i, p := range pts {
+			botRing[i] = vec.V3(p.X, baseY, p.Y)
+			tp := obs.Pos.Lerp(p, 0.62)
+			topRing[i] = vec.V3(tp.X, topY, tp.Y)
+		}
+		topCenter := vec.V3(obs.Pos.X, topY+0.6, obs.Pos.Y)
+
 		tint := hashNoise(obs.ID*17, obs.ID*31) * 14.0
-		baseR, baseG, baseB := 118.0+tint, 115.0+tint*0.95, 108.0+tint*0.8
+		sideCol := rl.NewColor(clampByte(122+tint), clampByte(119+tint*0.95), clampByte(112+tint*0.8), 0)
+		topCol := rl.NewColor(clampByte(138+tint), clampByte(135+tint*0.95), clampByte(126+tint*0.8), 0)
+
 		for i := 0; i < n; i++ {
 			j := (i + 1) % n
-			// Side quad (two triangles) with flat-shaded directional lighting
-			a, b, c, d := botRing[i], botRing[j], topRing[j], topRing[i]
-			colSide := shadeFlat(a, b, c, sun, baseR, baseG, baseB)
-			rl.DrawTriangle3D(a, c, b, colSide)
-			rl.DrawTriangle3D(a, d, c, colSide)
-
-			// Top facet
-			colTop := shadeFlat(topCenter, topRing[i], topRing[j], sun, baseR+16, baseG+16, baseB+14)
-			rl.DrawTriangle3D(topCenter, topRing[j], topRing[i], colTop)
+			// Side quad outward normal
+			mb.AddQuad(botRing[i], botRing[j], topRing[j], topRing[i], sideCol)
+			// Top facet facing +Y
+			mb.AddTri(topCenter, topRing[i], topRing[j], topCol)
 		}
 	}
+	return mb.Upload()
 }
 
-func drawMapMarkers(view sim.View, minX, minY, maxX, maxY float64) {
-	ter := view.Terrain()
+func buildHQMesh() rl.Mesh {
+	var mb MeshBuilder
+	padCol := rl.NewColor(72, 76, 84, 0)
+	bodyCol := rl.NewColor(255, 255, 255, 160)
+	roofCol := rl.NewColor(255, 255, 255, 240)
+	mb.AddBox(0, 0.55, 0, 11.2, 1.1, 11.2, padCol)
+	mb.AddBox(0, 2.25, 0, 7.4, 2.3, 7.4, bodyCol)
+	mb.AddBox(0, 3.65, 0, 4.4, 0.5, 4.4, roofCol)
+	return mb.Upload()
+}
 
-	// HQs: fortified team-colored command bases
+func buildFactoryMesh() rl.Mesh {
+	var mb MeshBuilder
+	padCol := rl.NewColor(86, 88, 92, 0)
+	bayCol := rl.NewColor(255, 255, 255, 160)
+	roofCol := rl.NewColor(255, 255, 255, 240)
+	mb.AddBox(0, 0.45, 0, 8.6, 0.9, 7.2, padCol)
+	mb.AddBox(-1.6, 1.85, 0, 3.6, 1.9, 5.4, bayCol)
+	mb.AddBox(-1.6, 2.95, 0, 2.6, 0.3, 4.4, roofCol)
+	return mb.Upload()
+}
+
+func buildFlagMesh() rl.Mesh {
+	var mb MeshBuilder
+	poleCol := rl.NewColor(210, 216, 224, 0)
+	pennantCol := rl.NewColor(255, 255, 255, 240)
+	mb.AddCylinder(0, 0, 6.5, 0, 0.28, 0.24, 6, poleCol)
+	mb.AddBox(1.55, 5.4, 0, 2.9, 1.6, 0.32, pennantCol)
+	return mb.Upload()
+}
+
+func (tr *TerrainRenderer) drawMapMarkers(view sim.View, minX, minY, maxX, maxY float64) {
+	ter := view.Terrain()
+	setTeam := func(owner int) {
+		hull, accent := markerPalette(owner)
+		rl.SetShaderValue(tr.propShader, tr.propLocTeamColor, hull[:], rl.ShaderUniformVec3)
+		rl.SetShaderValue(tr.propShader, tr.propLocTeamAccent, accent[:], rl.ShaderUniformVec3)
+	}
+
 	for _, hq := range ter.Meta.HQs {
 		if hq.Pos.X+12 < minX || hq.Pos.X-12 > maxX || hq.Pos.Y+12 < minY || hq.Pos.Y-12 > maxY {
 			continue
 		}
 		y := float32(ter.HeightAt(hq.Pos.X, hq.Pos.Y))
-		pos := rl.NewVector3(float32(hq.Pos.X), y+1.2, float32(hq.Pos.Y))
-		teamCol := teamColor(hq.Player)
-		rl.DrawCube(rl.NewVector3(pos.X, y+0.5, pos.Z), 11.0, 1.2, 11.0, rl.NewColor(68, 72, 78, 255))
-		rl.DrawCube(rl.NewVector3(pos.X, y+2.0, pos.Z), 7.2, 2.4, 7.2, teamCol)
-		rl.DrawCubeWires(rl.NewVector3(pos.X, y+2.0, pos.Z), 7.2, 2.4, 7.2, rl.NewColor(25, 28, 32, 255))
+		setTeam(hq.Player)
+		rl.DrawMesh(tr.hqMesh, tr.propMat, rl.MatrixTranslate(float32(hq.Pos.X), y, float32(hq.Pos.Y)))
 	}
 
-	// Factories: industrial pads
 	for _, fac := range ter.Meta.Factories {
 		if fac.Pos.X+10 < minX || fac.Pos.X-10 > maxX || fac.Pos.Y+10 < minY || fac.Pos.Y-10 > maxY {
 			continue
 		}
 		y := float32(ter.HeightAt(fac.Pos.X, fac.Pos.Y))
-		owner := view.SectorOwner(fac.SectorID)
-		accent := teamColor(owner)
-		rl.DrawCube(rl.NewVector3(float32(fac.Pos.X), y+0.4, float32(fac.Pos.Y)), 8.5, 0.9, 7.0, rl.NewColor(84, 86, 88, 255))
-		rl.DrawCube(rl.NewVector3(float32(fac.Pos.X)-1.5, y+1.6, float32(fac.Pos.Y)), 3.5, 2.0, 5.2, accent)
-		rl.DrawCubeWires(rl.NewVector3(float32(fac.Pos.X), y+0.4, float32(fac.Pos.Y)), 8.5, 0.9, 7.0, rl.NewColor(32, 34, 38, 255))
+		setTeam(view.SectorOwner(fac.SectorID))
+		rl.DrawMesh(tr.factoryMesh, tr.propMat, rl.MatrixTranslate(float32(fac.Pos.X), y, float32(fac.Pos.Y)))
 	}
 
-	// Sector flags: pole + pennant + capture ring
 	for _, sec := range ter.Meta.Sectors {
 		if !sec.HasFlag {
 			continue
@@ -676,14 +875,25 @@ func drawMapMarkers(view sim.View, minX, minY, maxX, maxY float64) {
 		}
 		y := float32(ter.HeightAt(sec.FlagPos.X, sec.FlagPos.Y))
 		owner := view.SectorOwner(sec.ID)
-		col := teamColor(owner)
+		setTeam(owner)
 		fx, fz := float32(sec.FlagPos.X), float32(sec.FlagPos.Y)
+		rl.DrawMesh(tr.flagMesh, tr.propMat, rl.MatrixTranslate(fx, y, fz))
+		// Crisp capture radius ring (4 units)
+		rl.DrawCylinderWires(rl.NewVector3(fx, y+0.15, fz), 4.0, 4.0, 0.08, 24, teamColor(owner))
+	}
+}
 
-		// Capture radius ring (4 units)
-		rl.DrawCylinderWires(rl.NewVector3(fx, y+0.15, fz), 4.0, 4.0, 0.1, 20, col)
-		// Pole + pennant
-		rl.DrawCylinder(rl.NewVector3(fx, y, fz), 0.3, 0.3, 6.5, 6, rl.NewColor(220, 224, 230, 255))
-		rl.DrawCube(rl.NewVector3(fx+1.5, y+5.3, fz), 2.8, 1.6, 0.35, col)
+func markerPalette(player int) (hull [3]float32, accent [3]float32) {
+	switch player {
+	case 0:
+		return [3]float32{64.0 / 255.0, 146.0 / 255.0, 236.0 / 255.0},
+			[3]float32{106.0 / 255.0, 186.0 / 255.0, 255.0 / 255.0}
+	case 1:
+		return [3]float32{224.0 / 255.0, 72.0 / 255.0, 68.0 / 255.0},
+			[3]float32{255.0 / 255.0, 114.0 / 255.0, 102.0 / 255.0}
+	default:
+		return [3]float32{210.0 / 255.0, 182.0 / 255.0, 68.0 / 255.0},
+			[3]float32{242.0 / 255.0, 214.0 / 255.0, 88.0 / 255.0}
 	}
 }
 
@@ -696,18 +906,6 @@ func teamColor(player int) rl.Color {
 	default:
 		return rl.NewColor(235, 205, 72, 255)
 	}
-}
-
-func shadeFlat(a, b, c rl.Vector3, sun vec.Vec3, r, g, bl float64) rl.Color {
-	u := vec.V3(float64(b.X-a.X), float64(b.Y-a.Y), float64(b.Z-a.Z))
-	v := vec.V3(float64(c.X-a.X), float64(c.Y-a.Y), float64(c.Z-a.Z))
-	n := u.Cross(v).Norm()
-	if n.Y < 0 {
-		n = n.Scale(-1)
-	}
-	ndotl := math.Max(0, n.Dot(sun))
-	s := 0.52 + 0.55*ndotl
-	return rl.NewColor(clampByte(r*s), clampByte(g*s), clampByte(bl*s), 255)
 }
 
 func rgbToFloat3(c data.RGB) []float32 {
