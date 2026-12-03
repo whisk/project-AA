@@ -287,6 +287,7 @@ func renderSequences(outDir string, gd *data.GameData) error {
 			view := sim.NewStaticView(sc.Terrain, gd)
 			tr := render.NewTerrainRenderer(view)
 			ur := render.NewUnitRenderer(tr.SunDir())
+			ur.BindTerrainCue(tr)
 
 			cam := client.NewCamera(sc.Terrain.Width, sc.Terrain.Height, 90.0)
 			cam.X, cam.Y = sc.DefaultCamX, sc.DefaultCamY
@@ -402,6 +403,7 @@ func runInteractive(initialScene, initialBackend string, gd *data.GameData) erro
 		view = sim.NewStaticView(sc.Terrain, gd)
 		tr = render.NewTerrainRenderer(view)
 		ur = render.NewUnitRenderer(tr.SunDir())
+		ur.BindTerrainCue(tr)
 		cam = client.NewCamera(sc.Terrain.Width, sc.Terrain.Height, 90.0)
 		cam.X, cam.Y = sc.DefaultCamX, sc.DefaultCamY
 		cam.OrthoHeight = sc.DefaultZoom

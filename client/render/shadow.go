@@ -22,6 +22,7 @@ type ShadowMap struct {
 	depthShader rl.Shader
 	depthMat    rl.Material
 	lightVP     rl.Matrix
+	texelWorld  float32
 	valid       bool
 }
 
@@ -105,6 +106,25 @@ func (sm *ShadowMap) Size() int32 {
 	return sm.size
 }
 
+// TexelWorld returns the world-space size of one shadow-map texel for the latest pass.
+func (sm *ShadowMap) TexelWorld() float32 {
+	if sm == nil || sm.texelWorld <= 0 {
+		return 0.1
+	}
+	return sm.texelWorld
+}
+
+// SetSolidCasterCulling toggles front-face culling during the shadow pass for closed solid
+// meshes (tanks, rocks, buildings), eliminating self-shadow acne without Peter Panning.
+func (sm *ShadowMap) SetSolidCasterCulling(front bool) {
+	rl.DrawRenderBatchActive()
+	if front {
+		rl.SetCullFace(0) // RL_CULL_FACE_FRONT
+	} else {
+		rl.SetCullFace(1) // RL_CULL_FACE_BACK
+	}
+}
+
 // Unload releases GPU FBO, depth texture, and shader resources.
 func (sm *ShadowMap) Unload() {
 	if sm == nil {
@@ -159,6 +179,7 @@ func (sm *ShadowMap) BeginPass(sunDir vec.Vec3, minX, minY, maxX, maxY, baseY fl
 	lightUp := sun.Cross(lightRight).Norm()
 
 	texelWorld := (2.0 * span) / float64(sm.size)
+	sm.texelWorld = float32(texelWorld)
 	rawTarget := vec.V3(cx, baseY, cz)
 	u := math.Round(rawTarget.Dot(lightRight)/texelWorld) * texelWorld
 	v := math.Round(rawTarget.Dot(lightUp)/texelWorld) * texelWorld
@@ -212,6 +233,7 @@ func (sm *ShadowMap) EndPass() {
 		return
 	}
 	rl.DrawRenderBatchActive()
+	rl.SetCullFace(1) // restore RL_CULL_FACE_BACK
 	rl.EndMode3D()
 	rl.ColorMask(true, true, true, true)
 	rl.EnableColorBlend()

@@ -41,14 +41,16 @@ type UnitRenderer struct {
 	turretMeshes [unitKindCount]rl.Mesh
 	turretOffY   [unitKindCount]float64
 
-	shader             rl.Shader
-	material           rl.Material
-	locLightVP         int32
-	locSunDir          int32
-	locTeamColor       int32
-	locTeamAccent      int32
-	locShadowEnabled   int32
-	locShadowTexelSize int32
+	shader              rl.Shader
+	material            rl.Material
+	locLightVP          int32
+	locSunDir           int32
+	locTeamColor        int32
+	locTeamAccent       int32
+	locShadowEnabled    int32
+	locShadowTexelSize  int32
+	locTerrainSize      int32
+	locHasTerrainCue    int32
 }
 
 // NewUnitRenderer compiles the unified unit/prop lit+shadowed shader and uploads cached GPU meshes.
@@ -62,9 +64,12 @@ func NewUnitRenderer(sunDir vec.Vec3) *UnitRenderer {
 	ur.locTeamAccent = rl.GetShaderLocation(ur.shader, "teamAccent")
 	ur.locShadowEnabled = rl.GetShaderLocation(ur.shader, "shadowEnabled")
 	ur.locShadowTexelSize = rl.GetShaderLocation(ur.shader, "shadowTexelSize")
+	ur.locTerrainSize = rl.GetShaderLocation(ur.shader, "terrainSize")
+	ur.locHasTerrainCue = rl.GetShaderLocation(ur.shader, "hasTerrainCue")
 
 	s := sunDir.Norm()
 	rl.SetShaderValue(ur.shader, ur.locSunDir, []float32{float32(s.X), float32(s.Y), float32(s.Z)}, rl.ShaderUniformVec3)
+	rl.SetShaderValue(ur.shader, ur.locHasTerrainCue, []float32{0.0}, rl.ShaderUniformFloat)
 
 	ur.material = rl.LoadMaterialDefault()
 	ur.material.Shader = ur.shader
@@ -73,6 +78,18 @@ func NewUnitRenderer(sunDir vec.Vec3) *UnitRenderer {
 		ur.hullMeshes[k], ur.turretMeshes[k], ur.turretOffY[k] = buildTankArchetype(k)
 	}
 	return ur
+}
+
+// BindTerrainCue binds the terrain's prebaked cliff-shadow volume texture so units darken
+// naturally when entering cliff shadows and brighten when rising above them.
+func (ur *UnitRenderer) BindTerrainCue(tr *TerrainRenderer) {
+	if ur == nil || tr == nil {
+		return
+	}
+	w, h := tr.WorldSize()
+	ur.material.GetMap(rl.MapSpecular).Texture = tr.CueTexture()
+	rl.SetShaderValue(ur.shader, ur.locTerrainSize, []float32{w, h}, rl.ShaderUniformVec2)
+	rl.SetShaderValue(ur.shader, ur.locHasTerrainCue, []float32{1.0}, rl.ShaderUniformFloat)
 }
 
 // Unload frees all cached GPU meshes and the unit shader.
@@ -99,6 +116,7 @@ func (ur *UnitRenderer) DrawShadowPass(sm *ShadowMap, ter *terrain.Terrain, item
 	if ur == nil || sm == nil || !sm.Valid() {
 		return
 	}
+	sm.SetSolidCasterCulling(true)
 	mat := sm.DepthMaterial()
 	for i := range items {
 		it := &items[i]
@@ -117,6 +135,7 @@ func (ur *UnitRenderer) DrawShadowPass(sm *ShadowMap, ter *terrain.Terrain, item
 			rl.DrawMesh(ur.turretMeshes[it.Kind], mat, turMat)
 		}
 	}
+	sm.SetSolidCasterCulling(false)
 }
 
 // Draw renders all visible 3D tanks and wrecks with directional lighting and PCF shadow receiving.

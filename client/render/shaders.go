@@ -43,8 +43,8 @@ void main() {
     fragWorldPos = wp.xyz;
     fragNormal = normalize(mat3(matModel) * vertexNormal);
     fragColor = vertexColor;
-    // Slight normal offset along world normal eliminates shadow acne on sloped armor faces
-    fragLightSpace = lightVP * vec4(wp.xyz + fragNormal * 0.14, 1.0);
+    // Solid casters use front-face culling in the shadow pass, so only a tiny normal offset is needed
+    fragLightSpace = lightVP * vec4(wp.xyz + fragNormal * 0.03, 1.0);
     gl_Position = mvp * vec4(vertexPosition, 1.0);
 }
 `
@@ -56,31 +56,64 @@ in vec3 fragNormal;
 in vec4 fragColor;
 in vec4 fragLightSpace;
 
-uniform sampler2D texture2; // directional shadow depth map (bound via MapNormal)
+uniform sampler2D texture1; // terrain cue texture: R=baked cliff shadow, A=shadow ceiling height (bound via MapSpecular)
+uniform sampler2D texture2; // directional shadow depth map of 3D objects (bound via MapNormal)
 uniform vec3 sunDir;
 uniform vec3 teamColor;
 uniform vec3 teamAccent;
 uniform float shadowEnabled;
 uniform float shadowTexelSize;
+uniform vec2 terrainSize;
+uniform float hasTerrainCue;
 
 out vec4 finalColor;
 
-float sampleShadowPCF(vec4 lightPos, float ndotl) {
+// Bilinear-filtered shadow comparison removes point-sample staircasing on shadow borders.
+float shadowTapBilinear(vec2 uv, float cmpZ) {
+    vec2 texPos = uv / shadowTexelSize - vec2(0.5);
+    vec2 f = fract(texPos);
+    vec2 baseUV = (floor(texPos) + vec2(0.5)) * shadowTexelSize;
+
+    float d00 = texture(texture2, baseUV).r;
+    float d10 = texture(texture2, baseUV + vec2(shadowTexelSize, 0.0)).r;
+    float d01 = texture(texture2, baseUV + vec2(0.0, shadowTexelSize)).r;
+    float d11 = texture(texture2, baseUV + vec2(shadowTexelSize, shadowTexelSize)).r;
+
+    float s00 = (cmpZ <= d00) ? 1.0 : 0.0;
+    float s10 = (cmpZ <= d10) ? 1.0 : 0.0;
+    float s01 = (cmpZ <= d01) ? 1.0 : 0.0;
+    float s11 = (cmpZ <= d11) ? 1.0 : 0.0;
+
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+float sampleShadowPCF(vec4 lightPos) {
     if (shadowEnabled < 0.5) return 1.0;
     vec3 proj = lightPos.xyz / max(lightPos.w, 0.0001);
     proj = proj * 0.5 + 0.5;
     if (proj.x <= 0.002 || proj.x >= 0.998 || proj.y <= 0.002 || proj.y >= 0.998 || proj.z > 1.0 || proj.z < 0.0) {
         return 1.0;
     }
-    float bias = max(0.0012 * (1.0 - ndotl), 0.00045);
+    // Front-face-culled solid shadow map needs only a tiny depth bias (~0.10u)
+    float cmpZ = proj.z - 0.00028;
+
+    vec2 off = vec2(shadowTexelSize * 0.55);
     float lit = 0.0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            float d = texture(texture2, proj.xy + vec2(float(x), float(y)) * shadowTexelSize).r;
-            lit += (proj.z - bias <= d) ? 1.0 : 0.0;
-        }
-    }
-    return lit / 9.0;
+    lit += shadowTapBilinear(proj.xy + vec2(-off.x, -off.y), cmpZ);
+    lit += shadowTapBilinear(proj.xy + vec2(+off.x, -off.y), cmpZ);
+    lit += shadowTapBilinear(proj.xy + vec2(-off.x, +off.y), cmpZ);
+    lit += shadowTapBilinear(proj.xy + vec2(+off.x, +off.y), cmpZ);
+    return lit * 0.25;
+}
+
+float sampleTerrainCliffShadow(vec3 wp) {
+    if (hasTerrainCue < 0.5 || terrainSize.x <= 1.0 || terrainSize.y <= 1.0) return 1.0;
+    vec2 uv = clamp(wp.xz / terrainSize, vec2(0.0), vec2(1.0));
+    vec4 cue = texture(texture1, uv);
+    // cue.a encodes the world elevation of the cliff shadow ceiling (normalized over 0..48u)
+    float shadowCeilY = cue.a * 48.0;
+    float inHeight = 1.0 - smoothstep(shadowCeilY - 1.5, shadowCeilY + 0.5, wp.y);
+    return mix(1.0, cue.r, inHeight);
 }
 
 void main() {
@@ -100,11 +133,12 @@ void main() {
     vec3 N = normalize(fragNormal);
     vec3 L = normalize(sunDir);
     float ndotl = clamp(dot(N, L), 0.0, 1.0);
-    float shadow = sampleShadowPCF(fragLightSpace, ndotl);
+    float objShadow = sampleShadowPCF(fragLightSpace);
+    float cliffShadow = sampleTerrainCliffShadow(fragWorldPos);
+    float shadow = min(objShadow, cliffShadow);
 
     // Match terrain lighting warmth while keeping silhouettes crisp from 90° top-down
     vec3 ambient = vec3(0.46, 0.50, 0.56);
-    // Subtle top-facing hemisphere boost so upper armor reads cleanly over dark tracks/cliffs
     float hemi = 0.06 * clamp(N.y, 0.0, 1.0);
     vec3 sunLight = vec3(0.76, 0.73, 0.66) * (0.14 + 0.86 * ndotl) * mix(0.36, 1.0, shadow);
 

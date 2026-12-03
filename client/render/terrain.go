@@ -38,8 +38,9 @@ void main() {
     fragWorldPos = wp.xyz;
     fragTexCoord = vertexTexCoord;
     fragNormal = normalize(mat3(matModel) * vertexNormal);
-    // Normal offset avoids terrain self-shadow acne on rolling hills and cliff rims
-    fragLightSpace = lightVP * vec4(wp.xyz + fragNormal * 0.22, 1.0);
+    // Terrain is not rendered into the dynamic object shadow map (terrain self-shadow comes from
+    // prebaked cueTex.r), so zero normal offset keeps rock/unit/HQ shadows anchored flush to the ground!
+    fragLightSpace = lightVP * wp;
     gl_Position = mvp * vec4(vertexPosition, 1.0);
 }
 `
@@ -52,8 +53,8 @@ in vec3 fragNormal;
 in vec4 fragLightSpace;
 
 uniform sampler2D texture0; // albedo + biome grain + sector tint
-uniform sampler2D texture1; // R=baked terrain shadow, G=cliff edge/AO, B=water depth
-uniform sampler2D texture2; // real-time directional shadow depth map (bound via MapNormal)
+uniform sampler2D texture1; // R=baked terrain shadow, G=cliff edge/AO, B=water depth, A=shadow ceiling
+uniform sampler2D texture2; // real-time directional shadow depth map of 3D objects (bound via MapNormal)
 
 uniform vec3 sunDir;
 uniform float contourInterval;
@@ -66,26 +67,46 @@ uniform float shadowTexelSize;
 
 out vec4 finalColor;
 
-float sampleShadowPCF(vec4 lightPos, float ndotl) {
+// Bilinear-filtered shadow comparison removes nearest-neighbor staircase artifacts on shadow edges.
+float shadowTapBilinear(vec2 uv, float cmpZ) {
+    vec2 texPos = uv / shadowTexelSize - vec2(0.5);
+    vec2 f = fract(texPos);
+    vec2 baseUV = (floor(texPos) + vec2(0.5)) * shadowTexelSize;
+
+    float d00 = texture(texture2, baseUV).r;
+    float d10 = texture(texture2, baseUV + vec2(shadowTexelSize, 0.0)).r;
+    float d01 = texture(texture2, baseUV + vec2(0.0, shadowTexelSize)).r;
+    float d11 = texture(texture2, baseUV + vec2(shadowTexelSize, shadowTexelSize)).r;
+
+    float s00 = (cmpZ <= d00) ? 1.0 : 0.0;
+    float s10 = (cmpZ <= d10) ? 1.0 : 0.0;
+    float s01 = (cmpZ <= d01) ? 1.0 : 0.0;
+    float s11 = (cmpZ <= d11) ? 1.0 : 0.0;
+
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+float sampleShadowPCF(vec4 lightPos) {
     if (shadowEnabled < 0.5) return 1.0;
     vec3 proj = lightPos.xyz / max(lightPos.w, 0.0001);
     proj = proj * 0.5 + 0.5;
     if (proj.x <= 0.0 || proj.x >= 1.0 || proj.y <= 0.0 || proj.y >= 1.0 || proj.z > 1.0 || proj.z < 0.0) {
         return 1.0;
     }
-    // Smooth fade over outer 4% border so distant zoomed-out terrain falls back cleanly to baked shadow
     float edge = min(min(proj.x, 1.0 - proj.x), min(proj.y, 1.0 - proj.y));
     float borderFade = smoothstep(0.0, 0.04, edge);
 
-    float bias = max(0.0018 * (1.0 - ndotl), 0.00055);
+    // Since terrain chunks are excluded from the dynamic shadow map, terrain never self-shadows:
+    // ultra-tight bias (~0.04u) completely eliminates Peter Panning / hovering stone gaps!
+    float cmpZ = proj.z - 0.00012;
+
+    vec2 off = vec2(shadowTexelSize * 0.55);
     float lit = 0.0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            float d = texture(texture2, proj.xy + vec2(float(x), float(y)) * shadowTexelSize).r;
-            lit += (proj.z - bias <= d) ? 1.0 : 0.0;
-        }
-    }
-    float pcf = lit / 9.0;
+    lit += shadowTapBilinear(proj.xy + vec2(-off.x, -off.y), cmpZ);
+    lit += shadowTapBilinear(proj.xy + vec2(+off.x, -off.y), cmpZ);
+    lit += shadowTapBilinear(proj.xy + vec2(-off.x, +off.y), cmpZ);
+    lit += shadowTapBilinear(proj.xy + vec2(+off.x, +off.y), cmpZ);
+    float pcf = lit * 0.25;
     return mix(1.0, pcf, borderFade);
 }
 
@@ -111,9 +132,9 @@ void main() {
     vec3 landCol = mix(albedo, highTint, bandT);
     landCol *= (0.90 + clamp(bandSmooth * 0.07, 0.0, 0.24));
 
-    // 2. Hillshading from NW directional sun + combined real-time & baked cast shadows
+    // 2. Hillshading from NW directional sun + combined real-time object & baked terrain shadows
     float ndotl = clamp(dot(N, L), 0.0, 1.0);
-    float dynShadow = sampleShadowPCF(fragLightSpace, ndotl);
+    float dynShadow = sampleShadowPCF(fragLightSpace);
     float shadow = min(dynShadow, bakedShadow);
 
     vec3 ambient = vec3(0.48, 0.52, 0.57);
@@ -204,14 +225,16 @@ type TerrainRenderer struct {
 	locShadowTexelSize int32
 
 	// Lit + shadowed shader for static props (rocks, HQs, factories, flags)
-	propShader          rl.Shader
-	propMat             rl.Material
-	propLocLightVP      int32
-	propLocSunDir       int32
-	propLocTeamColor    int32
-	propLocTeamAccent   int32
-	propLocShadowOn     int32
-	propLocShadowTexel  int32
+	propShader             rl.Shader
+	propMat                rl.Material
+	propLocLightVP         int32
+	propLocSunDir          int32
+	propLocTeamColor       int32
+	propLocTeamAccent      int32
+	propLocShadowOn        int32
+	propLocShadowTexel     int32
+	propLocTerrainSize     int32
+	propLocHasTerrainCue   int32
 
 	VisibleChunks int
 	TotalChunks   int
@@ -221,6 +244,16 @@ type TerrainRenderer struct {
 // SunDir returns the normalized sun direction vector in raylib Y-up coordinates.
 func (tr *TerrainRenderer) SunDir() vec.Vec3 {
 	return tr.sunDir
+}
+
+// CueTexture returns the prebaked terrain shadow/cliff-AO/water cue texture for unit cliff shadowing.
+func (tr *TerrainRenderer) CueTexture() rl.Texture2D {
+	return tr.cueTex
+}
+
+// WorldSize returns the terrain width and height in world units (X, Z).
+func (tr *TerrainRenderer) WorldSize() (float32, float32) {
+	return float32(tr.ter.Width - 1), float32(tr.ter.Height - 1)
 }
 
 // NewTerrainRenderer builds chunked meshes, baked GPU rock/marker meshes, cue textures, and GLSL 330 shaders.
@@ -266,7 +299,11 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	tr.propLocTeamAccent = rl.GetShaderLocation(tr.propShader, "teamAccent")
 	tr.propLocShadowOn = rl.GetShaderLocation(tr.propShader, "shadowEnabled")
 	tr.propLocShadowTexel = rl.GetShaderLocation(tr.propShader, "shadowTexelSize")
+	tr.propLocTerrainSize = rl.GetShaderLocation(tr.propShader, "terrainSize")
+	tr.propLocHasTerrainCue = rl.GetShaderLocation(tr.propShader, "hasTerrainCue")
 	rl.SetShaderValue(tr.propShader, tr.propLocSunDir, []float32{float32(sunVec.X), float32(sunVec.Y), float32(sunVec.Z)}, rl.ShaderUniformVec3)
+	rl.SetShaderValue(tr.propShader, tr.propLocTerrainSize, []float32{float32(ter.Width - 1), float32(ter.Height - 1)}, rl.ShaderUniformVec2)
+	rl.SetShaderValue(tr.propShader, tr.propLocHasTerrainCue, []float32{1.0}, rl.ShaderUniformFloat)
 	tr.propMat = rl.LoadMaterialDefault()
 	tr.propMat.Shader = tr.propShader
 
@@ -280,6 +317,8 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	rl.SetTextureWrap(tr.albedoTex, rl.WrapClamp)
 	rl.SetTextureFilter(tr.cueTex, rl.FilterBilinear)
 	rl.SetTextureWrap(tr.cueTex, rl.WrapClamp)
+
+	tr.propMat.GetMap(rl.MapSpecular).Texture = tr.cueTex
 
 	tr.material = rl.LoadMaterialDefault()
 	tr.material.Shader = tr.shader
@@ -346,26 +385,19 @@ func (tr *TerrainRenderer) Unload() {
 	}
 }
 
-// DrawShadowPass renders terrain chunks, rock formations, and map structures into the active shadow FBO.
+// DrawShadowPass renders solid 3D map props (rocks, HQs, factories, flags) into the active shadow FBO.
+// Terrain chunks are intentionally excluded because terrain-onto-terrain shadows are prebaked cleanly
+// in cueTex.r — keeping terrain out of the depth map eliminates all slope acne AND Peter Panning!
 func (tr *TerrainRenderer) DrawShadowPass(sm *ShadowMap, minX, minY, maxX, maxY, orthoHeight float64) {
 	if tr == nil || sm == nil || !sm.Valid() {
 		return
 	}
 	ident := rl.MatrixIdentity()
 	mat := sm.DepthMaterial()
-	useLOD1 := orthoHeight > 320.0
+	_ = orthoHeight
 
-	for i := range tr.chunks {
-		ch := &tr.chunks[i]
-		if ch.maxX < minX || ch.minX > maxX || ch.maxY < minY || ch.minY > maxY {
-			continue
-		}
-		if useLOD1 {
-			rl.DrawMesh(ch.lod1.mesh, mat, ident)
-		} else {
-			rl.DrawMesh(ch.lod0.mesh, mat, ident)
-		}
-	}
+	// Watertight solid props use front-face culling in the shadow pass so sun-facing facets never self-shadow!
+	sm.SetSolidCasterCulling(true)
 	if tr.rockMesh.VertexCount > 0 {
 		rl.DrawMesh(tr.rockMesh, mat, ident)
 	}
@@ -394,6 +426,7 @@ func (tr *TerrainRenderer) DrawShadowPass(sm *ShadowMap, minX, minY, maxX, maxY,
 		y := ter.HeightAt(sec.FlagPos.X, sec.FlagPos.Y)
 		rl.DrawMesh(tr.flagMesh, mat, rl.MatrixTranslate(float32(sec.FlagPos.X), float32(y), float32(sec.FlagPos.Y)))
 	}
+	sm.SetSolidCasterCulling(false)
 }
 
 // Draw renders visible terrain chunks, sector borders, shadowed rock formations, and map markers
@@ -652,9 +685,12 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 			h0 := float64(ter.Heights[y*w+x])
 			surf := ter.SurfaceAt(float64(x), float64(y))
 
-			// 1. Cast shadow raymarch toward NW sun (0.5-unit bilinear steps avoid dotted trails)
+			// 1. Cast shadow raymarch toward NW sun (0.5-unit bilinear steps avoid dotted trails).
+			// Also record the exact 3D elevation of the shadow ceiling (stored in cue.A) so airborne
+			// units or tall peaks rising above a cliff's shadow naturally catch full sunlight.
 			baseH := math.Max(h0, ter.WaterLevel)
 			shadowVal := 1.0
+			shadowCeil := baseH
 			for d := 0.75; d <= 52.0; d += 0.5 {
 				sx := float64(x) + stepXY.X*d
 				sy := float64(y) + stepXY.Y*d
@@ -665,7 +701,9 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 				rayH := baseH + tanElev*d
 				if shH > rayH+0.25 {
 					shadowVal = 0.0
-					break
+					if c := shH - tanElev*d; c > shadowCeil {
+						shadowCeil = c
+					}
 				}
 			}
 
@@ -709,7 +747,7 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 				R: clampByte(shadowVal * 255.0),
 				G: clampByte(cliffAO * 255.0),
 				B: clampByte(waterMask * 255.0),
-				A: 255,
+				A: clampByte((shadowCeil / 48.0) * 255.0),
 			})
 		}
 	}
@@ -793,6 +831,7 @@ func buildRockBatchMesh(ter *terrain.Terrain) rl.Mesh {
 			topRing[i] = vec.V3(tp.X, topY, tp.Y)
 		}
 		topCenter := vec.V3(obs.Pos.X, topY+0.6, obs.Pos.Y)
+		botCenter := vec.V3(obs.Pos.X, baseY, obs.Pos.Y)
 
 		tint := hashNoise(obs.ID*17, obs.ID*31) * 14.0
 		sideCol := rl.NewColor(clampByte(122+tint), clampByte(119+tint*0.95), clampByte(112+tint*0.8), 0)
@@ -804,6 +843,8 @@ func buildRockBatchMesh(ter *terrain.Terrain) rl.Mesh {
 			mb.AddQuad(botRing[i], botRing[j], topRing[j], topRing[i], sideCol)
 			// Top facet facing +Y
 			mb.AddTri(topCenter, topRing[i], topRing[j], topCol)
+			// Bottom cap facing -Y (makes rock watertight for front-face-culled shadow casting)
+			mb.AddTri(botCenter, botRing[j], botRing[i], sideCol)
 		}
 	}
 	return mb.Upload()
@@ -814,7 +855,8 @@ func buildHQMesh() rl.Mesh {
 	padCol := rl.NewColor(72, 76, 84, 0)
 	bodyCol := rl.NewColor(255, 255, 255, 160)
 	roofCol := rl.NewColor(255, 255, 255, 240)
-	mb.AddBox(0, 0.55, 0, 11.2, 1.1, 11.2, padCol)
+	// Base pad extends -0.4 below Y=0 so it sits firmly planted on gentle slopes with zero shadow gap
+	mb.AddBox(0, 0.35, 0, 11.2, 1.5, 11.2, padCol)
 	mb.AddBox(0, 2.25, 0, 7.4, 2.3, 7.4, bodyCol)
 	mb.AddBox(0, 3.65, 0, 4.4, 0.5, 4.4, roofCol)
 	return mb.Upload()
@@ -825,7 +867,7 @@ func buildFactoryMesh() rl.Mesh {
 	padCol := rl.NewColor(86, 88, 92, 0)
 	bayCol := rl.NewColor(255, 255, 255, 160)
 	roofCol := rl.NewColor(255, 255, 255, 240)
-	mb.AddBox(0, 0.45, 0, 8.6, 0.9, 7.2, padCol)
+	mb.AddBox(0, 0.25, 0, 8.6, 1.3, 7.2, padCol)
 	mb.AddBox(-1.6, 1.85, 0, 3.6, 1.9, 5.4, bayCol)
 	mb.AddBox(-1.6, 2.95, 0, 2.6, 0.3, 4.4, roofCol)
 	return mb.Upload()
