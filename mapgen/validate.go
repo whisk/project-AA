@@ -1,0 +1,330 @@
+package mapgen
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/whisk/project-aa/mapfmt"
+	"github.com/whisk/project-aa/vec"
+)
+
+// ValidationIssue describes a problem found during map validation, annotated with sketch-cell coordinates.
+type ValidationIssue struct {
+	Severity   string // "error" or "warning"
+	SketchCell [2]int
+	Message    string
+}
+
+func (v ValidationIssue) String() string {
+	return fmt.Sprintf("[%s] cell (%d,%d): %s", v.Severity, v.SketchCell[0], v.SketchCell[1], v.Message)
+}
+
+type classRadius struct {
+	Name   string
+	Radius float64
+}
+
+var validateClasses = []classRadius{
+	{"S", 1.5},
+	{"M", 2.2},
+	{"L", 3.2},
+	{"XL", 5.5},
+}
+
+// Validate checks marker clearance/hazards and reachability for every size class.
+func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []ValidationIssue {
+	var issues []ValidationIssue
+	sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
+	w, h := pkg.Meta.Width, pkg.Meta.Height
+	cs := float64(mapfmt.SurfaceCellSize)
+
+	// Build impassable cell mask on the 2-unit grid: water, lava, cliffs, static obstacles.
+	impassable := make([]bool, sw*sh)
+	for cy := 0; cy < sh; cy++ {
+		wy := cy*mapfmt.SurfaceCellSize + 1
+		for cx := 0; cx < sw; cx++ {
+			wx := cx*mapfmt.SurfaceCellSize + 1
+			idx := cy*sw + cx
+			if pkg.Surfaces[idx] == SurfWater || pkg.Surfaces[idx] == SurfLava {
+				impassable[idx] = true
+				continue
+			}
+			// Check the 2x2 heightmap pixels covered by this cell for any cliff-class slope.
+			if cellMaxSlope(pkg.Heights, w, h, cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize) > cfg.MaxSlope {
+				impassable[idx] = true
+				continue
+			}
+			pt := vec.V2(float64(wx), float64(wy))
+			for _, obs := range pkg.Meta.Obstacles {
+				if pointInConvexPoly(pt, obs.Polygon) {
+					impassable[idx] = true
+					break
+				}
+			}
+		}
+	}
+
+	// Compute clearance from cell centre to nearest impassable cell boundary.
+	clearance := computeBoundaryClearance(impassable, sw, sh, cs)
+
+	// Helper to check a marker's pad for hazards / clearance.
+	checkMarker := func(label string, pos vec.Vec2, sketchCell [2]int, minClearance float64) {
+		cx := clampInt(int(pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+		cy := clampInt(int(pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+		idx := cy*sw + cx
+		if pkg.Surfaces[idx] == SurfWater || pkg.Surfaces[idx] == SurfLava {
+			issues = append(issues, ValidationIssue{
+				Severity:   "error",
+				SketchCell: sketchCell,
+				Message:    fmt.Sprintf("%s is placed in water/lava hazard", label),
+			})
+			return
+		}
+		if impassable[idx] || clearance[idx] < minClearance {
+			issues = append(issues, ValidationIssue{
+				Severity:   "error",
+				SketchCell: sketchCell,
+				Message:    fmt.Sprintf("%s has insufficient clearance (%.1f < %.1f)", label, clearance[idx], minClearance),
+			})
+		}
+	}
+
+	for _, hq := range pkg.Meta.HQs {
+		checkMarker(fmt.Sprintf("HQ %d", hq.Player), hq.Pos, hq.SketchCell, 3.0)
+	}
+	for _, fac := range pkg.Meta.Factories {
+		checkMarker(fmt.Sprintf("Factory %d", fac.ID), fac.Pos, fac.SketchCell, 2.5)
+	}
+	for _, sec := range pkg.Meta.Sectors {
+		if sec.HasFlag {
+			checkMarker(sec.Name+" flag", sec.FlagPos, sec.SketchCell, 2.0)
+		}
+	}
+
+	// Check reachability from HQ 0 to HQ 1 and all flags/factories for each size class.
+	if len(pkg.Meta.HQs) >= 1 {
+		hq0 := pkg.Meta.HQs[0]
+		startX := clampInt(int(hq0.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+		startY := clampInt(int(hq0.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+
+		for _, cls := range validateClasses {
+			distMap := bfsDistance(clearance, sw, sh, startX, startY, cls.Radius)
+
+			for _, hq := range pkg.Meta.HQs[1:] {
+				gx := clampInt(int(hq.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+				gy := clampInt(int(hq.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+				if distMap[gy*sw+gx] < 0 {
+					issues = append(issues, ValidationIssue{
+						Severity:   "error",
+						SketchCell: hq.SketchCell,
+						Message:    fmt.Sprintf("HQ %d is unreachable from HQ 0 for class %s", hq.Player, cls.Name),
+					})
+				}
+			}
+
+			for _, sec := range pkg.Meta.Sectors {
+				if !sec.HasFlag {
+					continue
+				}
+				gx := clampInt(int(sec.FlagPos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+				gy := clampInt(int(sec.FlagPos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+				if distMap[gy*sw+gx] < 0 {
+					issues = append(issues, ValidationIssue{
+						Severity:   "error",
+						SketchCell: sec.SketchCell,
+						Message:    fmt.Sprintf("%s flag is unreachable from HQ 0 for class %s", sec.Name, cls.Name),
+					})
+				}
+			}
+
+			for _, fac := range pkg.Meta.Factories {
+				gx := clampInt(int(fac.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+				gy := clampInt(int(fac.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+				if distMap[gy*sw+gx] < 0 {
+					issues = append(issues, ValidationIssue{
+						Severity:   "error",
+						SketchCell: fac.SketchCell,
+						Message:    fmt.Sprintf("Factory %d is unreachable from HQ 0 for class %s", fac.ID, cls.Name),
+					})
+				}
+			}
+
+			// Symmetry fairness check: verify symmetric HQ-to-center / HQ0->HQ1 == HQ1->HQ0 distances.
+			if exp != nil && exp.Symmetry != mapfmt.SymmetryNone && len(pkg.Meta.HQs) >= 2 {
+				hq1 := pkg.Meta.HQs[1]
+				x1 := clampInt(int(hq1.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+				y1 := clampInt(int(hq1.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+				d01 := distMap[y1*sw+x1]
+				if d01 >= 0 {
+					dist1 := bfsDistance(clearance, sw, sh, x1, y1, cls.Radius)
+					d10 := dist1[startY*sw+startX]
+					if d10 < 0 || absInt(d01-d10) > 2 {
+						issues = append(issues, ValidationIssue{
+							Severity:   "warning",
+							SketchCell: hq1.SketchCell,
+							Message:    fmt.Sprintf("asymmetric HQ-to-HQ path length for class %s (%d vs %d)", cls.Name, d01, d10),
+						})
+					}
+				}
+			}
+		}
+	}
+
+	return issues
+}
+
+func cellMaxSlope(heights []float32, w, h, x0, y0 int) float64 {
+	maxS := 0.0
+	for dy := 0; dy < mapfmt.SurfaceCellSize; dy++ {
+		for dx := 0; dx < mapfmt.SurfaceCellSize; dx++ {
+			s := localMaxSlope(heights, w, h, clampInt(x0+dx, 0, w-1), clampInt(y0+dy, 0, h-1))
+			if s > maxS {
+				maxS = s
+			}
+		}
+	}
+	return maxS
+}
+
+// computeBoundaryClearance computes the Euclidean distance from each cell's centre to the boundary
+// of the nearest impassable cell (or map edge).
+func computeBoundaryClearance(impassable []bool, sw, sh int, cellSize float64) []float64 {
+	// Chamfer/Euclidean distance transform via Felzenszwalb-Huttenlocher 1D squared distance transform,
+	// then convert centre-to-centre distance to centre-to-boundary distance.
+	const inf = 1e12
+	f := make([]float64, sw*sh)
+	for i, imp := range impassable {
+		if imp {
+			f[i] = 0
+		} else {
+			f[i] = inf
+		}
+	}
+
+	// Pass 1: columns
+	d1 := make([]float64, sw*sh)
+	colIn := make([]float64, sh)
+	colOut := make([]float64, sh)
+	v := make([]int, maxInt(sw, sh))
+	z := make([]float64, maxInt(sw, sh)+1)
+	for x := 0; x < sw; x++ {
+		for y := 0; y < sh; y++ {
+			colIn[y] = f[y*sw+x]
+		}
+		dt1D(colIn, colOut, v, z, sh)
+		for y := 0; y < sh; y++ {
+			d1[y*sw+x] = colOut[y]
+		}
+	}
+
+	// Pass 2: rows
+	out := make([]float64, sw*sh)
+	rowIn := make([]float64, sw)
+	rowOut := make([]float64, sw)
+	for y := 0; y < sh; y++ {
+		copy(rowIn, d1[y*sw:(y+1)*sw])
+		dt1D(rowIn, rowOut, v, z, sw)
+		for x := 0; x < sw; x++ {
+			idx := y*sw + x
+			if impassable[idx] {
+				out[idx] = 0
+				continue
+			}
+			// Subtract half a cell (distance from impassable cell centre to its boundary)
+			// and also clamp against distance to the map border.
+			dCells := math.Sqrt(rowOut[x])
+			dWorld := math.Max(0, (dCells-0.5)*cellSize)
+			edgeX := math.Min(float64(x)+0.5, float64(sw-x)-0.5) * cellSize
+			edgeY := math.Min(float64(y)+0.5, float64(sh-y)-0.5) * cellSize
+			edgeD := math.Min(edgeX, edgeY)
+			if edgeD < dWorld {
+				dWorld = edgeD
+			}
+			out[idx] = dWorld
+		}
+	}
+	return out
+}
+
+func dt1D(f, out []float64, v []int, z []float64, n int) {
+	k := 0
+	v[0] = 0
+	z[0] = -1e18
+	z[1] = 1e18
+	for q := 1; q < n; q++ {
+		var s float64
+		for {
+			r := v[k]
+			s = ((f[q] + float64(q*q)) - (f[r] + float64(r*r))) / float64(2*(q-r))
+			if s <= z[k] {
+				k--
+				if k < 0 {
+					k = 0
+					break
+				}
+			} else {
+				break
+			}
+		}
+		k++
+		v[k] = q
+		z[k] = s
+		z[k+1] = 1e18
+	}
+	k = 0
+	for q := 0; q < n; q++ {
+		for z[k+1] < float64(q) {
+			k++
+		}
+		dx := float64(q - v[k])
+		out[q] = dx*dx + f[v[k]]
+	}
+}
+
+func bfsDistance(clearance []float64, sw, sh, sx, sy int, minClearance float64) []int {
+	dist := make([]int, sw*sh)
+	for i := range dist {
+		dist[i] = -1
+	}
+	startIdx := sy*sw + sx
+	if clearance[startIdx] < minClearance {
+		return dist
+	}
+	queue := make([]int, 0, sw*sh/4)
+	dist[startIdx] = 0
+	queue = append(queue, startIdx)
+
+	dirs := [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		cx, cy := cur%sw, cur/sw
+		d := dist[cur] + 1
+		for _, dir := range dirs {
+			nx, ny := cx+dir[0], cy+dir[1]
+			if nx < 0 || nx >= sw || ny < 0 || ny >= sh {
+				continue
+			}
+			nidx := ny*sw + nx
+			if dist[nidx] >= 0 || clearance[nidx] < minClearance {
+				continue
+			}
+			dist[nidx] = d
+			queue = append(queue, nidx)
+		}
+	}
+	return dist
+}
+
+func pointInConvexPoly(pt vec.Vec2, poly []vec.Vec2) bool {
+	if len(poly) < 3 {
+		return false
+	}
+	for i := range poly {
+		a := poly[i]
+		b := poly[(i+1)%len(poly)]
+		if b.Sub(a).Cross(pt.Sub(a)) < 0 {
+			return false
+		}
+	}
+	return true
+}

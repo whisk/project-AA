@@ -1,8 +1,20 @@
+# Compiled binaries & build outputs
 /rts
-/mapgen
 /physbench
 /tourney
+/bin/
+*.test
+*.out
+*.prof
+
+# Generated previews & screenshots (keep authored map package PNGs)
 *.png
 !data/files/maps/*/height.png
 !data/files/maps/*/surfaces.png
+
+# OS & editor files
 .DS_Store
+.idea/
+.vscode/
+*.swp
+*~
