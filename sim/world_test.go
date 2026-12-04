@@ -62,22 +62,29 @@ func TestWorldSandboxScenesAndDeterminism(t *testing.T) {
 		t.Fatalf("expected at least one cliff-falling tank to take landing damage")
 	}
 
-	// 3. Water scene: tanks driving into water must sink and disappear after ~3s
+	// 3. Water scene: over-depth tanks flood into submerged wrecks resting on the riverbed (no magic poof),
+	//    while shallow-ford heavy tanks stay alive and wade across.
 	wWater, _, err := sim.BuildSandboxScene("water", 42, gd, box2d.New)
 	if err != nil {
 		t.Fatalf("water: %v", err)
 	}
 	initLiving, _ := wWater.UnitCount()
-	for i := 0; i < 300; i++ {
+	for i := 0; i < 420; i++ {
 		wWater.Step()
 	}
 	afterLiving, afterWrecks := wWater.UnitCount()
+	var submergedWrecks int
+	for _, u := range wWater.Units() {
+		if u.Wreck && !u.PartKind.IsRockPart() && u.Z < wWater.Terrain().WaterLevel-0.2 {
+			submergedWrecks++
+		}
+	}
 	wWater.Destroy()
 	if afterLiving >= initLiving {
-		t.Fatalf("expected tanks driving into water to sink (before=%d after=%d)", initLiving, afterLiving)
+		t.Fatalf("expected over-depth tanks to drown in water (before=%d after=%d)", initLiving, afterLiving)
 	}
-	if afterWrecks != 0 {
-		t.Fatalf("sunk tanks must vanish without leaving wrecks, got %d wrecks", afterWrecks)
+	if afterWrecks == 0 || submergedWrecks == 0 {
+		t.Fatalf("expected flooded tanks to rest as submerged wrecks on riverbed, got wrecks=%d submerged=%d", afterWrecks, submergedWrecks)
 	}
 
 	// 4. Chipmunk backend also runs cleanly via WorldConfig
@@ -599,5 +606,92 @@ func TestWorldDestructibleRocksAndDynamicBoulders(t *testing.T) {
 	}
 	if remainPersistent < 2 {
 		t.Fatalf("expected persistent Tier-1/2 stone chunks to remain indefinitely, got %d", remainPersistent)
+	}
+}
+
+func TestWorldWaterWadingFloodingPlungeAndBlasts(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	// 1. In the built-in water scene:
+	//    - North shallow ford (~0.95u): heavy tank (wade 1.45) crosses east safely; light tank (wade 0.75) floods & stalls
+	//    - South cliff plunge: splashing into deep water emits InWater SplashOnly events and cushions landing
+	w, _, err := sim.BuildSandboxScene("water", 77, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("BuildSandboxScene(water): %v", err)
+	}
+	defer w.Destroy()
+
+	sawPlungeSplash := false
+	for tick := 0; tick < 820; tick++ {
+		w.Step()
+		for _, b := range w.RecentBlasts() {
+			if b.InWater && b.SplashOnly {
+				sawPlungeSplash = true
+			}
+		}
+	}
+	if !sawPlungeSplash {
+		t.Fatalf("expected cliff-plunging tanks/boulders to emit InWater SplashOnly splash events")
+	}
+
+	var fordHeavyCrossed, fordLightFlooded, underwaterBoulder bool
+	var heavyDbg sim.UnitSnapshot
+	wl := w.Terrain().WaterLevel
+	for _, u := range w.Units() {
+		if u.TypeKey == "heavy_tank" && u.Pos.Y < 32 {
+			heavyDbg = u
+			if !u.Wreck && u.Pos.X > 106 {
+				fordHeavyCrossed = true
+			}
+		}
+		if u.TypeKey == "light_tank" && u.Wreck && u.Pos.Y >= 36 && u.Pos.Y <= 48 && u.Z < wl-0.4 {
+			fordLightFlooded = true
+		}
+		if u.PartKind == sim.PartBoulder && u.Z < wl-0.4 {
+			underwaterBoulder = true
+		}
+	}
+	if !fordHeavyCrossed {
+		t.Fatalf("expected heavy tank (wadeDepth 1.45) to wade cleanly across ~0.95u shallow ford to east bank; got pos=(%.1f,%.1f) z=%.2f wreck=%v", heavyDbg.Pos.X, heavyDbg.Pos.Y, heavyDbg.Z, heavyDbg.Wreck)
+	}
+	if !fordLightFlooded {
+		t.Fatalf("expected light tank (wadeDepth 0.75) to flood into an intact submerged wreck in ~0.95u ford")
+	}
+	if !underwaterBoulder {
+		t.Fatalf("expected underwater boulders to rest physically on riverbed below WaterLevel")
+	}
+
+	// 2. Water blast emits InWater=true and imparts noticeably damped impulse compared to dry land
+	w.ClearUnits()
+	dryTank := w.SpawnUnit("light_tank", 0, vec.V2(22, 25), 0, false)
+	wetTank := w.SpawnUnit("light_tank", 0, vec.V2(80, 25), 0, false)
+	w.Explode(vec.V2(16, 25), 16.0, 140.0, 0.5, 20.0)
+	w.Explode(vec.V2(74, 25), 16.0, 140.0, 0.5, 20.0)
+	sawWaterBlast := false
+	for _, b := range w.RecentBlasts() {
+		if b.InWater && !b.SplashOnly {
+			sawWaterBlast = true
+		}
+	}
+	if !sawWaterBlast {
+		t.Fatalf("expected Explode over water to emit BlastEvent with InWater=true")
+	}
+	for i := 0; i < 6; i++ {
+		w.Step()
+	}
+	var dryDisp, wetDisp float64
+	for _, u := range w.Units() {
+		if u.ID == dryTank {
+			dryDisp = u.Pos.X - 22.0
+		}
+		if u.ID == wetTank {
+			wetDisp = u.Pos.X - 80.0
+		}
+	}
+	if wetDisp >= dryDisp*0.82 {
+		t.Fatalf("expected water explosion to damp knockback vs dry land (wetDisp=%.2f, dryDisp=%.2f)", wetDisp, dryDisp)
 	}
 }

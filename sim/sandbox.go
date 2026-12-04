@@ -96,32 +96,6 @@ markers
   hq 0,0
 `
 
-const sandboxWaterSketch = `
-size 128x128
-cell 16
-biome temperate
-heights
-  11111111
-  11111111
-  11100111
-  11100111
-  11100111
-  11100111
-  11111111
-  11111111
-features
-  ........
-  ........
-  ...~~...
-  ...~~...
-  ...~~...
-  ...~~...
-  ........
-  ........
-markers
-  hq 0,0
-`
-
 const sandboxSuspensionSketch = `
 size 192x128
 cell 16
@@ -276,16 +250,7 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		return w, SandboxCamHint{X: 54, Y: 64, Zoom: 58}, nil
 
 	case "water":
-		ter, err := buildSandboxTerrain(sandboxWaterSketch, "sandbox_water", seed+55, gd)
-		if err != nil {
-			return nil, SandboxCamHint{}, err
-		}
-		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 55, PhysFactory: factory})
-		for i := 0; i < 3; i++ {
-			u := w.SpawnUnit("light_tank", 0, vec.V2(38, 52+float64(i)*10.0), 0, false)
-			w.SetUnitDrive(u, 9.0, 0)
-		}
-		return w, SandboxCamHint{X: 64, Y: 64, Zoom: 66}, nil
+		return buildWaterScene(seed+55, gd, factory)
 
 	case "suspension":
 		return buildSuspensionScene(seed+66, gd, factory)
@@ -389,4 +354,117 @@ func buildSuspensionScene(seed int64, gd *data.GameData, factory phys.Factory) (
 		}
 	}
 	return w, SandboxCamHint{X: 88, Y: 64, Zoom: 96}, nil
+}
+
+// buildWaterScene creates a 3-lane water proving ground demonstrating:
+//   - North lane (y=25..42): shallow ford (depth ~0.95u) — heavy & medium tanks wade cleanly across while light tank floods
+//   - Middle lane (y=58..74): deep river channel (depth ~2.7u) — tanks drive down sloped bank, flood, and rest as visible wrecks on the riverbed
+//   - South lane (y=90..108): high cliff overlooking deep water — heavy tank shoves light tanks & a boulder off the cliff into deep water (plunge splash + cushioned sink)
+func buildWaterScene(seed int64, gd *data.GameData, factory phys.Factory) (*World, SandboxCamHint, error) {
+	const W, H = 160, 128
+	surfCols := (W + mapfmt.SurfaceCellSize - 1) / mapfmt.SurfaceCellSize
+	surfRows := (H + mapfmt.SurfaceCellSize - 1) / mapfmt.SurfaceCellSize
+	waterLevel := gd.Physics.WaterLevel
+	if waterLevel <= 0 {
+		waterLevel = 2.0
+	}
+
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "sandbox_water",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: waterLevel,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, surfCols*surfRows),
+	}
+
+	waterID, _ := gd.Surfaces.SurfaceID("water")
+	sandID, _ := gd.Surfaces.SurfaceID("sand")
+
+	for y := 0; y < H; y++ {
+		fy := float64(y)
+		for x := 0; x < W; x++ {
+			fx := float64(x)
+			// Base low bank elevation = waterLevel + 2.6 (4.6u)
+			h := waterLevel + 2.6
+
+			// Carve central river running N-S around x=60..100 with gently sloping ford banks
+			riverDist := math.Abs(fx - 80.0)
+			bankT := 1.0 - vec.Smoothstep(10.0, 26.0, riverDist) // 1.0 in channel center, 0.0 on dry land
+
+			// Depth varies smoothly from North shallow ford (~0.95u) to Middle/South deep channel (~2.75u)
+			deepT := vec.Smoothstep(42.0, 56.0, fy)
+			targetBed := vec.Lerp(waterLevel-0.95, waterLevel-2.75, deepT)
+			h = vec.Lerp(h, targetBed, bankT)
+
+			// South-West cliff plateau overlooking the deep south basin (x < 56, y > 82)
+			if fy > 76.0 {
+				cliffY := vec.Smoothstep(76.0, 86.0, fy)
+				cliffX := 1.0 - vec.Smoothstep(50.0, 57.0, fx)
+				cliffH := waterLevel + 9.2
+				h = math.Max(h, vec.Lerp(h, cliffH, cliffX*cliffY))
+			}
+
+			pkg.Heights[y*W+x] = float32(h)
+		}
+	}
+
+	for cy := 0; cy < surfRows; cy++ {
+		wy := clampF64(float64(cy*mapfmt.SurfaceCellSize)+1.0, 0, float64(H-1))
+		for cx := 0; cx < surfCols; cx++ {
+			wx := clampF64(float64(cx*mapfmt.SurfaceCellSize)+1.0, 0, float64(W-1))
+			hv := float64(pkg.Heights[int(wy)*W+int(wx)])
+			if hv < waterLevel {
+				pkg.Surfaces[cy*surfCols+cx] = waterID
+			} else if hv < waterLevel+0.8 {
+				pkg.Surfaces[cy*surfCols+cx] = sandID
+			}
+		}
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := NewWorld(ter, gd, WorldConfig{Seed: seed, PhysFactory: factory})
+
+	// North shallow ford (depth ~0.95u): heavy & medium wade cleanly across; light floods in middle!
+	fordHeavy := w.SpawnUnit("heavy_tank", 0, vec.V2(46, 25), 0, false)
+	w.Enqueue(Command{Kind: CmdMove, Player: 0, UnitIDs: []uint32{fordHeavy}, Target: vec.V2(126, 25)})
+
+	fordMed := w.SpawnUnit("medium_tank", 0, vec.V2(46, 34), 0, false)
+	w.Enqueue(Command{Kind: CmdMove, Player: 0, UnitIDs: []uint32{fordMed}, Target: vec.V2(126, 34)})
+
+	fordLight := w.SpawnUnit("light_tank", 1, vec.V2(46, 42), 0, false)
+	w.Enqueue(Command{Kind: CmdMove, Player: 1, UnitIDs: []uint32{fordLight}, Target: vec.V2(126, 42)})
+
+	// Middle deep channel (depth ~2.75u): tanks drive into deep river and stall into visible submerged wrecks
+	deepLight := w.SpawnUnit("light_tank", 1, vec.V2(42, 60), 0, false)
+	w.Enqueue(Command{Kind: CmdMove, Player: 1, UnitIDs: []uint32{deepLight}, Target: vec.V2(118, 60)})
+
+	deepHeavy := w.SpawnUnit("heavy_tank", 1, vec.V2(42, 70), 0, false)
+	w.Enqueue(Command{Kind: CmdMove, Player: 1, UnitIDs: []uint32{deepHeavy}, Target: vec.V2(118, 70)})
+
+	// Underwater boulders resting visibly on the shallow & deep riverbed
+	w.SpawnBoulder(vec.V2(74, 48), 1.9, 2.2)
+	w.SpawnBoulder(vec.V2(86, 66), 2.2, 2.5)
+
+	// South cliff plunge into deep water: heavy shoves 2 light tanks & a boulder off the cliff, stopping near the brink
+	cliffShover := w.SpawnUnit("heavy_tank", 0, vec.V2(35, 96), 0, false)
+	w.Enqueue(Command{Kind: CmdMove, Player: 0, UnitIDs: []uint32{cliffShover}, Target: vec.V2(50, 96)})
+	w.SpawnUnit("light_tank", 1, vec.V2(47, 94), math.Pi*0.5, false)
+	w.SpawnUnit("light_tank", 1, vec.V2(47, 99), math.Pi*0.5, false)
+	w.SpawnBoulder(vec.V2(49, 96.5), 1.8, 2.1)
+
+	return w, SandboxCamHint{X: 80, Y: 64, Zoom: 76}, nil
+}
+
+func clampF64(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }

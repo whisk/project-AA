@@ -150,6 +150,7 @@ type UnitDef struct {
 	Weapon          string        `json:"weapon"`
 	UnlockSec       float64       `json:"unlockSec"`
 	MaxPerPlayer    int           `json:"maxPerPlayer"`
+	WadeDepth       float64       `json:"wadeDepth"` // max water depth (world units) before engine floods
 	Suspension      SuspensionDef `json:"suspension"`
 }
 

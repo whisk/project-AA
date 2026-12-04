@@ -80,6 +80,7 @@ type Unit struct {
 	Airborne        bool
 	Sinking         bool
 	SinkTimer       float64
+	WaterDepth      float64
 
 	// Last blast epicenter & cause (used for distance-dependent directional splash on breakup,
 	// and ready for Milestone 4 internal ammo cook-off hook)
@@ -431,6 +432,7 @@ func (w *World) Units() []UnitSnapshot {
 			Airborne:        u.Airborne,
 			Sinking:         u.Sinking,
 			SinkProgress:    vec.Clamp(u.SinkTimer/sinkMax, 0, 1),
+			WaterDepth:      u.WaterDepth,
 		})
 	}
 	return out
@@ -494,6 +496,10 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		tier = 1
 	}
 
+	wadeDepth := uDef.WadeDepth
+	if wreck {
+		wadeDepth = 0
+	}
 	bodyID := w.phys.AddBody(phys.BodySpec{
 		Shape:       phys.ShapeBox,
 		Radius:      uDef.Radius,
@@ -504,9 +510,10 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		Pos:         pos,
 		Angle:       angle,
 		MaxSpeed:    uDef.Speed,
-		MaxAccel:    uDef.Speed * 2.8,
+		MaxAccel:    math.Max(18.0, uDef.Speed*2.8),
 		TurnRate:    3.0,
 		Wheeled:     uDef.Wheeled,
+		WadeDepth:   wadeDepth,
 	})
 	st, _ := w.phys.Body(bodyID)
 
@@ -660,16 +667,48 @@ func (w *World) ClearUnitDrive(unitID uint32) {
 	}
 }
 
+// drownUnit converts an over-depth flooded living vehicle into an intact dead wreck resting
+// on the riverbed (keeping its turret/gun attached since it drowned rather than exploded).
+func (w *World) drownUnit(unitID uint32) {
+	u, ok := w.units[unitID]
+	if !ok || u.Wreck {
+		return
+	}
+	u.Wreck = true
+	u.Team = -1
+	u.PartKind = PartWreckHull
+	u.BreakTier = 1
+	u.HP = math.Max(45.0, u.MaxHP*0.45)
+	u.MaxHP = u.HP
+	u.Sinking = false
+	u.SinkTimer = 0
+	u.hasMoveGoal = false
+	u.SuspZ, u.SuspVZ = 0, 0
+	u.SuspPitch, u.SuspPitchVel = 0, 0
+	u.SuspRoll, u.SuspRollVel = 0, 0
+	w.phys.MarkDrownedWreck(u.BodyID)
+}
+
 // Explode triggers a physical blast with distance falloff, terrain occlusion, airborne lift, and damage.
+// Blasts on/in water have damped horizontal impulse & damage and emit a water plume/splash event.
 func (w *World) Explode(pos vec.Vec2, radius, maxImpulse, upwardRatio, maxDamage float64) {
-	blastZ := w.ter.HeightAt(pos.X, pos.Y) + 0.8
+	bedZ := w.ter.HeightAt(pos.X, pos.Y)
+	inWater := bedZ < w.ter.WaterLevel-0.05
+	blastZ := bedZ + 0.8
+	if inWater {
+		blastZ = w.ter.WaterLevel + 0.15
+		maxImpulse *= 0.65
+		maxDamage *= 0.72
+		upwardRatio *= 1.15
+	}
 	seed := w.nextRand()
 	hits := w.phys.Explode(pos, blastZ, radius, maxImpulse, upwardRatio, maxDamage, seed)
 	w.blasts = append(w.blasts, BlastEvent{
-		Tick:   w.tick,
-		Pos:    pos,
-		Z:      blastZ,
-		Radius: radius,
+		Tick:    w.tick,
+		Pos:     pos,
+		Z:       blastZ,
+		Radius:  radius,
+		InWater: inWater,
 	})
 	for _, h := range hits {
 		if uid, ok := w.bodyToUnit[h.ID]; ok {
@@ -793,6 +832,7 @@ func (w *World) Step() {
 		u.Airborne = st.Airborne
 		u.Sinking = st.Sinking
 		u.SinkTimer = st.SinkTimer
+		u.WaterDepth = st.WaterDepth
 
 		// 3D tumble integration for flying detached parts, medium chunks, boulders, and shards
 		if u.Wreck && u.PartKind != PartWreckHull && !u.Static {
@@ -951,9 +991,9 @@ func (w *World) Step() {
 			u.SuspRoll, u.SuspRollVel = 0, 0
 		}
 
-		if st.Sunk {
-			// Submerged >= WaterSinkSeconds (3s): sinks and vanishes (no wreck left behind)
-			toRemove = append(toRemove, id)
+		if st.Sunk && !u.Wreck {
+			// Over-depth flooded vehicle stalls into a submerged dead wreck resting on the riverbed
+			w.drownUnit(id)
 			continue
 		}
 
@@ -978,6 +1018,20 @@ func (w *World) Step() {
 			if u := w.units[tier3IDs[i]]; u != nil && u.FadeTimer > 2.5 {
 				u.FadeTimer = 2.5
 			}
+		}
+	}
+
+	// 5b. Record water-entry plunge splashes as visual water splash events
+	for _, sp := range w.phys.LastSplashes() {
+		if sp.Speed >= 2.8 {
+			w.blasts = append(w.blasts, BlastEvent{
+				Tick:       w.tick,
+				Pos:        sp.Pos,
+				Z:          w.ter.WaterLevel,
+				Radius:     vec.Clamp(sp.Radius*1.45+sp.Speed*0.32, 2.4, 9.0),
+				InWater:    true,
+				SplashOnly: true,
+			})
 		}
 	}
 

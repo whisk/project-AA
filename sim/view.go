@@ -76,7 +76,8 @@ type UnitSnapshot struct {
 	VZ              float64
 	Airborne        bool
 	Sinking         bool
-	SinkProgress    float64 // 0..1 while submerged
+	SinkProgress    float64 // 0..1 while over-depth flooding
+	WaterDepth      float64 // water depth above riverbed at unit position (0 on dry land)
 }
 
 // SuspensionInstability returns a 0..1 measure of current hull pitch/roll/bounce displacement
@@ -93,12 +94,14 @@ func (u UnitSnapshot) SuspensionInstability() float64 {
 	return v
 }
 
-// BlastEvent describes a recent explosion for short-lived visual flash/shockwave effects.
+// BlastEvent describes a recent explosion or water-plunge splash for short-lived visual effects.
 type BlastEvent struct {
-	Tick   int64
-	Pos    vec.Vec2
-	Z      float64
-	Radius float64
+	Tick       int64
+	Pos        vec.Vec2
+	Z          float64
+	Radius     float64
+	InWater    bool // true when detonated in water or triggered by a water plunge
+	SplashOnly bool // true for non-explosive water entry splashes (cliff plunge / fast entry)
 }
 
 // View is the read-only interface exposed by sim to the client renderer and UI.

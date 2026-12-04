@@ -48,8 +48,9 @@ type BodySpec struct {
 	MaxAccel    float64 // max drive acceleration (u/s^2)
 	TurnRate    float64 // max turn rate (rad/s)
 	Wheeled     bool
-	Rolling     bool // roundish boulders & stone chunks use lower isotropic rolling resistance
-	NonBlocking bool // tiny Tier-3 scrap shards do not collide with living vehicles
+	Rolling     bool    // roundish boulders & stone chunks use lower isotropic rolling resistance
+	NonBlocking bool    // tiny Tier-3 scrap shards do not collide with living vehicles
+	WadeDepth   float64 // max water depth (world units) before engine floods; 0 = non-living (sinks to bed, never drowns)
 }
 
 // BodyState2D is the horizontal kinematic state owned by the 2D physics backend.
@@ -71,9 +72,11 @@ type BodyState struct {
 	Z          float64 // world elevation of body bottom
 	VZ         float64 // vertical velocity (u/s)
 	Airborne   bool
+	InWater    bool
+	WaterDepth float64 // water depth above riverbed at body position (0 on dry land)
 	Sinking    bool
 	SinkTimer  float64
-	Sunk       bool // true once submerged >= WaterSinkSeconds
+	Sunk       bool // true once living vehicle flooded >= WaterSinkSeconds
 	DriveSpeed float64
 	DesiredDir float64
 	HasDrive   bool
@@ -89,6 +92,14 @@ type ContactEvent struct {
 type LandingEvent struct {
 	ID          BodyID
 	ImpactSpeed float64
+}
+
+// SplashEvent reports a body plunging or charging into water.
+type SplashEvent struct {
+	ID     BodyID
+	Pos    vec.Vec2
+	Speed  float64
+	Radius float64
 }
 
 // BlastHit reports damage dealt to a body by an explosion.
@@ -140,6 +151,7 @@ type World struct {
 	nextID   BodyID
 	landings []LandingEvent
 	contacts []ContactEvent
+	splashes []SplashEvent
 }
 
 // NewWorld creates a hybrid physics World over ter using backend, pre-registering all map obstacles.
@@ -289,6 +301,20 @@ func (w *World) ClearDrive(id BodyID) {
 	}
 }
 
+// MarkDrownedWreck converts a flooded living vehicle body in-place into a submerged derelict wreck
+// resting on the riverbed without respawning the physics body.
+func (w *World) MarkDrownedWreck(id BodyID) {
+	if b, ok := w.bodies[id]; ok {
+		b.Spec.WadeDepth = 0
+		b.Spec.Friction = 1.05
+		b.HasDrive = false
+		b.DriveSpeed = 0
+		b.Sinking = false
+		b.Sunk = false
+		b.SinkTimer = 0
+	}
+}
+
 // SetBodyMotion updates the 3D velocity and airborne state of an existing body (e.g. preserving
 // momentum when a living tank converts into a tumbling wreck).
 func (w *World) SetBodyMotion(id BodyID, vel vec.Vec2, angVel, vz float64, airborne bool) {
@@ -342,6 +368,9 @@ func (w *World) LastLandings() []LandingEvent { return w.landings }
 
 // LastContacts returns sorted contact events from the latest StepTick.
 func (w *World) LastContacts() []ContactEvent { return w.contacts }
+
+// LastSplashes returns water-entry splash events from the latest StepTick.
+func (w *World) LastSplashes() []SplashEvent { return w.splashes }
 
 // AllowBodyBody implements ContactFilter: bodies collide when their vertical extents overlap.
 // Blast-launched bodies high above terrain fly freely over grounded neighbours; bodies near the
@@ -448,6 +477,7 @@ func (w *World) StepTick() {
 	dt := 1.0 / float64(w.gd.Physics.TickRate*substeps)
 	w.landings = w.landings[:0]
 	w.contacts = w.contacts[:0]
+	w.splashes = w.splashes[:0]
 
 	for s := 0; s < substeps; s++ {
 		w.stepSub(dt)
@@ -483,27 +513,153 @@ func (w *World) stepSub(dt float64) {
 		grad := w.ter.GradientAt(b.Pos.X, b.Pos.Y)
 		slope := grad.Len()
 
+		bedZ := w.ter.HeightAt(b.Pos.X, b.Pos.Y)
+		waterLevel := w.ter.WaterLevel
+		waterDepth := math.Max(0, waterLevel-bedZ)
+		b.WaterDepth = waterDepth
+
 		if b.Airborne {
-			// Minimal air drag while airborne; no ground traction or steering!
-			w.backend.SetDamping(id, 0.08, 0.15)
-			continue
-		}
-
-		// Water sinking rule (3s to sink)
-		if surf.Name == "water" || b.Z < w.ter.WaterLevel-0.25 {
-			b.Sinking = true
-			b.SinkTimer += dt
-			if b.SinkTimer >= w.gd.Physics.WaterSinkSeconds {
-				b.Sunk = true
+			if b.Z < waterLevel {
+				// Plunging through water column: strong hydrodynamic drag cushions descent
+				if !b.InWater {
+					b.InWater = true
+					entrySpd := math.Hypot(b.Vel.Len()*0.35, math.Max(0, -b.VZ))
+					if entrySpd > 2.5 {
+						w.splashes = append(w.splashes, SplashEvent{
+							ID: id, Pos: b.Pos, Speed: entrySpd, Radius: b.Spec.Radius,
+						})
+					}
+					if b.VZ < 0 {
+						b.VZ = math.Max(b.VZ*0.42, -6.0)
+					}
+					b.Vel = b.Vel.Scale(0.76)
+					w.backend.SetState2D(id, BodyState2D{
+						Pos: b.Pos, Vel: b.Vel, Angle: b.Angle, AngVel: b.AngVel,
+					})
+				}
+				w.backend.SetDamping(id, 3.6, 3.2)
+			} else {
+				b.InWater = false
+				// Minimal air drag while airborne; no ground traction or steering!
+				w.backend.SetDamping(id, 0.08, 0.15)
 			}
-			w.backend.SetDamping(id, 4.5, 4.0)
 			continue
 		}
-		b.Sinking = false
-		b.SinkTimer = 0
 
-		// Surface friction & passive ground damping
+		// Depth-based water physics: shallow wading (fords) vs. over-depth engine flooding vs. sunken debris
+		inWater := waterDepth > 0.06
+		if inWater && !b.InWater && b.Vel.Len() > 3.5 {
+			w.splashes = append(w.splashes, SplashEvent{
+				ID: id, Pos: b.Pos, Speed: b.Vel.Len() * 0.55, Radius: b.Spec.Radius,
+			})
+		}
+		b.InWater = inWater
+
+		if inWater {
+			wadeDepth := b.Spec.WadeDepth
+			fric := 0.85 // wet gravel/mud riverbed (tracked vehicles retain solid low-gear climbing bite)
+			w.backend.SetFriction(id, fric*b.Spec.Friction)
+
+			allowDrive := false
+			driveScale := 0.0
+			if wadeDepth > 0 {
+				if waterDepth <= wadeDepth {
+					// Shallow wading / ford: passable with depth-scaled hydrodynamic drag
+					b.Sinking = false
+					b.SinkTimer = math.Max(0, b.SinkTimer-dt*1.5)
+					wadeFrac := vec.Clamp(waterDepth/wadeDepth, 0, 1)
+					driveScale = vec.Lerp(0.90, 0.48, wadeFrac)
+					allowDrive = b.HasDrive
+					if allowDrive {
+						w.backend.SetDamping(id, vec.Lerp(0.45, 1.15, wadeFrac), vec.Lerp(2.2, 2.8, wadeFrac))
+					} else {
+						w.backend.SetDamping(id, vec.Lerp(1.2, 2.8, wadeFrac), vec.Lerp(2.6, 3.4, wadeFrac))
+					}
+				} else {
+					// Over-depth flooding: engine loses power smoothly over ~0.95 s, then floods & stalls
+					b.Sinking = true
+					overFrac := vec.Clamp((waterDepth-wadeDepth)/math.Max(0.45, wadeDepth*0.65), 0.15, 1.5)
+					b.SinkTimer += dt * (0.75 + 0.85*overFrac)
+					if b.SinkTimer >= w.gd.Physics.WaterSinkSeconds {
+						b.Sunk = true
+					}
+					if b.HasDrive && b.SinkTimer < 0.95 {
+						stall := 1.0 - b.SinkTimer/0.95
+						driveScale = 0.36 * stall
+						allowDrive = true
+					}
+					w.backend.SetDamping(id, 3.2, 3.4)
+				}
+			} else {
+				// Non-living bodies (boulders, wrecks, detached parts) rest physically on the riverbed
+				b.Sinking = false
+				b.Sunk = false
+				w.backend.SetDamping(id, 2.8, 3.2)
+			}
+
+			// Buoyancy-softened downhill slope pull on submerged riverbanks
+			if slope > 0.02 {
+				denom := math.Sqrt(1.0 + slope*slope)
+				fSlope := grad.Scale(-b.Spec.Mass * grav * 0.50 / denom)
+				w.backend.ApplyForce(id, fSlope)
+			}
+
+			// Riverbed dry friction for non-driving bodies (keeps sunken wrecks/boulders settled)
+			if !allowDrive && slope <= maxSlope*1.05 {
+				fwd := vec.FromAngle(b.Angle)
+				lat := fwd.Perp()
+				vFwd := b.Vel.Dot(fwd)
+				vLat := b.Vel.Dot(lat)
+				mu := 0.55 * fric
+				if b.Spec.Rolling {
+					mu = 0.24 * fric
+				} else if b.Spec.Friction >= 0.90 {
+					mu = 0.85 * fric
+				}
+				maxDecel := mu * grav
+				accFwd := vec.Clamp(-vFwd/dt, -maxDecel, maxDecel)
+				accLat := vec.Clamp(-vLat/dt, -maxDecel*1.2, maxDecel*1.2)
+				fricForce := fwd.Scale(b.Spec.Mass * accFwd).Add(lat.Scale(b.Spec.Mass * accLat))
+				w.backend.ApplyForce(id, fricForce)
+			}
+
+			// Wading / stalling drive force & steering
+			if allowDrive && slope <= maxSlope*1.05 {
+				targetSpeed := b.DriveSpeed * driveScale
+				fwd := vec.FromAngle(b.Angle)
+				lat := fwd.Perp()
+				curFwd := b.Vel.Dot(fwd)
+				curLat := b.Vel.Dot(lat)
+				maxAcc := b.Spec.MaxAccel
+				if maxAcc <= 0 {
+					maxAcc = 18.0
+				}
+				accCmd := vec.Clamp((targetSpeed-curFwd)*5.2, -maxAcc, maxAcc) * fric
+				latGrip := vec.Clamp(-curLat*6.5*fric, -maxAcc, maxAcc)
+				driveForce := fwd.Scale(b.Spec.Mass * accCmd).Add(lat.Scale(b.Spec.Mass * latGrip))
+				w.backend.ApplyForce(id, driveForce)
+
+				turnRate := b.Spec.TurnRate
+				if turnRate <= 0 {
+					turnRate = 2.8
+				}
+				angErr := wrapAngle(b.DesiredDir - b.Angle)
+				desiredW := vec.Clamp(angErr*4.2, -turnRate*0.75, turnRate*0.75)
+				angAcc := (desiredW - b.AngVel) * 11.0
+				inertia := 0.5 * b.Spec.Mass * b.Spec.Radius * b.Spec.Radius
+				w.backend.ApplyTorque(id, inertia*angAcc)
+			}
+			continue
+		}
+
+		b.Sinking = false
+		b.SinkTimer = math.Max(0, b.SinkTimer-dt*2.0)
+
+		// Surface friction & passive ground damping (coarse 2x2 water cells above WaterLevel act as wet shoreline)
 		fric := math.Max(0.05, surf.Friction)
+		if surf.Name == "water" {
+			fric = 0.85
+		}
 		w.backend.SetFriction(id, fric*b.Spec.Friction)
 		if b.HasDrive {
 			w.backend.SetDamping(id, 0.35*fric, 2.2)
@@ -575,6 +731,9 @@ func (w *World) stepSub(dt float64) {
 		// Stage 1: Drive force & steering torque (grounded non-sinking units only)
 		if b.HasDrive && slope <= maxSlope*1.05 {
 			speedMult := surfaceSpeedMult(surf, b.Spec.SizeClass, b.Spec.Wheeled)
+			if surf.Name == "water" {
+				speedMult = 0.78
+			}
 			targetSpeed := b.DriveSpeed * speedMult
 			fwd := vec.FromAngle(b.Angle)
 			lat := fwd.Perp()
@@ -625,15 +784,35 @@ func (w *World) stepSub(dt float64) {
 
 		groundZ := w.ter.HeightAt(b.Pos.X, b.Pos.Y)
 		clearZ := w.footprintClearZ(b)
-		if b.Sinking {
-			// Gradually submerge below water surface
-			b.Z -= 1.2 * dt
-			continue
-		}
+		waterLevel := w.ter.WaterLevel
 
 		if b.Airborne {
-			b.VZ -= grav * dt
+			prevZ := b.Z
+			if b.Z < waterLevel {
+				// Buoyancy-reduced gravity + strong hydrodynamic drag while sinking to riverbed
+				b.VZ -= grav * 0.36 * dt
+				b.VZ *= math.Max(0, 1.0-4.8*dt)
+			} else {
+				b.VZ -= grav * dt
+			}
 			b.Z += b.VZ * dt
+			// Immediate plunge cushioning when crossing the water surface mid-substep
+			if prevZ >= waterLevel && b.Z < waterLevel && !b.InWater {
+				b.InWater = true
+				entrySpd := math.Hypot(b.Vel.Len()*0.35, math.Max(0, -b.VZ))
+				if entrySpd > 2.5 {
+					w.splashes = append(w.splashes, SplashEvent{
+						ID: id, Pos: b.Pos, Speed: entrySpd, Radius: b.Spec.Radius,
+					})
+				}
+				if b.VZ < 0 {
+					b.VZ = math.Max(b.VZ*0.42, -6.0)
+				}
+				b.Vel = b.Vel.Scale(0.76)
+				w.backend.SetState2D(id, BodyState2D{
+					Pos: b.Pos, Vel: b.Vel, Angle: b.Angle, AngVel: b.AngVel,
+				})
+			}
 			if b.Z <= clearZ {
 				impact := -b.VZ
 				grad := w.ter.GradientAt(b.Pos.X, b.Pos.Y)
@@ -894,6 +1073,9 @@ func (w *World) StateHash() string {
 		}
 		if b.Sunk {
 			flags |= 4
+		}
+		if b.InWater {
+			flags |= 8
 		}
 		h.Write([]byte{flags})
 	}

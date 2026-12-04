@@ -625,9 +625,6 @@ func computeChassisPose(ter *terrain.Terrain, it *UnitRenderItem, cls chassisCla
 		for _, fw := range fracsW {
 			wp := origin.Add(fwd.Scale(fl * halfL)).Add(right.Scale(fw * halfW))
 			th := meshSurfaceHeightAt(ter, wp.X, wp.Z)
-			if !it.Airborne && th < ter.WaterLevel && it.Z >= ter.WaterLevel-0.2 {
-				th = ter.WaterLevel
-			}
 			if diff := (th + 0.06) - wp.Y; diff > maxLift {
 				maxLift = diff
 			}
@@ -737,11 +734,7 @@ func meshSurfaceHeightAt(ter *terrain.Terrain, wx, wz float64) float64 {
 	tz := fz - float64(z0)
 
 	vSample := func(ix, iz int) float64 {
-		h := float64(ter.Heights[iz*ter.Width+ix])
-		if h < ter.WaterLevel {
-			h = ter.WaterLevel
-		}
-		return h
+		return float64(ter.Heights[iz*ter.Width+ix])
 	}
 	h00 := vSample(x0, z0)
 	h10 := vSample(x1, z0)

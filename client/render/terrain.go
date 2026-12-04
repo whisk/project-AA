@@ -154,7 +154,7 @@ void main() {
         float majorLine = 1.0 - smoothstep(0.55, 1.45, distMajor);
 
         float flatMask = 1.0 - smoothstep(0.42, 0.75, slope);
-        float dryMask = 1.0 - smoothstep(0.02, 0.14, waterMask);
+        float dryMask = smoothstep(waterLevel + 0.05, waterLevel + 0.35, h);
         landCol *= 1.0 - minorLine * 0.085 * flatMask * dryMask;
         landCol *= 1.0 - majorLine * 0.14 * flatMask * dryMask;
     }
@@ -163,17 +163,12 @@ void main() {
     float cliffFactor = clamp(1.0 - cliffAO, 0.0, 1.0);
     landCol = mix(landCol, cliffEdgeColor, cliffFactor * 0.75);
 
-    // 5. Smooth land-to-water shoreline blend (no hard cutoff hairline)
-    float waterBlend = smoothstep(0.04, 0.20, waterMask);
-    if (waterBlend > 0.001) {
-        float depth = clamp((waterMask - 0.08) / 0.92, 0.0, 1.0);
-        vec3 shallowCol = albedo * 1.08;
-        vec3 deepCol = albedo * 0.48;
-        vec3 waterCol = mix(shallowCol, deepCol, depth);
-        float shoreRipple = smoothstep(0.28, 0.04, depth) * smoothstep(0.0, 0.18, waterBlend);
-        waterCol = mix(waterCol, shallowCol * 1.18, shoreRipple * 0.28);
-        waterCol *= mix(0.66, 1.0, shadow);
-        landCol = mix(landCol, waterCol, waterBlend);
+    // 5. Damp shoreline darkening & subtle underwater bed attenuation (translucent water plane draws over this)
+    float dampShore = (1.0 - smoothstep(0.0, 0.55, abs(h - waterLevel))) * step(h, waterLevel + 0.55);
+    landCol *= (1.0 - dampShore * 0.18);
+    if (h < waterLevel) {
+        float subT = clamp((waterLevel - h) / 2.6, 0.0, 1.0);
+        landCol = mix(landCol, landCol * vec3(0.62, 0.74, 0.80), subT);
     }
 
     finalColor = vec4(clamp(landCol, 0.0, 1.0), 1.0);
@@ -204,6 +199,7 @@ type TerrainRenderer struct {
 
 	chunks        []terrainChunk
 	sectorBorders []sectorPolyline
+	water         *waterRenderer
 
 	// Baked static GPU prop meshes (shared HQ/factory/flag archetypes; rocks render dynamically via UnitRenderer)
 	hqMesh      rl.Mesh
@@ -356,6 +352,9 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	tr.hqMesh = buildHQMesh()
 	tr.factoryMesh = buildFactoryMesh()
 	tr.flagMesh = buildFlagMesh()
+
+	// 5. Build translucent animated water plane chunks over submerged basins
+	tr.water = newWaterRenderer(ter, gd, sunVec, tr.albedoTex, tr.cueTex)
 	return tr
 }
 
@@ -367,6 +366,10 @@ func (tr *TerrainRenderer) Unload() {
 		tr.chunks[i].lod2.unload()
 	}
 	tr.chunks = nil
+	if tr.water != nil {
+		tr.water.unload()
+		tr.water = nil
+	}
 	if tr.hqMesh.VertexCount > 0 {
 		rl.UnloadMesh(&tr.hqMesh)
 	}
@@ -483,6 +486,15 @@ func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, 
 	_ = ter
 }
 
+// DrawWater renders the translucent animated water plane at WaterLevel AFTER opaque terrain and
+// units/wrecks/boulders have been drawn, so shallow beds, wading tracks, and sunken wrecks show through.
+func (tr *TerrainRenderer) DrawWater(sm *ShadowMap, camPos rl.Vector3, minX, minY, maxX, maxY, timeSec float64) {
+	if tr == nil || tr.water == nil {
+		return
+	}
+	tr.water.draw(sm, camPos, minX, minY, maxX, maxY, timeSec)
+}
+
 func buildChunkMesh(ter *terrain.Terrain, x0, y0, x1, y1, step int) meshBuf {
 	cols := (x1-x0+step-1)/step + 1
 	rows := (y1-y0+step-1)/step + 1
@@ -507,9 +519,6 @@ func buildChunkMesh(ter *terrain.Terrain, x0, y0, x1, y1, step int) meshBuf {
 				wx = x1
 			}
 			hVal := ter.HeightAt(float64(wx), float64(wy))
-			if hVal < ter.WaterLevel {
-				hVal = ter.WaterLevel
-			}
 			n := ter.NormalAt(float64(wx), float64(wy))
 
 			// Sim (X, Y, Z_up) -> Raylib (X, Y_up=Z, Z=Y)
@@ -593,17 +602,32 @@ func buildAlbedoImage(view sim.View) *image.RGBA {
 	if !hasRock {
 		rockRGB = baseRGB
 	}
+	sandRGB, hasSand := biome.Colors["sand"]
+	if !hasSand {
+		sandRGB = baseRGB
+	}
+	mudRGB, hasMud := biome.Colors["mud"]
+	if !hasMud {
+		mudRGB = sandRGB
+	}
 
 	for y := 0; y < h; y++ {
 		cy := clampInt(y/mapfmt.SurfaceCellSize, 0, sh-1)
 		for x := 0; x < w; x++ {
 			cx := clampInt(x/mapfmt.SurfaceCellSize, 0, sw-1)
 			sDef := ter.SurfaceAt(float64(x), float64(y))
+			hVal := float64(ter.Heights[y*w+x])
 
 			var r, g, b float64
-			// Blend grass/base -> rock smoothly per pixel from continuous slope rather than
-			// snapping to discrete 2x2 surface-grid cells along ramps and cliffs.
-			if sDef.Name == biome.BaseSurface || sDef.Name == "rock" || sDef.Name == "ground" {
+			if sDef.Name == "water" || hVal < ter.WaterLevel {
+				// Paint natural sandy-to-silty riverbed underneath the translucent water plane
+				bedT := vec.Clamp((ter.WaterLevel-hVal)/2.4, 0.0, 1.0)
+				r = vec.Lerp(float64(sandRGB[0]), float64(mudRGB[0]), bedT)
+				g = vec.Lerp(float64(sandRGB[1]), float64(mudRGB[1]), bedT)
+				b = vec.Lerp(float64(sandRGB[2]), float64(mudRGB[2]), bedT)
+			} else if sDef.Name == biome.BaseSurface || sDef.Name == "rock" || sDef.Name == "ground" {
+				// Blend grass/base -> rock smoothly per pixel from continuous slope rather than
+				// snapping to discrete 2x2 surface-grid cells along ramps and cliffs.
 				sl := ter.SlopeAt(float64(x), float64(y))
 				rockT := vec.Smoothstep(gd.Physics.GentleMaxSlope*1.10, gd.Physics.MaxSlope*1.05, sl)
 				r = vec.Lerp(float64(baseRGB[0]), float64(rockRGB[0]), rockT)
@@ -617,8 +641,8 @@ func buildAlbedoImage(view sim.View) *image.RGBA {
 				r, g, b = float64(rgb[0]), float64(rgb[1]), float64(rgb[2])
 			}
 
-			// Subtle deterministic organic grain on land so surfaces feel tactile, not plastic
-			if sDef.Name != "water" && sDef.Name != "lava" {
+			// Subtle deterministic organic grain on land & riverbed so surfaces feel tactile, not plastic
+			if sDef.Name != "lava" {
 				grain := hashNoise(x, y) * 7.0
 				r += grain
 				g += grain
@@ -677,7 +701,6 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			h0 := float64(ter.Heights[y*w+x])
-			surf := ter.SurfaceAt(float64(x), float64(y))
 
 			// 1. Cast shadow raymarch toward NW sun (0.5-unit bilinear steps avoid dotted trails).
 			// Also record the exact 3D elevation of the shadow ceiling (stored in cue.A) so airborne
@@ -731,10 +754,10 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 				}
 			}
 
-			// 3. Water depth mask
+			// 3. Exact continuous water depth encoded in cue.B (normalized over 0..waterMaxCueDepth)
 			waterMask := 0.0
-			if surf.Name == "water" || h0 < ter.WaterLevel {
-				waterMask = vec.Clamp((ter.WaterLevel-h0)/2.0+0.12, 0.12, 1.0)
+			if h0 < ter.WaterLevel {
+				waterMask = vec.Clamp((ter.WaterLevel-h0)/waterMaxCueDepth, 0.0, 1.0)
 			}
 
 			img.SetRGBA(x, y, color.RGBA{

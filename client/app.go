@@ -273,20 +273,23 @@ func Run(view sim.View, cfg AppConfig) error {
 		if len(renderItems) > 0 {
 			ur.Draw(sm, ter, renderItems, minX, minY, maxX, maxY)
 		}
+		tr.DrawWater(sm, rlCam.Position, minX, minY, maxX, maxY, rl.GetTime())
 		drawBlastRings(view, alpha)
 
 		// Draw hover cursor ring and click ping to verify Retina HiDPI picking
 		if hoverOK {
+			ringY := float32(math.Max(hoverPos.Z, ter.WaterLevel)) + 0.20
 			rl.DrawCylinderWires(
-				rl.NewVector3(float32(hoverPos.X), float32(hoverPos.Z)+0.25, float32(hoverPos.Y)),
+				rl.NewVector3(float32(hoverPos.X), ringY, float32(hoverPos.Y)),
 				1.6, 1.6, 0.1, 16, rl.NewColor(255, 255, 255, 170),
 			)
 		}
 		if pingTimer > 0 {
 			r := float32(1.5 + (1.5-pingTimer)*4.5)
 			alphaByte := uint8(vec.Clamp(pingTimer/1.5, 0, 1) * 230)
+			pingY := float32(math.Max(pingPos.Z, ter.WaterLevel)) + 0.25
 			rl.DrawCylinderWires(
-				rl.NewVector3(float32(pingPos.X), float32(pingPos.Z)+0.3, float32(pingPos.Y)),
+				rl.NewVector3(float32(pingPos.X), pingY, float32(pingPos.Y)),
 				r, r, 0.15, 20, rl.NewColor(90, 245, 130, alphaByte),
 			)
 		}
@@ -349,6 +352,7 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	sm.EndPass()
 
 	// Pass 2: Main shaded & shadowed scene pass into rt
+	rlCam := cam.RaylibCamera()
 	rl.BeginTextureMode(rt)
 	rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
 	cam.Begin3D()
@@ -356,6 +360,7 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	if len(renderItems) > 0 {
 		ur.Draw(sm, ter, renderItems, minX, minY, maxX, maxY)
 	}
+	tr.DrawWater(sm, rlCam.Position, minX, minY, maxX, maxY, float64(cfg.ScreenshotTicks)/30.0+1.2)
 	drawBlastRings(view, 1.0)
 	cam.End3D()
 	rl.EndTextureMode()
@@ -444,10 +449,50 @@ func drawBlastRings(view sim.View, alpha float64) {
 	}
 	for _, b := range blasts {
 		age := curTick - float64(b.Tick)
-		if age < 0 || age > maxAge {
+		dur := maxAge
+		if b.InWater {
+			dur = maxAge * 1.45
+		}
+		if age < 0 || age > dur {
 			continue
 		}
-		t := age / maxAge
+		t := age / dur
+		if b.InWater {
+			// Water explosion plume or cliff-plunge entry splash: expanding white/cyan surface wave rings + spray column
+			surfY := float32(b.Z) + 0.08
+			ring1R := float32(0.9 + b.Radius*0.72*t)
+			a1 := uint8(vec.Clamp(1.0-t, 0, 1) * 235)
+			pos := rl.NewVector3(float32(b.Pos.X), surfY, float32(b.Pos.Y))
+			rl.DrawCylinderWires(pos, ring1R, ring1R, 0.08, 28, rl.NewColor(225, 246, 255, a1))
+			if t > 0.14 {
+				t2 := (t - 0.14) / 0.86
+				ring2R := float32(0.7 + b.Radius*0.50*t2)
+				a2 := uint8(vec.Clamp(1.0-t2, 0, 1) * 185)
+				rl.DrawCylinderWires(pos, ring2R, ring2R, 0.06, 24, rl.NewColor(168, 224, 248, a2))
+			}
+			// Parabolic rising & collapsing water plume column
+			plumeEnd := 0.62
+			peakH := 5.8
+			baseR := 2.4
+			if b.SplashOnly {
+				plumeEnd = 0.48
+				peakH = vec.Clamp(b.Radius*0.55, 1.8, 4.2)
+				baseR = vec.Clamp(b.Radius*0.26, 0.9, 1.8)
+			}
+			if t < plumeEnd {
+				u := t / plumeEnd
+				arc := 4.0 * u * (1.0 - u) // smooth 0 -> 1 -> 0 vertical fountain arc
+				colH := float32(math.Max(0.25, peakH*arc))
+				colRBot := float32(baseR * (0.65 + 0.55*u))
+				colRTop := float32(baseR * (0.28 + 0.45*u))
+				pa := uint8(vec.Clamp((1.0-u*0.85)*195, 0, 210))
+				rl.DrawCylinder(pos, colRTop, colRBot, colH, 14, rl.NewColor(224, 245, 255, pa))
+				capPos := rl.NewVector3(float32(b.Pos.X), surfY+colH, float32(b.Pos.Y))
+				rl.DrawSphere(capPos, colRTop*1.25, rl.NewColor(242, 252, 255, uint8(float64(pa)*0.9)))
+			}
+			continue
+		}
+
 		r := float32(1.5 + b.Radius*t)
 		a := uint8(vec.Clamp(1.0-t, 0, 1) * 235)
 		pos := rl.NewVector3(float32(b.Pos.X), float32(b.Z)+0.35, float32(b.Pos.Y))
