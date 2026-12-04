@@ -26,3 +26,70 @@ func TestLoadEmbedded(t *testing.T) {
 		t.Fatalf("unexpected max defences: %d", gd.Economy.MaxDefencesPerSector)
 	}
 }
+
+// TestDataSchemaInvariants enforces strict cross-file referential integrity and physical sanity
+// across units.json, weapons.json, surfaces.json, obstacles.json, and physics.json.
+func TestDataSchemaInvariants(t *testing.T) {
+	gd, err := LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded failed: %v", err)
+	}
+
+	// 1. Physics sanity
+	if gd.Physics.Gravity <= 0 || gd.Physics.GentleMaxSlope <= 0 || gd.Physics.MaxSlope <= gd.Physics.GentleMaxSlope {
+		t.Fatalf("invalid physics slope/gravity config: %+v", gd.Physics)
+	}
+	if gd.Physics.WaterLevel <= 0 || gd.Physics.WaterSinkSeconds <= 0 {
+		t.Fatalf("invalid water config: %+v", gd.Physics)
+	}
+
+	// 2. Weapons invariants
+	if gd.Weapons.FacingArmor.Front <= 0 || gd.Weapons.FacingArmor.Side < gd.Weapons.FacingArmor.Front || gd.Weapons.FacingArmor.Rear < gd.Weapons.FacingArmor.Side {
+		t.Fatalf("expected directional armor Front <= Side <= Rear, got %+v", gd.Weapons.FacingArmor)
+	}
+	for key, w := range gd.Weapons.Weapons {
+		if w.Range <= 0 || w.Range <= w.MinRange {
+			t.Errorf("weapon %q invalid range=%.2f minRange=%.2f", key, w.Range, w.MinRange)
+		}
+		if w.Damage <= 0 || w.ReloadSec <= 0 || w.ShellSpeed <= 0 {
+			t.Errorf("weapon %q requires positive damage/reloadSec/shellSpeed, got %+v", key, w)
+		}
+	}
+
+	// 3. Units invariants & weapon cross-references
+	validClass := map[SizeClass]bool{SizeS: true, SizeM: true, SizeL: true, SizeXL: true}
+	for key, u := range gd.Units.Units {
+		if !validClass[u.Class] {
+			t.Errorf("unit %q has unknown class %q", key, u.Class)
+		}
+		if u.HP <= 0 || u.Radius <= 0 || u.Sight <= 0 {
+			t.Errorf("unit %q requires positive HP/Radius/Sight, got %+v", key, u)
+		}
+		if u.Weapon != "" {
+			if _, ok := gd.Weapons.Weapons[u.Weapon]; !ok {
+				t.Errorf("unit %q references missing weapon %q", key, u.Weapon)
+			}
+		}
+		if !u.Static {
+			if u.Mass <= 0 || u.Speed <= 0 || u.Accel <= 0 || u.Brake <= 0 || u.TurnRate <= 0 {
+				t.Errorf("mobile unit %q requires positive mass/speed/accel/brake/turnRate, got %+v", key, u)
+			}
+			if u.WadeDepth <= 0 {
+				t.Errorf("mobile unit %q requires positive wadeDepth", key)
+			}
+			if u.Suspension.Stiffness <= 0 || u.Suspension.Damping <= 0 || u.Suspension.Travel <= 0 {
+				t.Errorf("mobile unit %q requires valid suspension config, got %+v", key, u.Suspension)
+			}
+		}
+	}
+
+	// 4. Surfaces invariants
+	for _, s := range gd.Surfaces.Surfaces {
+		if s.Name == "" || s.Friction <= 0 || s.Roughness < 0 || s.Roughness > 1.0 {
+			t.Errorf("surface %q invalid friction/roughness: %+v", s.Name, s)
+		}
+		if s.Passable && (s.Speed.S <= 0 || s.Speed.M <= 0 || s.Speed.L <= 0 || s.Speed.XL <= 0) {
+			t.Errorf("passable surface %q must have positive class speeds: %+v", s.Name, s.Speed)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package sim_test
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -898,4 +899,307 @@ func TestVehicleAccelerationByWeightClass(t *testing.T) {
 		t.Fatalf("expected >=95%% top speed by 3.0s, got L=%.2f M=%.2f H=%.2f", lFull, mFull, hFull)
 	}
 	t.Logf("0.5s speeds: L=%.2f M=%.2f H=%.2f | 3.0s speeds: L=%.2f M=%.2f H=%.2f", lHalf, mHalf, hHalf, lFull, mFull, hFull)
+}
+
+// TestBoulderCrushStationaryVsFastRolling verifies that a Light tank bumping a stationary
+// boulder is NOT crushed to death (>=98% HP), whereas a fast-moving/blasted boulder still
+// deals real impact/crush damage.
+func TestBoulderCrushStationaryVsFastRolling(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	w, _, err := sim.BuildSandboxScene("push", 401, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("build flat world: %v", err)
+	}
+	defer w.Destroy()
+	w.ClearUnits()
+
+	// Part A: Light tank charges at full speed into a stationary loose boulder -> must NOT be crushed
+	ltID := w.SpawnUnit("light_tank", 0, vec.V2(40, 64), 0, false)
+	w.SpawnBoulder(vec.V2(56, 64), 2.1, 2.3)
+	w.SetUnitDrive(ltID, gd.Units.Units["light_tank"].Speed, 0)
+	for i := 0; i < 120; i++ {
+		w.Step()
+	}
+	var ltAfter *sim.UnitSnapshot
+	for _, u := range w.Units() {
+		if u.ID == ltID {
+			cp := u
+			ltAfter = &cp
+			break
+		}
+	}
+	if ltAfter == nil || !ltAfter.Kind.IsVehicle() {
+		t.Fatalf("light_tank was destroyed bumping a stationary boulder!")
+	}
+	if ltAfter.HP < ltAfter.MaxHP*0.98 {
+		t.Fatalf("light_tank lost too much HP bumping stationary boulder: %.1f / %.1f", ltAfter.HP, ltAfter.MaxHP)
+	}
+
+	// Part B: Fast boulder hurled along the ground by an explosion into a parked light tank deals real crush damage
+	w.ClearUnits()
+	victimID := w.SpawnUnit("light_tank", 1, vec.V2(68, 64), math.Pi, false)
+	w.SpawnBoulder(vec.V2(62, 64), 2.1, 2.3)
+	// Detonate behind the boulder (at x=58.5, radius=8 -> outside victim at x=68) with zero upward lift
+	w.Explode(vec.V2(58.5, 64), 8.0, 2200.0, 0.0, 5.0)
+	for i := 0; i < 90; i++ {
+		w.Step()
+	}
+	victimHP := 0.0
+	victimMax := gd.Units.Units["light_tank"].HP
+	for _, u := range w.Units() {
+		if u.ID == victimID && u.Kind.IsVehicle() {
+			victimHP = u.HP
+		}
+	}
+	if victimHP >= victimMax-1.0 {
+		t.Fatalf("expected fast hurled boulder to damage light_tank, still at %.1f / %.1f HP", victimHP, victimMax)
+	}
+}
+
+// TestRepathStabilityNoOscillation verifies that ordered vehicles do not flash empty waypoints
+// during in-flight repaths and do not rapidly oscillate routes every second.
+func TestRepathStabilityNoOscillation(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	w, _, err := sim.BuildSandboxScene("orders", 402, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("build orders scene: %v", err)
+	}
+	defer w.Destroy()
+
+	var blueIDs []uint32
+	for _, u := range w.Units() {
+		if u.Kind.IsVehicle() && u.Team == 0 {
+			blueIDs = append(blueIDs, u.ID)
+		}
+	}
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: blueIDs, Target: vec.V2(28, 64)})
+
+	seenPath := make(map[uint32]bool)
+	prevFinalWP := make(map[uint32]vec.Vec2)
+	prevFirstWP := make(map[uint32]vec.Vec2)
+	emptyFlashes := 0
+	routeFlips := make(map[uint32]int)
+
+	for tick := 0; tick < 360; tick++ {
+		w.Step()
+		for _, u := range w.Units() {
+			if !u.Kind.IsVehicle() || u.Team != 0 || u.Order.Kind != sim.OrderMove {
+				continue
+			}
+			if len(u.Waypoints) == 0 {
+				if seenPath[u.ID] {
+					emptyFlashes++
+				}
+				continue
+			}
+			first := u.Waypoints[0]
+			last := u.Waypoints[len(u.Waypoints)-1]
+			if seenPath[u.ID] {
+				// Count genuine mid-route switches where first waypoint jumped far laterally (not normal advance)
+				if first.Dist(prevFirstWP[u.ID]) > 6.0 && last.Dist(prevFinalWP[u.ID]) < 4.0 {
+					routeFlips[u.ID]++
+				}
+			}
+			seenPath[u.ID] = true
+			prevFirstWP[u.ID] = first
+			prevFinalWP[u.ID] = last
+		}
+	}
+	if emptyFlashes > 0 {
+		t.Fatalf("detected %d 1-frame empty-waypoint flashes during active OrderMove", emptyFlashes)
+	}
+	for id, flips := range routeFlips {
+		if flips > 4 {
+			t.Errorf("unit %d oscillated routes %d times in 12s (expected <= 4)", id, flips)
+		}
+	}
+}
+
+// TestDynamicRockBreachRepathing verifies that blasting a blocking static rock wall updates
+// NavGrid & HPA* live and allows vehicles to route straight through the newly opened breach.
+func TestDynamicRockBreachRepathing(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	// Construct a narrow 128x128 canyon whose only passage (y=56..72) is sealed by 2 static rock outcrops
+	const W, H = 128, 128
+	surfCols, surfRows := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "breach_test",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: gd.Physics.WaterLevel,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, surfCols*surfRows),
+	}
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			h := 4.8
+			// North and South cliff walls across x=56..72 leaving a 16u gap at y=56..72
+			if x >= 54 && x <= 74 && (y < 54 || y > 74) {
+				wx := vec.Smoothstep(54, 58, float64(x)) * (1.0 - vec.Smoothstep(70, 74, float64(x)))
+				wy := 1.0
+				if y >= 50 && y < 54 {
+					wy = 1.0 - vec.Smoothstep(50, 54, float64(y))
+				} else if y > 74 && y <= 78 {
+					wy = vec.Smoothstep(74, 78, float64(y))
+				}
+				h = vec.Lerp(4.8, 13.0, wx*wy)
+			}
+			pkg.Heights[y*W+x] = float32(h)
+		}
+	}
+	// Seal the 16u gap with two large static rock outcrops
+	for i, ry := range [2]float64{59, 69} {
+		pos := vec.V2(64, ry)
+		const sides = 7
+		poly := make([]vec.Vec2, sides)
+		r := 5.6
+		for k := 0; k < sides; k++ {
+			ang := float64(k) * (2 * math.Pi / float64(sides))
+			poly[k] = pos.Add(vec.FromAngle(ang).Scale(r))
+		}
+		pkg.Meta.Obstacles = append(pkg.Meta.Obstacles, mapfmt.ObstacleSpec{
+			ID: i + 1, Type: "rock", Pos: pos, Scale: r, Height: 4.5, Polygon: poly,
+		})
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 403, PhysFactory: box2d.New})
+	defer w.Destroy()
+
+	nav := w.NavGrid()
+	ax, ay := nav.WorldToCell(vec.V2(32, 64))
+	bx, by := nav.WorldToCell(vec.V2(96, 64))
+	if nav.SameComponent(1, ax, ay, bx, by) {
+		t.Fatalf("expected rock wall to seal canyon before blasting")
+	}
+
+	// Blast the two blocking outcrops until shattered (updates NavGrid & HPA* locally)
+	for i := 0; i < 8; i++ {
+		w.Explode(vec.V2(64, 64), 14.0, 220.0, 0.5, 450.0)
+		w.Step()
+	}
+	if !nav.SameComponent(1, ax, ay, bx, by) {
+		t.Fatalf("expected canyon to become passable after blasting static rock outcrops")
+	}
+
+	// Order a medium tank from West to East through the newly opened breach
+	mID := w.SpawnUnit("medium_tank", 0, vec.V2(32, 64), 0, false)
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{mID}, Target: vec.V2(96, 64)})
+	for i := 0; i < 600; i++ {
+		w.Step()
+	}
+	var finalPos vec.Vec2
+	for _, u := range w.Units() {
+		if u.ID == mID && u.Kind.IsVehicle() {
+			finalPos = u.Pos
+		}
+	}
+	if finalPos.Dist(vec.V2(96, 64)) > 8.0 {
+		t.Fatalf("medium_tank failed to traverse blasted breach: pos=%v (want near 96,64)", finalPos)
+	}
+}
+
+// TestUnreachableDestinationSettlesGracefully verifies that ordering a unit to an unreachable
+// sheer cliff plateau moves it cleanly to the nearest reachable base point and settles with
+// OrderNone and 100% health rather than thrashing indefinitely.
+func TestUnreachableDestinationSettlesGracefully(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	w, _, err := sim.BuildSandboxScene("cliff", 404, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("build cliff scene: %v", err)
+	}
+	defer w.Destroy()
+	w.ClearUnits()
+
+	// Low plain is on the East (x=96), sheer unreachable plateau is on the West (x=28)
+	uID := w.SpawnUnit("light_tank", 0, vec.V2(96, 64), math.Pi, false)
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{uID}, Target: vec.V2(28, 64)})
+
+	settled := false
+	for i := 0; i < 600; i++ {
+		w.Step()
+		for _, u := range w.Units() {
+			if u.ID == uID && u.Order.Kind == sim.OrderNone {
+				settled = true
+				break
+			}
+		}
+		if settled {
+			break
+		}
+	}
+
+	var end *sim.UnitSnapshot
+	for _, u := range w.Units() {
+		if u.ID == uID {
+			cp := u
+			end = &cp
+			break
+		}
+	}
+	if end == nil || !end.Kind.IsVehicle() {
+		t.Fatalf("unit did not survive unreachable cliff order")
+	}
+	if !settled {
+		t.Fatalf("unit never settled on unreachable cliff destination (pos=%v, order=%v)", end.Pos, end.Order.Kind)
+	}
+	if end.Pos.X >= 90.0 {
+		t.Fatalf("expected unit to advance west toward cliff base before settling, stayed at x=%.1f", end.Pos.X)
+	}
+	if end.HP < end.MaxHP*0.99 {
+		t.Fatalf("expected undamaged arrival at cliff base, got %.1f / %.1f HP", end.HP, end.MaxHP)
+	}
+}
+
+// BenchmarkWorldStep_50Units measures per-tick authoritative simulation cost (physics + HPA*
+// steering + suspension) with 50 ordered vehicles maneuvering simultaneously on phase1_main.
+func BenchmarkWorldStep_50Units(b *testing.B) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		b.Fatalf("load data: %v", err)
+	}
+	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_main")
+	if err != nil {
+		b.Fatalf("load phase1_main: %v", err)
+	}
+	ter := terrain.New(pkg, gd)
+	w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 777, PhysFactory: box2d.New})
+	defer w.Destroy()
+
+	keys := [3]string{"light_tank", "medium_tank", "heavy_tank"}
+	var blueIDs, redIDs []uint32
+	for i := 0; i < 25; i++ {
+		bx := 100.0 + float64(i%5)*9.0
+		by := 160.0 + float64(i/5)*9.0
+		blueIDs = append(blueIDs, w.SpawnUnit(keys[i%3], 0, vec.V2(bx, by), 0, false))
+
+		rx := 380.0 + float64(i%5)*9.0
+		ry := 320.0 + float64(i/5)*9.0
+		redIDs = append(redIDs, w.SpawnUnit(keys[i%3], 1, vec.V2(rx, ry), math.Pi, false))
+	}
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: blueIDs, Target: vec.V2(380, 320)})
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 1, UnitIDs: redIDs, Target: vec.V2(120, 180)})
+	for i := 0; i < 15; i++ {
+		w.Step() // warm up initial HPA* paths
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w.Step()
+	}
 }

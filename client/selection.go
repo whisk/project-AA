@@ -352,6 +352,13 @@ func (s *selectionState) boxHitLists(
 	return friendly, anyTeam
 }
 
+func chooseTeamBoxHits(friendly, anyTeam []uint32) []uint32 {
+	if len(friendly) > 0 {
+		return friendly
+	}
+	return anyTeam
+}
+
 func (s *selectionState) countBoxHits(
 	snaps []sim.UnitSnapshot,
 	alpha float64,
@@ -360,10 +367,7 @@ func (s *selectionState) countBoxHits(
 	playerTeam int,
 ) int {
 	friendly, anyTeam := s.boxHitLists(snaps, alpha, rlCam, cam, playerTeam)
-	if len(friendly) > 0 {
-		return len(friendly)
-	}
-	return len(anyTeam)
+	return len(chooseTeamBoxHits(friendly, anyTeam))
 }
 
 func (s *selectionState) applyBoxSelect(
@@ -375,11 +379,7 @@ func (s *selectionState) applyBoxSelect(
 	playerTeam int,
 ) {
 	friendly, anyTeam := s.boxHitLists(snaps, alpha, rlCam, cam, playerTeam)
-	picked := friendly
-	// Prefer player's team when mixed in the box; fall back to opposite-team units when box contains only them
-	if len(picked) == 0 {
-		picked = anyTeam
-	}
+	picked := chooseTeamBoxHits(friendly, anyTeam)
 	if !shiftDown {
 		s.clear()
 	}

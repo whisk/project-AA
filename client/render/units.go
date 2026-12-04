@@ -406,7 +406,7 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 		h := math.Max(2.5, it.Height) * scale
 		// Ground the foundation using the minimum corner elevation so rectangular buildings never float on uneven slopes
 		th := meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
-		for _, off := range [4]vec.Vec2{{-hx * 0.85, -hz * 0.85}, {hx * 0.85, -hz * 0.85}, {hx * 0.85, hz * 0.85}, {-hx * 0.85, hz * 0.85}} {
+		for _, off := range [4]vec.Vec2{vec.V2(-hx*0.85, -hz*0.85), vec.V2(hx*0.85, -hz*0.85), vec.V2(hx*0.85, hz*0.85), vec.V2(-hx*0.85, hz*0.85)} {
 			if ch := meshSurfaceHeightAt(ter, it.Pos.X+off.X, it.Pos.Y+off.Y); ch < th {
 				th = ch
 			}

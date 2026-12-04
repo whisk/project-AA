@@ -26,14 +26,19 @@ type bodyEntry struct {
 	static  bool
 }
 
+type contactPair struct {
+	a, b phys.BodyID
+}
+
 // Adapter implements phys.Backend on top of neguse/gox2d (Box2D v3.1.1 in pure Go, float32 internals).
 type Adapter struct {
-	worldID    b2.WorldID
-	wallBodyID b2.BodyID
-	filter     phys.ContactFilter
-	bodies     map[phys.BodyID]bodyEntry
-	order      []phys.BodyID
-	contacts   []phys.ContactEvent
+	worldID       b2.WorldID
+	wallBodyID    b2.BodyID
+	filter        phys.ContactFilter
+	bodies        map[phys.BodyID]bodyEntry
+	order         []phys.BodyID
+	contacts      []phys.ContactEvent
+	preSolveSpeed map[contactPair]float64
 }
 
 // New creates a new Box2D v3 backend instance.
@@ -49,8 +54,9 @@ func New() phys.Backend {
 	worldPoolMu.Unlock()
 
 	a := &Adapter{
-		worldID: wid,
-		bodies:  make(map[phys.BodyID]bodyEntry, 256),
+		worldID:       wid,
+		bodies:        make(map[phys.BodyID]bodyEntry, 256),
+		preSolveSpeed: make(map[contactPair]float64, 32),
 	}
 
 	bdef := b2.DefaultBodyDef()
@@ -269,11 +275,17 @@ func (a *Adapter) SetState2D(id phys.BodyID, st phys.BodyState2D) {
 
 func (a *Adapter) Step(dt float64) {
 	a.contacts = a.contacts[:0]
+	for k := range a.preSolveSpeed {
+		delete(a.preSolveSpeed, k)
+	}
 	_ = b2.World_Step(a.worldID, float32(dt), 4)
 
-	// Collect active contacts in deterministic sorted pair order
-	type pair struct{ a, b phys.BodyID }
-	seen := make(map[pair]float64)
+	// Collect active contacts in deterministic sorted pair order, merging pre-solve impact speeds
+	// so inelastic collisions report true approach speed instead of post-solve zero difference.
+	seen := make(map[contactPair]float64, len(a.preSolveSpeed))
+	for p, rel := range a.preSolveSpeed {
+		seen[p] = rel
+	}
 	var buf [8]b2.ContactData
 	for _, id := range a.order {
 		ent := a.bodies[id]
@@ -304,7 +316,7 @@ func (a *Adapter) Step(dt float64) {
 			va := b2.Body_GetLinearVelocity(a.bodies[id1].bodyID)
 			vb := b2.Body_GetLinearVelocity(a.bodies[id2].bodyID)
 			rel := math.Hypot(float64(va.X-vb.X), float64(va.Y-vb.Y))
-			p := pair{id1, id2}
+			p := contactPair{id1, id2}
 			if prev, exists := seen[p]; !exists || rel > prev {
 				seen[p] = rel
 			}
@@ -339,7 +351,25 @@ func (a *Adapter) preSolve(shapeIDA, shapeIDB b2.ShapeID, manifold *b2.Manifold,
 		return a.filter.AllowBodyCliff(ta.bodyID, tb.cliffID)
 	}
 	if !ta.isCliff && !tb.isCliff && ta.bodyID != 0 && tb.bodyID != 0 {
-		return a.filter.AllowBodyBody(ta.bodyID, tb.bodyID)
+		allow := a.filter.AllowBodyBody(ta.bodyID, tb.bodyID)
+		if allow {
+			id1, id2 := ta.bodyID, tb.bodyID
+			if id1 > id2 {
+				id1, id2 = id2, id1
+			}
+			e1, ok1 := a.bodies[id1]
+			e2, ok2 := a.bodies[id2]
+			if ok1 && ok2 {
+				va := b2.Body_GetLinearVelocity(e1.bodyID)
+				vb := b2.Body_GetLinearVelocity(e2.bodyID)
+				rel := math.Hypot(float64(va.X-vb.X), float64(va.Y-vb.Y))
+				p := contactPair{id1, id2}
+				if prev, exists := a.preSolveSpeed[p]; !exists || rel > prev {
+					a.preSolveSpeed[p] = rel
+				}
+			}
+		}
+		return allow
 	}
 	return true
 }

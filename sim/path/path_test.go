@@ -120,3 +120,46 @@ func TestHPAStarLarge2048PerformanceAndDeterminism(t *testing.T) {
 		t.Fatalf("expected warmed cross-map 1024x1024 HPA* query < 5ms, took %v", dur)
 	}
 }
+
+// BenchmarkHPAStarCrossMap benchmarks warmed cross-map 1024x1024 HPA* + SmoothPath queries.
+func BenchmarkHPAStarCrossMap(b *testing.B) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		b.Fatalf("load data: %v", err)
+	}
+	const W, H = 1024, 1024
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "hpa_bench",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: 2.0,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, sw*sh),
+	}
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			h := 6.0
+			inPass := (y >= 220 && y <= 300) || (y >= 720 && y <= 800)
+			if !inPass && x >= 506 && x <= 518 {
+				h = 18.0
+			}
+			pkg.Heights[y*W+x] = float32(h)
+		}
+	}
+	ter := terrain.New(pkg, gd)
+	ng := terrain.NewNavGrid(ter, nil)
+	pf := path.NewHPAStar(ng)
+	// Warm cluster graph
+	pf.FindPathImmediate(data.SizeM, vec.V2(80, 120), vec.V2(940, 900))
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := pf.FindPathImmediate(data.SizeM, vec.V2(80, 120), vec.V2(940, 900)); !ok {
+			b.Fatalf("expected reachable path")
+		}
+	}
+}

@@ -210,20 +210,16 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 			act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftDownX), float64(ev.leftDownY), float64(dpi.X), float64(dpi.Y))
 		}
 	} else if !altDown && !ctrlDown {
-		// Fire SelectClick on raylib press, native Cocoa press (catches same-frame trackpad tap-to-click
-		// where GLFW PRESS+RELEASE arrive in one poll and overwrite currentButtonState back to 0!),
-		// or a fresh !prevLeftDown -> rawLeftDown edge.
-		if rawLeftPressed || nativeLeftDown || (rawLeftDown && !in.prevLeftDown) {
-			act.SelectClick = true
-			if nativeLeftDown {
-				act.ClickStartX = ev.leftDownX
-				act.ClickStartY = ev.leftDownY
-				// For same-frame tap (Down + Up in one frame), use exact tap position for picking
-				if nativeLeftUp && !rawLeftDown && ev.leftDragCount == 0 {
-					act.MouseScreenX = ev.leftDownX
-					act.MouseScreenY = ev.leftDownY
-					act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftDownX), float64(ev.leftDownY), float64(dpi.X), float64(dpi.Y))
-				}
+		selClick, leftDown, leftRel := resolveLeftButtonActions(rawLeftPressed, rawLeftDown, rawLeftReleased, in.prevLeftDown, ev, tapAlt, tapCtrl)
+		act.SelectClick = selClick
+		if selClick && nativeLeftDown {
+			act.ClickStartX = ev.leftDownX
+			act.ClickStartY = ev.leftDownY
+			// For same-frame tap (Down + Up in one frame), use exact tap position for picking
+			if nativeLeftUp && !rawLeftDown && ev.leftDragCount == 0 {
+				act.MouseScreenX = ev.leftDownX
+				act.MouseScreenY = ev.leftDownY
+				act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftDownX), float64(ev.leftDownY), float64(dpi.X), float64(dpi.Y))
 			}
 		}
 		if ev.leftDragCount > 0 && rawLeftDown {
@@ -231,20 +227,37 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 			act.MouseScreenY = ev.leftDragY
 			act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftDragX), float64(ev.leftDragY), float64(dpi.X), float64(dpi.Y))
 		}
-		act.LeftDown = rawLeftDown || (ev.leftDragCount > 0 && !nativeLeftUp)
-		if rawLeftReleased || (nativeLeftUp && !rawLeftDown) || (!act.LeftDown && in.prevLeftDown) {
-			act.LeftReleased = true
-			if nativeLeftUp {
-				act.MouseScreenX = ev.leftUpX
-				act.MouseScreenY = ev.leftUpY
-				act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftUpX), float64(ev.leftUpY), float64(dpi.X), float64(dpi.Y))
-			}
+		act.LeftDown = leftDown
+		act.LeftReleased = leftRel
+		if leftRel && nativeLeftUp {
+			act.MouseScreenX = ev.leftUpX
+			act.MouseScreenY = ev.leftUpY
+			act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftUpX), float64(ev.leftUpY), float64(dpi.X), float64(dpi.Y))
 		}
 	} else if in.prevLeftDown {
 		act.LeftReleased = true
 	}
 	in.prevLeftDown = act.LeftDown
 	return act
+}
+
+// resolveLeftButtonActions merges raylib's polled button state with native macOS Cocoa tap events
+// so same-frame Tap-to-Click (Down + Up in one frame) and Frame-0 drags are never dropped.
+func resolveLeftButtonActions(
+	rawLeftPressed, rawLeftDown, rawLeftReleased, prevLeftDown bool,
+	ev trackpadTapEvents,
+	tapAlt, tapCtrl bool,
+) (selectClick, leftDown, leftReleased bool) {
+	nativeLeftDown := ev.leftDownCount > 0 && !tapAlt && !tapCtrl
+	nativeLeftUp := ev.leftUpCount > 0
+	if rawLeftPressed || nativeLeftDown || (rawLeftDown && !prevLeftDown) {
+		selectClick = true
+	}
+	leftDown = rawLeftDown || (ev.leftDragCount > 0 && !nativeLeftUp && !tapAlt && !tapCtrl)
+	if rawLeftReleased || (nativeLeftUp && !rawLeftDown) || (!leftDown && prevLeftDown) {
+		leftReleased = true
+	}
+	return selectClick, leftDown, leftReleased
 }
 
 func isWholeNumber(v float64) bool {
