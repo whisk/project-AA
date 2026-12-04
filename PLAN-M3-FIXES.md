@@ -1,5 +1,7 @@
 # Milestone 3 Polish & Pathfinding Sub-Plan (`PLAN-M3-FIXES.md`)
 
+> **Status: Completed** (`9b80341` .. `d994e9a`). All fixes, follow-on proving grounds (`path_wild`, `path_city`, `path_maze`, `path_huge`), vehicle dynamics, personal-space steering, and test-suite hardening have been implemented, verified, and folded into `PLAN.md` and `DESIGN-NOTES.md`.
+
 Focused mini-plan addressing playtest feedback across trackpad selection, minimal HUD, rectangular selection & unoccluded path overlays, and cliff/slope/traffic pathfinding reliability.
 
 ---

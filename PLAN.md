@@ -50,7 +50,7 @@ This is a single-player game first. Multiplayer is a distant maybe, and if it co
 ## Layout
  
 ```
-cmd/rts/            main, flags (-seed, -headless, -ai-vs-ai, -ticks, -sandbox, -difficulty)
+cmd/rts/            main, flags (-seed, -map, -scene, -sandbox, -static, -phys, -input, -screenshot, -ticks, -headless, -ai-vs-ai, -difficulty)
 cmd/tourney/        headless AI-vs-AI tournaments for tuning
 cmd/mapgen/         generate, refine, import, coarsen and preview maps
 cmd/physbench/      the milestone 2 physics spike and benchmarks
@@ -64,7 +64,7 @@ sim/obstacles/      rocks, boulders, ruins, walls, tank traps, trees
 sim/phys/           the Physics interface + vertical layer
 sim/phys/box2d/     backend: a Box2D v3 Go port
 sim/phys/chipmunk/  backend: jakecoffman/cp
-sim/path/           Pathfinder interface + A* implementation, group movement
+sim/path/           Pathfinder interface + HPA* / budgeted A* implementation
 sim/combat/         weapons, projectiles, blasts, damage, target scoring
 sim/econ/           flow economy, factories, production, escalation
 sim/capture/        sectors, flags, abandoned vehicles, win conditions
@@ -162,7 +162,7 @@ Write up the results in `DESIGN-NOTES.md`, recommend one, and wait for the user'
 **Bodies.** Every unit, wreck, building and rock is a body with: a 2D shape (circle for most units, rocks and buildings; an oriented box for tanks if the backend handles it well, so off-centre hits spin them), mass, friction and restitution in the backend, plus height above ground, vertical velocity, body height (for the vertical overlap check) and state in the vertical layer. Buildings and rocks are static.
  
 **Each substep:**
-1. **Drive.** A grounded unit applies a drive force toward its desired velocity along its heading, limited by traction, and a turning torque toward its desired heading. Drive is a force, not a velocity override, so pushes and blasts actually move units.
+1. **Drive.** A grounded unit ramps its commanded speed toward the target velocity using per-unit `accel` and `brake` rates (`units.json`), applies a drive force with full low-gear drawbar pull (so heavy tanks accelerate weightily while still pushing boulders and climbing slopes), and applies a turning torque limited by `turnRate` toward its desired heading. Drive is a force, not a velocity override, so pushes and blasts actually move units.
 2. **Slopes and surfaces.** The vertical layer adds the downhill component of gravity as a 2D force (units slow down uphill, slide on slopes above `maxSlope`), scales drive by the surface's speed multiplier for the size class, sets friction from the surface, and applies surface damage (lava) and sinking (water).
 3. **Backend step** in the plane. The contact filter allows a contact between two bodies only if their vertical extents overlap, so airborne units fly over others and land on whatever is below.
 4. **Vertical update.** Airborne bodies fall under gravity and land when they reach the ground (fall damage above an impact-speed threshold). A grounded body whose ground drops away faster than `stepHeight` (driven or pushed off a ledge) becomes airborne.
@@ -267,9 +267,9 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
 - **Pause and speed:** Space toggles an active pause (you can give orders while paused), and `[`/`]` set game speed from 0.5x to 3x.
 - **Mouse and trackpad:** both are supported, selected with `-input mouse|trackpad|auto` and switchable in game with F6. `auto` guesses from scroll events (fractional or horizontal deltas mean a trackpad).
   - **Mouse:** wheel zooms, middle-drag pans, right-click gives orders.
-  - **Trackpad:** two-finger scroll pans (paused while left-dragging a selection box), Option+scroll zooms, Option+left-drag pans, and two-finger click or Ctrl+click gives orders.
+  - **Trackpad:** two-finger scroll pans (paused while left-dragging a selection box), Option+scroll zooms, Option+left-drag pans, and two-finger click or Ctrl+click gives orders. On macOS, a native Cocoa `NSEvent` monitor captures same-frame tap-to-click pulses and Frame-0 drags reliably.
   - `+`/`-` zoom in either mode. GLFW (raylib's backend) doesn't deliver pinch gestures, so pinch-to-zoom isn't required.
-- **Movement:** HPA* / A* on the 2-unit passability grid (8 directions, no corner cutting, slope/cliff-margin/wreck-aware costs). Cohesive groups share a path per size class with formation offsets. Units steer toward waypoints through the drive force, yield/pass head-on friendly traffic, and repath if blocked or pushed off course.
+- **Movement:** HPA* / A* on the 2-unit passability grid (8 directions, no corner cutting, slope/cliff-margin/wreck/parked-unit-aware costs). Cohesive groups share a path per size class with formation offsets. Units steer toward waypoints through the drive force, keep clearance-aware personal space and gentle convoy spacing in open ground while squeezing through tight passages, yield/pass head-on traffic along passable flanks, and repath if blocked or pushed off course.
 - **Rendering:** procedural low-poly GPU meshes with team colours, directional sun lighting, prebaked terrain cliff shadows (`cueTex`), real-time `2048x2048` orthographic directional shadow mapping (`ShadowMap`), and a translucent animated water plane over a real underwater riverbed. Selected units are framed by 2D tactical corner-bracket rectangles, health bars show on damaged/selected units (`Alt` shows all), and flag capture progress shows on flags.
 - **Visual effects:** modular 3D tumbling debris & stone shards, water plunge/blast spray plumes and wave rings, muzzle flashes, explosion fireballs and smoke, dust from fast-moving tanks, and camera shake near big blasts.
 - Window 1280x720 by default, resizable, with optional fullscreen. The HUD and screens are described in the next section.
@@ -306,7 +306,7 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
 ### In the world
 - **Tactical selection brackets** (2D screen-space corner brackets) in team colour. **Health bars** on damaged or selected units; holding Alt shows all of them.
 - **Range and sight circles** for the selected units: weapon range (solid), minimum range (dashed), sight (faint). They also show while placing a defence. A setting chooses always, selected only, or never.
-- **Order queue:** Shift-click queues move, attack, attack-move, repair, rebuild and build orders. The selected units' active paths and queued legs are drawn in an unoccluded 2D overlay pass over terrain and units, with waypoint and click markers (green for move, red for attack, yellow for engineer jobs).
+- **Order queue:** Shift-click queues move, attack, attack-move, repair, rebuild and build orders. The selected units' active paths and queued legs are drawn in an unoccluded 2D overlay pass as translucent dashed border-clipped traces over terrain and units, with waypoint and click markers (green for move, red for attack, yellow for engineer jobs).
 - **Context cursors:** move, attack (over an enemy), repair (engineer over a damaged friendly), rebuild (over a destroyed bridge segment), capture (over an abandoned vehicle), and invalid.
 - **Flags:** a capture ring with progress. Hovering a sector shows its name, income, factory and owner.
 - **Tooltips** (after hovering 0.4 s) on every button, unit and building: cost, build time, HP, mass, size class, speed, damage/reload, range, sight, unlock time, and what it's strong and weak against (generated from the counter table in the data files).
@@ -417,7 +417,7 @@ F5 toggles a performance overlay: fps, sim tick time, AI time, body count.
  
 ## Sandbox mode
  
-`-sandbox` starts with the map and no AI or economy. Number keys spawn each unit type for either team at the cursor, `X` sets off a blast at the cursor, and `P` pauses/steps. There are preset scenes (`-scene push|blast|cliff|ballistics|wrecks|sizes|bridge|lava|trees|snow|boulders|ruins|traps`) for repeatable physics checks, plus AI scenes (`-scene micro-even|bad-engage|good-engage|cliffpush|wreck-ramp`). This is the main tool for tuning physics and AI tactics.
+`-sandbox` starts with the map and no AI or economy. Number keys spawn each unit type (plus `4` for rolling boulders) for either team at the cursor, `X` sets off a blast at the cursor, and `Space`/`P` pauses (`.` steps). Implemented preset scenes (`-scene push|blast|cliff|wrecks|water|suspension|orders|path|path_wild|path_city|path_maze|path_huge`) cover physics, vehicle dynamics, and pathfinding gauntlets; later milestones add combat/obstacle scenes (`ballistics|sizes|bridge|lava|trees|snow|boulders|ruins|traps`) and AI scenes (`micro-even|bad-engage|good-engage|cliffpush|wreck-ramp`). This is the main tool for tuning physics, pathfinding, and AI tactics.
  
 ## AI
  
@@ -486,15 +486,15 @@ The smallest version that still feels like this game: territory, flow economy an
 - **Units:** light, medium and heavy tank only, all unlocked from the start. Gun turret only.
 - **Turrets:** no engineers yet. A "Build turret" button on the top bar puts a placement ghost in any owned sector (outside the flag no-build radius and away from nearby enemies). The turret builds in place from 10% HP up to full HP as flow is invested, firing only once complete, with the same limit of 3 friendly defences per sector.
 - **Targeting:** nearest visible enemy in range with a clear line of fire. No overkill avoidance, no stances.
-- **Group movement:** a shared path per size-class cohort with formation offsets, waiting, head-on yielding, and repathing when blocked.
+- **Group movement:** a shared path per size-class cohort with formation offsets, clearance-aware personal-space and convoy spacing, waiting, head-on yielding, and repathing when blocked.
 - **No fog of war.** Win by destroying the HQ only.
 - **UI:** top bar (resources, income/demand, efficiency, sectors, clock), no bottom unit selection strip (`?` toggles controls help), factory popup, a simple minimap (terrain, sector tint, unit dots, camera rectangle, click to move the camera), win/lose text with a restart key. Mouse and trackpad input from the start.
 - **Basic controls:** move, attack, attack-move, stop, hold position, Shift-queued orders, control groups, active pause, game speed.
 **Milestones:**
-1. **Foundations:** `vec`, `mapfmt`, the sketch format and the first refiner, `mapgen refine` and `mapgen preview`, terrain rendering with all the height cues (chunked mesh), top-down camera, picking, mouse and trackpad input.
-2. **Physics core and sandbox:** the backend spike in `cmd/physbench` (stop for the user's choice), the `phys.Physics` interface, the vertical layer, modular meshes & suspension for the three tanks, real-time `ShadowMap`, destructible rocks/boulders, translucent water & wading/flooding, sandbox spawning and blasts, drive and turning, gravity, slopes, ledges and falling, landing damage, body collisions with mass, render interpolation, screenshot mode.
-3. **Orders and movement:** minimal `client/ui` toolkit, trackpad-friendly selection (corner brackets) and `?` help overlay, the basic controls, clearance map and connected components per size class, hierarchical pathfinding (HPA*) with a budgeted A* queue behind `path.Pathfinder` (to keep 1024x1024–2048x2048 maps within the 5 ms tick budget), unoccluded 2D path overlays, group movement steered through physics, repathing, and automated pathfinding gauntlet tests (`-scene path`).
-4. **Weapons:** turret aiming, direct-fire projectiles against terrain, rock formations and bodies, line of fire, the high-ground bonus, blasts with knockback, friendly fire, wrecks, nearest-target auto-targeting, basic cosmetic effects (debris, flying turrets, smoke, muzzle flash).
+1. **Foundations *(done)*:** `vec`, `mapfmt`, the sketch format and the first refiner, `mapgen refine` and `mapgen preview`, terrain rendering with all the height cues (chunked mesh), top-down camera, picking, mouse and trackpad input.
+2. **Physics core and sandbox *(done)*:** the backend spike in `cmd/physbench` (stop for the user's choice), the `phys.Physics` interface, the vertical layer, modular meshes & suspension for the three tanks, real-time `ShadowMap`, destructible rocks/boulders, translucent water & wading/flooding, sandbox spawning and blasts, drive and turning, gravity, slopes, ledges and falling, landing damage, body collisions with mass, render interpolation, screenshot mode.
+3. **Orders and movement *(done)*:** minimal `client/ui` toolkit, trackpad-friendly selection (native macOS `NSEvent` tap/drag capture + 2D corner brackets) and `?` help overlay, the basic controls, per-unit acceleration/braking/turn rates, clearance map and connected components per size class, hierarchical pathfinding (HPA*) with a budgeted A* queue behind `path.Pathfinder` (to keep 1024x1024–2048x2048 maps within the 5 ms tick budget), unoccluded dashed 2D path overlays, group movement with clearance-aware personal space & convoy spacing steered through physics, rectangular `PartBuilding` obstacles, repathing, and 5 automated pathfinding gauntlet tests (`-scene path`, `path_wild`, `path_city`, `path_maze`, `path_huge`).
+4. **Weapons:** turret aiming, direct-fire projectiles against terrain, rock formations, buildings and bodies, line of fire, the high-ground bonus, blasts with knockback, friendly fire, nearest-target auto-targeting (building on Milestone 2's 3-tier wrecks/debris and `BreakInternalCookOff` / `SuspensionInstability` hooks), `-scene ballistics`, and combat visual effects (muzzle flashes, visible shells/tracers, impact fireballs and smoke).
 5. **Sectors, economy, factories, turrets:** flags and capture, the flow economy with proportional slowdown, factory popup and queues, rally points, top bar, turret placement, the phase 1 map.
 6. **Basic AI and a full match:** the scripted baseline AI, HQ win, simple minimap, headless AI-vs-AI, determinism tests. **Then stop, and play it for a while.**
 ### Phase 2: terrain variety, maps and units (~30-50 h)
