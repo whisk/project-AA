@@ -19,7 +19,8 @@
       "speed": 12,
       "sight": 45,
       "weapon": "buggy_mg",
-      "unlockSec": 0
+      "unlockSec": 0,
+      "suspension": { "stiffness": 0.68, "damping": 0.22, "travel": 1.30 }
     },
     "light_tank": {
       "name": "Light tank",
@@ -33,7 +34,8 @@
       "speed": 9,
       "sight": 40,
       "weapon": "light_cannon",
-      "unlockSec": 0
+      "unlockSec": 0,
+      "suspension": { "stiffness": 0.82, "damping": 0.25, "travel": 1.15 }
     },
     "engineer": {
       "name": "Engineer",
@@ -47,7 +49,8 @@
       "speed": 7,
       "sight": 26,
       "unlockSec": 0,
-      "isEngineer": true
+      "isEngineer": true,
+      "suspension": { "stiffness": 0.90, "damping": 0.27, "travel": 1.05 }
     },
     "medium_tank": {
       "name": "Medium tank",
@@ -61,7 +64,8 @@
       "speed": 6,
       "sight": 30,
       "weapon": "medium_cannon",
-      "unlockSec": 0
+      "unlockSec": 0,
+      "suspension": { "stiffness": 1.10, "damping": 0.29, "travel": 0.95 }
     },
     "artillery": {
       "name": "Artillery",
@@ -76,7 +80,8 @@
       "sight": 20,
       "weapon": "howitzer",
       "unlockSec": 300,
-      "fireWhenStopped": true
+      "fireWhenStopped": true,
+      "suspension": { "stiffness": 1.25, "damping": 0.32, "travel": 0.85 }
     },
     "heavy_tank": {
       "name": "Heavy tank",
@@ -90,7 +95,8 @@
       "speed": 4,
       "sight": 28,
       "weapon": "heavy_cannon_tank",
-      "unlockSec": 180
+      "unlockSec": 180,
+      "suspension": { "stiffness": 1.65, "damping": 0.36, "travel": 0.72 }
     },
     "super_heavy_tank": {
       "name": "Super-heavy tank",
@@ -105,7 +111,8 @@
       "sight": 32,
       "weapon": "super_heavy_twin",
       "unlockSec": 480,
-      "maxPerPlayer": 2
+      "maxPerPlayer": 2,
+      "suspension": { "stiffness": 2.30, "damping": 0.44, "travel": 0.45 }
     },
     "gun_turret": {
       "name": "Gun turret",

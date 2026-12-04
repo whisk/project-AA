@@ -30,7 +30,7 @@ func main() {
 	widthFlag := flag.Int("width", 1280, "window/screenshot width")
 	heightFlag := flag.Int("height", 720, "window/screenshot height")
 	sandboxFlag := flag.Bool("sandbox", false, "run interactive physics sandbox mode (spawn units with 1-3, blasts with X)")
-	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water (implies -sandbox)")
+	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension (implies -sandbox)")
 	physFlag := flag.String("phys", "box2d", "physics backend: box2d | chipmunk")
 	flag.Parse()
 

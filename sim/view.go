@@ -77,6 +77,20 @@ type UnitSnapshot struct {
 	SinkProgress    float64 // 0..1 while submerged
 }
 
+// SuspensionInstability returns a 0..1 measure of current hull pitch/roll/bounce displacement
+// (available for Milestone 4 moving-shot sway / stabilizer rules).
+func (u UnitSnapshot) SuspensionInstability() float64 {
+	mag := u.SuspZ*u.SuspZ*6.0 + u.SuspPitch*u.SuspPitch*18.0 + u.SuspRoll*u.SuspRoll*18.0
+	if mag <= 0 {
+		return 0
+	}
+	v := mag
+	if v > 1.0 {
+		v = 1.0
+	}
+	return v
+}
+
 // BlastEvent describes a recent explosion for short-lived visual flash/shockwave effects.
 type BlastEvent struct {
 	Tick   int64

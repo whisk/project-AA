@@ -122,6 +122,32 @@ markers
   hq 0,0
 `
 
+const sandboxSuspensionSketch = `
+size 192x128
+cell 16
+biome temperate
+heights
+  111111111111
+  111111111111
+  111111111111
+  111111111111
+  111111111111
+  111111111111
+  111111111111
+  111111111111
+features
+  ....hh......
+  ....hh......
+  ....hh......
+  ....hh......
+  ....hh......
+  ....hh......
+  ....hh......
+  ....hh......
+markers
+  hq 0,0
+`
+
 func buildSandboxTerrain(sketchSrc, name string, seed int64, gd *data.GameData) (*terrain.Terrain, error) {
 	sk, err := mapfmt.ParseSketch(strings.NewReader(sketchSrc))
 	if err != nil {
@@ -261,7 +287,106 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		}
 		return w, SandboxCamHint{X: 64, Y: 64, Zoom: 66}, nil
 
+	case "suspension":
+		return buildSuspensionScene(seed+66, gd, factory)
+
 	default:
-		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water)", sceneName)
+		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension)", sceneName)
 	}
+}
+
+// buildSuspensionScene creates a 3-lane proving ground comparing Light (soft/bouncy), Medium
+// (balanced), and Heavy (stiff) tank suspensions across smooth road -> grassy hill -> rough rubble
+// -> sudden hard brake -> rock obstacle bump.
+func buildSuspensionScene(seed int64, gd *data.GameData, factory phys.Factory) (*World, SandboxCamHint, error) {
+	sk, err := mapfmt.ParseSketch(strings.NewReader(sandboxSuspensionSketch))
+	if err != nil {
+		return nil, SandboxCamHint{}, err
+	}
+	cfg := mapgen.DefaultRefineConfig("sandbox_suspension", seed)
+	cfg.LevelHeight = gd.Physics.HeightLevelUnits
+	cfg.WaterLevel = gd.Physics.WaterLevel
+	cfg.GentleMaxSlope = gd.Physics.GentleMaxSlope
+	cfg.MaxSlope = gd.Physics.MaxSlope
+	pkg, _, err := mapgen.Refine(sk, cfg)
+	if err != nil {
+		return nil, SandboxCamHint{}, err
+	}
+	pkg.Meta.HQs = nil
+	pkg.Meta.Factories = nil
+	pkg.Meta.Sectors = nil
+	pkg.Meta.Obstacles = nil
+	pkg.SectorGrid = nil
+
+	// Paint 3 clear surface test zones: smooth paved road (x=10..56), rolling grass/hill (56..96),
+	// and heavy rough rubble (96..148) so roughness contrast is immediately visible!
+	roadID, _ := gd.Surfaces.SurfaceID("road")
+	rubbleID, _ := gd.Surfaces.SurfaceID("rubble")
+	sw := pkg.Meta.Width / mapfmt.SurfaceCellSize
+	sh := pkg.Meta.Height / mapfmt.SurfaceCellSize
+	for cy := 0; cy < sh; cy++ {
+		wy := float64(cy*mapfmt.SurfaceCellSize) + 1.0
+		if wy < 24 || wy > 104 {
+			continue
+		}
+		for cx := 0; cx < sw; cx++ {
+			wx := float64(cx*mapfmt.SurfaceCellSize) + 1.0
+			if wx >= 10 && wx < 56 {
+				pkg.Surfaces[cy*sw+cx] = roadID
+			} else if wx >= 96 && wx < 148 {
+				pkg.Surfaces[cy*sw+cx] = rubbleID
+			}
+		}
+	}
+
+	// Add 3 rock boulders at the east end of the lanes so each tank demonstrates an obstacle bump!
+	laneYs := [3]float64{42, 64, 86}
+	for i, ly := range laneYs {
+		pos := vec.V2(154, ly)
+		const sides = 7
+		poly := make([]vec.Vec2, sides)
+		r := 3.4
+		for k := 0; k < sides; k++ {
+			ang := float64(k) * (2.0 * math.Pi / float64(sides))
+			rad := r * (0.85 + 0.25*math.Sin(float64(k*3+i)))
+			poly[k] = pos.Add(vec.FromAngle(ang).Scale(rad))
+		}
+		pkg.Meta.Obstacles = append(pkg.Meta.Obstacles, mapfmt.ObstacleSpec{
+			ID:      i + 1,
+			Type:    "rock",
+			Pos:     pos,
+			Scale:   r,
+			Height:  4.2,
+			Polygon: poly,
+		})
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := NewWorld(ter, gd, WorldConfig{Seed: seed, PhysFactory: factory})
+
+	lightID := w.SpawnUnit("light_tank", 0, vec.V2(18, laneYs[0]), 0, false)
+	medID := w.SpawnUnit("medium_tank", 0, vec.V2(18, laneYs[1]), 0, false)
+	heavyID := w.SpawnUnit("heavy_tank", 0, vec.V2(18, laneYs[2]), 0, false)
+	ids := [3]uint32{lightID, medID, heavyID}
+	speeds := [3]float64{
+		gd.Units.Units["light_tank"].Speed,
+		gd.Units.Units["medium_tank"].Speed,
+		gd.Units.Units["heavy_tank"].Speed,
+	}
+
+	// Drive east across road -> hill -> rubble, slam on the brakes at t=175..215, then resume into rocks!
+	w.onTickHook = func(world *World) {
+		t := world.Tick()
+		if t == 1 || t == 220 {
+			for i, id := range ids {
+				world.SetUnitDrive(id, speeds[i], 0)
+			}
+		} else if t == 175 {
+			// Sudden hard brake across all 3 tanks (watch Light/Med/Heavy nose-dive contrast!)
+			for _, id := range ids {
+				world.ClearUnitDrive(id)
+			}
+		}
+	}
+	return w, SandboxCamHint{X: 88, Y: 64, Zoom: 96}, nil
 }

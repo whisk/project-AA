@@ -162,10 +162,25 @@ func Run(view sim.View, cfg AppConfig) error {
 						accum = 0
 					}
 				}
+				if rl.IsKeyPressed(rl.KeyB) {
+					// Hard brake all living tanks so you can test sudden-stop nose-dive & rebound
+					world.Enqueue(sim.Command{Kind: sim.CmdStop, Player: -1})
+				}
 				if hoverOK {
 					team := spawnTeam
 					if rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift) {
 						team = 1 - team
+					}
+					if act.OrderClick {
+						movePlayer := spawnTeam
+						if rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift) {
+							movePlayer = -1
+						}
+						world.Enqueue(sim.Command{
+							Kind:   sim.CmdMove,
+							Player: movePlayer,
+							Target: hoverPos.XY(),
+						})
 					}
 					heading := 0.0
 					if team == 1 {
@@ -479,7 +494,7 @@ func drawPerfOverlay(view sim.View, world *sim.World, ter *terrain.Terrain, cam 
 	boxW := int32(460)
 	boxH := int32(84)
 	if cfg.Sandbox {
-		boxW = 680
+		boxW = 760
 		boxH = 108
 	}
 	rl.DrawRectangle(10, 10, boxW, boxH, rl.NewColor(12, 16, 22, 190))
@@ -521,7 +536,7 @@ func drawPerfOverlay(view sim.View, world *sim.World, ter *terrain.Terrain, cam 
 		if spawnTeam == 1 {
 			teamName = "RED"
 		}
-		line4 := fmt.Sprintf("Sandbox [%s]: 1=Light 2=Med 3=Heavy (+Shift opp) | T=team | X=blast | Space/P=pause .=step | C=clear R=reset", teamName)
+		line4 := fmt.Sprintf("Sandbox [%s]: 1-3=Spawn | RClick=drive B=brake | X=blast | T=team | Space/P=pause .=step | C=clear R=reset", teamName)
 		rl.DrawText(line4, 18, 86, 12, rl.NewColor(250, 215, 130, 255))
 	}
 }

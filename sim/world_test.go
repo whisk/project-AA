@@ -310,3 +310,59 @@ func TestWorldDirectionalRollingAndSuspensionBounce(t *testing.T) {
 		t.Fatalf("expected suspension to damp cleanly back near rest after 3s, got SuspZ=%.4f", snaps[0].SuspZ)
 	}
 }
+
+func TestWorldTerrainBobbingStiffnessBrakeAndObstacleBump(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	w, _, err := sim.BuildSandboxScene("suspension", 303, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("BuildSandboxScene(suspension): %v", err)
+	}
+	defer w.Destroy()
+
+	// Sample suspension bobbing across road (x=22..52), rubble (x=98..140), hard brake (t=210..235),
+	// and rock obstacle bump (x > 148).
+	var lightRoadPeak, lightRubblePeak, heavyRubblePeak float64
+	var sawBrakeNoseDive, sawRockBumpJolt bool
+
+	for tick := 0; tick < 640; tick++ {
+		w.Step()
+		for _, u := range w.Units() {
+			bob := u.SuspensionInstability()
+			if u.TypeKey == "light_tank" {
+				if u.Pos.X >= 24 && u.Pos.X <= 50 && bob > lightRoadPeak {
+					lightRoadPeak = bob
+				}
+				if u.Pos.X >= 100 && u.Pos.X <= 142 && bob > lightRubblePeak {
+					lightRubblePeak = bob
+				}
+				if tick >= 176 && tick <= 200 && u.SuspPitch < -0.04 {
+					sawBrakeNoseDive = true
+				}
+				if u.Pos.X >= 145 && (u.SuspPitch < -0.06 || u.SuspZ < -0.03) {
+					sawRockBumpJolt = true
+				}
+			}
+			if u.TypeKey == "heavy_tank" {
+				if u.Pos.X >= 100 && u.Pos.X <= 142 && bob > heavyRubblePeak {
+					heavyRubblePeak = bob
+				}
+			}
+		}
+	}
+
+	if lightRubblePeak <= lightRoadPeak*2.0 {
+		t.Fatalf("expected rougher rubble (peak=%.4f) to bob much more than smooth road (peak=%.4f)", lightRubblePeak, lightRoadPeak)
+	}
+	if heavyRubblePeak >= lightRubblePeak*0.7 {
+		t.Fatalf("expected stiffer heavy tank (peak=%.4f) to bob noticeably less on rubble than light tank (peak=%.4f)", heavyRubblePeak, lightRubblePeak)
+	}
+	if !sawBrakeNoseDive {
+		t.Fatalf("expected sudden hard brake at t=210 to trigger visible nose-dive suspension pitch")
+	}
+	if !sawRockBumpJolt {
+		t.Fatalf("expected bumping into rock boulder at east end to trigger suspension jolt")
+	}
+}

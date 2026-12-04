@@ -75,12 +75,13 @@ type SurfaceSpeed struct {
 
 // SurfaceDef describes a terrain surface type.
 type SurfaceDef struct {
-	ID       uint8        `json:"id"`
-	Name     string       `json:"name"`
-	Passable bool         `json:"passable"`
-	Friction float64      `json:"friction"`
-	DPS      float64      `json:"dps"`
-	Speed    SurfaceSpeed `json:"speed"`
+	ID        uint8        `json:"id"`
+	Name      string       `json:"name"`
+	Passable  bool         `json:"passable"`
+	Friction  float64      `json:"friction"`
+	Roughness float64      `json:"roughness"` // 0.0 (glass-smooth) .. 1.0 (heavy rubble)
+	DPS       float64      `json:"dps"`
+	Speed     SurfaceSpeed `json:"speed"`
 }
 
 // BiomeDef holds rendering colours and base surface for a biome.
@@ -119,6 +120,14 @@ type ObstaclesConfig struct {
 	Obstacles map[string]ObstacleDef `json:"obstacles"`
 }
 
+// SuspensionDef configures a vehicle's spring-damper suspension feel.
+// Higher stiffness reduces bobbing amplitude and speeds up oscillation; higher damping settles faster.
+type SuspensionDef struct {
+	Stiffness float64 `json:"stiffness"` // spring stiffness multiplier (~0.6 soft .. ~2.4 ultra-stiff)
+	Damping   float64 `json:"damping"`   // damping ratio zeta (~0.20 bouncy .. ~0.50 firm)
+	Travel    float64 `json:"travel"`    // max vertical/angular travel scale (~0.4 .. ~1.3)
+}
+
 // UnitDef describes a unit or structure type.
 type UnitDef struct {
 	Name            string        `json:"name"`
@@ -141,6 +150,7 @@ type UnitDef struct {
 	Weapon          string        `json:"weapon"`
 	UnlockSec       float64       `json:"unlockSec"`
 	MaxPerPlayer    int           `json:"maxPerPlayer"`
+	Suspension      SuspensionDef `json:"suspension"`
 }
 
 // UnitsConfig holds size-class radii and unit definitions.
