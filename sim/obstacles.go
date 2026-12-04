@@ -27,23 +27,90 @@ func (w *World) spawnMapObstacles() {
 	}
 
 	for _, obs := range w.ter.Meta.Obstacles {
-		if obs.Type != "rock" && obs.Type != "boulder" {
+		if obs.Type != "rock" && obs.Type != "boulder" && obs.Type != "building" {
 			continue
 		}
 		if len(obs.Polygon) < 3 {
 			continue
 		}
 		local := make([]vec.Vec2, len(obs.Polygon))
+		worldPoly := make([]vec.Vec2, len(obs.Polygon))
 		maxR := obs.Scale
 		if maxR < 0.8 {
 			maxR = 1.0
 		}
+		minLX, maxLX := 1e9, -1e9
+		minLY, maxLY := 1e9, -1e9
 		for i, p := range obs.Polygon {
+			worldPoly[i] = p
 			rel := p.Sub(obs.Pos)
 			local[i] = rel
+			if rel.X < minLX {
+				minLX = rel.X
+			}
+			if rel.X > maxLX {
+				maxLX = rel.X
+			}
+			if rel.Y < minLY {
+				minLY = rel.Y
+			}
+			if rel.Y > maxLY {
+				maxLY = rel.Y
+			}
 			if d := rel.Len(); d > maxR {
 				maxR = d
 			}
+		}
+
+		if obs.Type == "building" {
+			halfW := math.Max(1.0, (maxLX-minLX)*0.5)
+			halfH := math.Max(1.0, (maxLY-minLY)*0.5)
+			h := obs.Height
+			if h <= 0 {
+				h = 7.5
+			}
+			variant := uint8(obs.ID % 3)
+			bodyID := w.phys.AddBody(phys.BodySpec{
+				Static:      true,
+				Shape:       phys.ShapePolygon,
+				Radius:      maxR,
+				Polygon:     local,
+				Pos:         obs.Pos,
+				Angle:       0,
+				BodyHeight:  h,
+				Friction:    0.85,
+				Restitution: 0.05,
+			})
+			st, _ := w.phys.Body(bodyID)
+			id := w.nextUnitID
+			w.nextUnitID++
+			u := &Unit{
+				ID:           id,
+				BodyID:       bodyID,
+				Kind:         EntityObstacle,
+				TypeKey:      "building",
+				Team:         -1,
+				Wreck:        true,
+				Static:       true,
+				PartKind:     PartBuilding,
+				BreakTier:    0,
+				ShapeVariant: variant,
+				Height:       h,
+				HalfExtents:  vec.V2(halfW, halfH),
+				Polygon:      worldPoly,
+				HP:           2500,
+				MaxHP:        2500,
+				Mass:         5000,
+				Radius:       maxR,
+				Pos:          st.Pos,
+				PrevPos:      st.Pos,
+				Z:            st.Z,
+				PrevZ:        st.Z,
+				Scale:        1.0,
+				PrevScale:    1.0,
+			}
+			w.registerUnit(u)
+			continue
 		}
 
 		isLooseBoulder := obs.Type == "boulder" || obs.Scale <= 2.4
@@ -85,6 +152,7 @@ func (w *World) spawnMapObstacles() {
 				BreakTier:    1,
 				ShapeVariant: variant,
 				Height:       h,
+				Polygon:      worldPoly,
 				HP:           hp,
 				MaxHP:        hp,
 				Mass:         mass,
@@ -127,6 +195,7 @@ func (w *World) spawnMapObstacles() {
 				BreakTier:    0,
 				ShapeVariant: variant,
 				Height:       h,
+				Polygon:      worldPoly,
 				HP:           hp,
 				MaxHP:        hp,
 				Mass:         1000,

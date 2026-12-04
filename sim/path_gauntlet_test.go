@@ -379,3 +379,198 @@ func TestPathfindingWildGauntlet(t *testing.T) {
 		}
 	}
 }
+
+// TestPathfindingCityGauntlet runs the 512x512 urban proving ground (BuildPathCityGauntlet / -scene path_city)
+// with rectangular city building blocks, diagonal motorways, terraced cliff districts, and urban water pools,
+// asserting 100% survival, 100% sequential arrival across all 11 waypoints (10 turns) for the 14-vehicle
+// expedition plus both opposing convoys (22 active vehicles), >= 98% total group health, and determinism.
+func TestPathfindingCityGauntlet(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+
+	w, _, groups, err := sim.BuildPathCityGauntlet(303, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("BuildPathCityGauntlet: %v", err)
+	}
+	defer w.Destroy()
+
+	if w.Terrain().Width < 512 || w.Terrain().Height < 512 {
+		t.Fatalf("expected >=512x512 city map, got %dx%d", w.Terrain().Width, w.Terrain().Height)
+	}
+	// Verify the city actually populated plenty of rectangular building blocks
+	bldgCount := 0
+	for _, u := range w.Units() {
+		if u.PartKind == sim.PartBuilding {
+			bldgCount++
+		}
+	}
+	if bldgCount < 25 {
+		t.Fatalf("expected >=25 rectangular city buildings, got %d", bldgCount)
+	}
+	t.Logf("City proving ground spawned %d rectangular buildings", bldgCount)
+
+	mainGroup := groups[0]
+	if len(mainGroup.UnitIDs) < 14 {
+		t.Fatalf("city expedition has %d vehicles, require >= 14", len(mainGroup.UnitIDs))
+	}
+	if len(mainGroup.Waypoints)-1 < 9 {
+		t.Fatalf("city expedition has %d turns, require >= 9", len(mainGroup.Waypoints)-1)
+	}
+
+	// Pre-flight connectivity check across all 3 size classes (S, M, L)
+	nav := w.NavGrid()
+	for ci := 0; ci < 3; ci++ {
+		for k := 0; k < len(mainGroup.Waypoints)-1; k++ {
+			a, b := mainGroup.Waypoints[k], mainGroup.Waypoints[k+1]
+			ax, ay, okA := nav.NearestPassable(ci, a, 10)
+			bx, by, okB := nav.NearestPassable(ci, b, 10)
+			if !okA || !okB || !nav.SameComponent(ci, ax, ay, bx, by) {
+				t.Fatalf("city nav disconnect for class %d between WP%d %v and WP%d %v (okA=%v okB=%v)",
+					ci, k+1, a, k+2, b, okA, okB)
+			}
+		}
+	}
+
+	type unitProgress struct {
+		groupName string
+		typeKey   string
+		nextWP    int
+		totalWPs  int
+	}
+	prog := make(map[uint32]*unitProgress)
+	groupByUnit := make(map[uint32]sim.PathGauntletGroup)
+
+	for _, g := range groups {
+		for _, id := range g.UnitIDs {
+			prog[id] = &unitProgress{
+				groupName: g.Name,
+				totalWPs:  len(g.Waypoints),
+			}
+			groupByUnit[id] = g
+		}
+	}
+
+	// ~1700u multi-district urban tour; 4.0 u/s heavy tanks take ~450-650 sim sec
+	const maxTicks = 26000
+	for tick := 0; tick < maxTicks; tick++ {
+		w.Step()
+		snaps := w.Units()
+		snapByID := make(map[uint32]sim.UnitSnapshot, len(snaps))
+		for i := range snaps {
+			snapByID[snaps[i].ID] = snaps[i]
+		}
+
+		allDone := true
+		for id, p := range prog {
+			u, ok := snapByID[id]
+			if !ok || !u.Kind.IsVehicle() {
+				if p.nextWP >= 0 {
+					if ok {
+						t.Errorf("tick %d: unit %d (%s %s) died/drowned at (%.1f,%.1f, z=%.2f, water=%.2f, kind=%v, hp=%.1f)!",
+							tick, id, p.groupName, p.typeKey, u.Pos.X, u.Pos.Y, u.Z, w.Terrain().WaterLevel, u.Kind, u.HP)
+					} else {
+						t.Errorf("tick %d: unit %d (%s %s) vanished during city gauntlet!", tick, id, p.groupName, p.typeKey)
+					}
+					p.nextWP = -1
+				}
+				continue
+			}
+			if p.typeKey == "" {
+				p.typeKey = u.TypeKey
+			}
+			g := groupByUnit[id]
+
+			if p.nextWP < p.totalWPs {
+				wp := g.Waypoints[p.nextWP]
+				if u.Pos.Dist(wp) <= g.AllowRadius {
+					p.nextWP++
+				}
+			}
+			if p.nextWP < p.totalWPs || u.Order.Kind != sim.OrderNone {
+				allDone = false
+			}
+		}
+		if allDone {
+			t.Logf("All %d city gauntlet vehicles completed all waypoints in %d ticks (%.1f sim sec)",
+				len(prog), tick+1, float64(tick+1)/30.0)
+			break
+		}
+	}
+
+	snaps := w.Units()
+	snapByID := make(map[uint32]sim.UnitSnapshot, len(snaps))
+	for i := range snaps {
+		snapByID[snaps[i].ID] = snaps[i]
+	}
+
+	for _, g := range groups {
+		var hpSum, maxHPSum float64
+		for _, id := range g.UnitIDs {
+			p := prog[id]
+			u, ok := snapByID[id]
+			if !ok || !u.Kind.IsVehicle() {
+				t.Errorf("[%s] unit %d (%s) did not survive", g.Name, id, p.typeKey)
+				continue
+			}
+			hpSum += u.HP
+			maxHPSum += u.MaxHP
+
+			if p.nextWP < p.totalWPs {
+				ng := w.NavGrid()
+				cx, cy := ng.WorldToCell(u.Pos)
+				ci := 0
+				if u.TypeKey == "medium_tank" {
+					ci = 1
+				} else if u.TypeKey == "heavy_tank" {
+					ci = 2
+				}
+				t.Errorf("[%s] unit %d (%s) only reached %d/%d waypoints (pos=%.1f,%.1f, z=%.1f, slope=%.2f, clr=%.2f, pass=%v, order=%d, remainingQ=%d, wps=%v)",
+					g.Name, id, p.typeKey, p.nextWP, p.totalWPs, u.Pos.X, u.Pos.Y, u.Z,
+					w.Terrain().SlopeAt(u.Pos.X, u.Pos.Y), ng.Clearance[ci][cy*ng.Cols+cx], ng.Passable(ci, cx, cy),
+					u.Order.Kind, len(u.OrderQueue), u.Waypoints)
+			}
+			finalWP := g.Waypoints[len(g.Waypoints)-1]
+			if d := u.Pos.Dist(finalWP); d > g.AllowRadius+5.0 {
+				t.Errorf("[%s] unit %d (%s) final pos (%.1f,%.1f) too far from goal (%.1f,%.1f): dist=%.1f",
+					g.Name, id, p.typeKey, u.Pos.X, u.Pos.Y, finalWP.X, finalWP.Y, d)
+			}
+		}
+		healthPct := 0.0
+		if maxHPSum > 0 {
+			healthPct = (hpSum / maxHPSum) * 100.0
+		}
+		t.Logf("[%s] %d vehicles arrived with %.2f%% total health (%.1f / %.1f HP)",
+			g.Name, len(g.UnitIDs), healthPct, hpSum, maxHPSum)
+		if healthPct < 98.0 {
+			t.Errorf("[%s] arrived with %.2f%% health, below 98.0%% threshold", g.Name, healthPct)
+		}
+	}
+
+	// Verify bit-exact determinism over 2400 ticks
+	wA, _, _, err := sim.BuildPathCityGauntlet(303, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("city determinism run A: %v", err)
+	}
+	defer wA.Destroy()
+	wB, _, _, err := sim.BuildPathCityGauntlet(303, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("city determinism run B: %v", err)
+	}
+	defer wB.Destroy()
+	for i := 0; i < 2400; i++ {
+		wA.Step()
+		wB.Step()
+	}
+	sA, sB := wA.Units(), wB.Units()
+	if len(sA) != len(sB) {
+		t.Fatalf("city determinism mismatch: unit counts %d vs %d", len(sA), len(sB))
+	}
+	for i := range sA {
+		if sA[i].ID != sB[i].ID || sA[i].Pos.Dist(sB[i].Pos) > 1e-6 || sA[i].HP != sB[i].HP {
+			t.Fatalf("city determinism mismatch on unit %d: pos %v vs %v, hp %.2f vs %.2f",
+				sA[i].ID, sA[i].Pos, sB[i].Pos, sA[i].HP, sB[i].HP)
+		}
+	}
+}

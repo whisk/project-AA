@@ -365,7 +365,7 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	// Pass 2: Main shaded & shadowed scene pass into rt
 	rl.BeginTextureMode(rt)
 	sr.drawScene3D(view, cam, renderItems, minX, minY, maxX, maxY, 1.0, float64(cfg.ScreenshotTicks)/30.0+1.2)
-	if (cfg.SceneName == "path" || cfg.SceneName == "path_wild") && len(snaps) > 0 {
+	if (cfg.SceneName == "path" || cfg.SceneName == "path_wild" || cfg.SceneName == "path_city") && len(snaps) > 0 {
 		sel := newSelectionState()
 		for i := range snaps {
 			if snaps[i].Kind.IsSelectable() && snaps[i].Order.Kind != sim.OrderNone {
@@ -413,6 +413,7 @@ func buildRenderItems(snaps []sim.UnitSnapshot, alpha float64) []render.UnitRend
 			Parts:        u.Parts,
 			ShapeVariant: u.ShapeVariant,
 			Height:       u.Height,
+			HalfExtents:  u.HalfExtents,
 			Pos:          u.PrevPos.Lerp(u.Pos, alpha),
 			Z:            vec.Lerp(u.PrevZ, u.Z, alpha),
 			Angle:        lerpAngle(u.PrevAngle, u.Angle, alpha),

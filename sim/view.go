@@ -68,8 +68,9 @@ type UnitSnapshot struct {
 	PartKind        PartKind
 	Parts           PartMask // attached sub-parts (Hull, TrackLeft, TrackRight, Turret, Gun)
 	BreakTier       uint8    // 0 = intact vehicle/outcrop, 1 = major wreck/boulder, 2 = medium chunk, 3 = small fading scrap
-	ShapeVariant    uint8    // visual shape variant (0..2 for irregular fractured rocks)
-	Height          float64  // visual height (used by rocks/boulders)
+	ShapeVariant    uint8    // visual shape variant (0..2 for irregular fractured rocks / building tones)
+	Height          float64  // visual height (used by rocks/boulders/buildings)
+	HalfExtents     vec.Vec2 // half-width/half-length for rectangular PartBuilding obstacles
 	HP              float64
 	MaxHP           float64
 	Radius          float64

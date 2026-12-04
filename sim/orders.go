@@ -50,8 +50,9 @@ func (w *World) collectStaticObstacleFootprints() []terrain.ObstacleFootprint {
 		}
 		// Match original map polygon if this static outcrop came from ter.Meta.Obstacles
 		out = append(out, terrain.ObstacleFootprint{
-			Pos:    u.Pos,
-			Radius: u.Radius,
+			Pos:     u.Pos,
+			Radius:  u.Radius,
+			Polygon: u.Polygon,
 		})
 	}
 	return out
@@ -649,6 +650,16 @@ func (w *World) steerUnit(u *Unit) {
 			}
 			if u.stuckTicks >= 36 && u.repathCooldown == 0 && !u.pathPending {
 				u.stuckTicks = 0
+				// If wedged on a steep slope / low-clearance rim (pool edge or ramp cheek), step first to
+				// the highest-clearance nearby passable cell WITHOUT immediately overwriting it via repathUnit.
+				if w.ter.SlopeAt(u.Pos.X, u.Pos.Y) > 0.28 {
+					if clearPt, ok := w.highestClearanceNeighbor(ci, u.Pos, u.Z, 4); ok && clearPt.Dist(u.Pos) > 1.5 {
+						u.repathCooldown = 45
+						u.waypoints = append([]vec.Vec2{clearPt}, u.waypoints...)
+						u.segStart = u.Pos
+						return
+					}
+				}
 				u.repathCooldown = 75
 				u.waitTicks = 3 + int(u.ID%4) // brief deterministic stagger to let colliding allies pass
 				w.repathUnit(u, u.order.Target, true)
@@ -803,8 +814,8 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 		}
 		if oncoming {
 			side := 1.0
-			if lat > combR*0.35 {
-				side = -1.0 // already passing on our right -> widen left instead of turning into its hull
+			if lat > 0.25 {
+				side = -1.0 // already offset to our right -> widen left away from its hull (only bias right when head-on/left)
 			}
 			strength := (0.65 + 0.85*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
 			deflect += side * strength
@@ -884,6 +895,48 @@ func (w *World) advanceOrClearOrder(u *Unit) {
 		return
 	}
 	w.clearUnitOrder(u)
+}
+
+// highestClearanceNeighbor finds a nearby same-level passable cell with maximum clearance and
+// gentle slope so a vehicle wedged on a steep pool rim or ramp cheek steps out cleanly.
+func (w *World) highestClearanceNeighbor(ci int, pos vec.Vec2, curZ float64, radiusCells int) (vec.Vec2, bool) {
+	if w.nav == nil {
+		return vec.Vec2{}, false
+	}
+	cx, cy := w.nav.WorldToCell(pos)
+	bestScore := -1e9
+	var bestPt vec.Vec2
+	found := false
+	for dy := -radiusCells; dy <= radiusCells; dy++ {
+		ny := cy + dy
+		if ny < 0 || ny >= w.nav.Rows {
+			continue
+		}
+		for dx := -radiusCells; dx <= radiusCells; dx++ {
+			nx := cx + dx
+			if nx < 0 || nx >= w.nav.Cols || (dx == 0 && dy == 0) {
+				continue
+			}
+			if !w.nav.Passable(ci, nx, ny) {
+				continue
+			}
+			pt := w.nav.CellCenter(nx, ny)
+			dz := w.ter.HeightAt(pt.X, pt.Y) - curZ
+			if dz > 2.2 {
+				continue
+			}
+			idx := ny*w.nav.Cols + nx
+			clr := float64(w.nav.Clearance[ci][idx])
+			sl := float64(w.nav.CellSlope[idx])
+			score := math.Min(clr, 12.0) - sl*10.0 - pos.Dist(pt)*0.15
+			if score > bestScore {
+				bestScore = score
+				bestPt = pt
+				found = true
+			}
+		}
+	}
+	return bestPt, found
 }
 
 // nearestSameLevelPassable finds the closest passable cell to pos whose terrain elevation

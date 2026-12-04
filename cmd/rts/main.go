@@ -31,7 +31,7 @@ func main() {
 	heightFlag := flag.Int("height", 720, "window/screenshot height")
 	sandboxFlag := flag.Bool("sandbox", false, "run interactive physics sandbox mode (1-3 tanks, 4 boulder, X blast)")
 	staticFlag := flag.Bool("static", false, "open static map viewer without starting a live simulation world")
-	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension | orders | path | path_wild (implies -sandbox)")
+	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension | orders | path | path_wild | path_city (implies -sandbox)")
 	physFlag := flag.String("phys", "box2d", "physics backend: box2d | chipmunk")
 	flag.Parse()
 

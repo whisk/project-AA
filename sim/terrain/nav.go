@@ -175,7 +175,7 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 		}
 	} else {
 		for _, obs := range ter.Meta.Obstacles {
-			if obs.Type == "rock" && obs.Scale > 2.4 && len(obs.Polygon) >= 3 {
+			if (obs.Type == "building" || (obs.Type == "rock" && obs.Scale > 2.4)) && len(obs.Polygon) >= 3 {
 				ng.stampObstacle(ObstacleFootprint{Pos: obs.Pos, Radius: obs.Scale, Polygon: obs.Polygon}, 1)
 			}
 		}

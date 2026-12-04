@@ -38,8 +38,9 @@ type UnitRenderItem struct {
 	Team        int          // 0 = blue, 1 = red, -1 = neutral/wreck
 	PartKind     sim.PartKind // PartAssembled for intact tanks, or specific detached part / chunk / scrap / rock
 	Parts        sim.PartMask // bitmask of attached sub-parts (0 defaults based on Kind)
-	ShapeVariant uint8        // visual shape/tint variant (0..2 for rocks/boulders)
-	Height       float64      // explicit 3D height for rock outcrops & boulders
+	ShapeVariant uint8        // visual shape/tint variant (0..2 for rocks/boulders/buildings)
+	Height       float64      // explicit 3D height for rock outcrops, boulders & buildings
+	HalfExtents  vec.Vec2     // half-width / half-length for rectangular PartBuilding blocks
 	Pos          vec.Vec2
 	Z           float64 // world elevation of bottom
 	Angle       float64 // heading in radians (0 = +X east, pi/2 = +Y south)
@@ -82,8 +83,9 @@ type tankPartMeshes struct {
 type UnitRenderer struct {
 	classes    [chassisCount]tankPartMeshes
 	scrapShard [3]rl.Mesh // Tier-3 small jagged scrap shards
-	rockShapes [3]rl.Mesh // 3 irregular fractured stone shapes (crag, slab, weathered boulder)
-	rockShard  rl.Mesh    // Tier-3 small angular stone/gravel shard
+	rockShapes  [3]rl.Mesh // 3 irregular fractured stone shapes (crag, slab, weathered boulder)
+	rockShard   rl.Mesh    // Tier-3 small angular stone/gravel shard
+	buildingBox rl.Mesh    // Rectangular architectural building block with rooftop parapet & HVAC unit
 
 	lit litShader
 }
@@ -105,6 +107,7 @@ func NewUnitRenderer(sunDir vec.Vec3) *UnitRenderer {
 	ur.rockShapes[1] = buildFracturedRockMesh(1)
 	ur.rockShapes[2] = buildFracturedRockMesh(2)
 	ur.rockShard = buildRockShardMesh()
+	ur.buildingBox = buildBuildingBoxMesh()
 	return ur
 }
 
@@ -147,6 +150,7 @@ func (ur *UnitRenderer) Unload() {
 		unloadIfValid(&ur.rockShapes[i])
 	}
 	unloadIfValid(&ur.rockShard)
+	unloadIfValid(&ur.buildingBox)
 	ur.lit.unload()
 }
 
@@ -183,7 +187,15 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 		if !itemVisible(it, minX, minY, maxX, maxY) {
 			continue
 		}
-		if it.PartKind.IsRockPart() {
+		if it.PartKind == sim.PartBuilding {
+			variant := it.ShapeVariant % 3
+			if lastMode != 2 || variant != lastRockVariant {
+				baseRGB, accentRGB := buildingPalette(variant)
+				ur.lit.setPalette(baseRGB, accentRGB)
+				lastMode = 2
+				lastRockVariant = variant
+			}
+		} else if it.PartKind.IsRockPart() {
 			variant := it.ShapeVariant % 3
 			if lastMode != 1 || variant != lastRockVariant {
 				baseRGB, accentRGB := rockPalette(variant)
@@ -387,7 +399,52 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 		cY := 0.28 * h
 		drawOrigin := origin.Add(vec.V3(0, cY, 0)).Sub(up.Scale(cY))
 		rl.DrawMesh(ur.rockShard, mat, BasisMatrixScaled3(drawOrigin, fwd, up, right, r, h, r))
+
+	case sim.PartBuilding:
+		hx := math.Max(1.0, it.HalfExtents.X) * scale
+		hz := math.Max(1.0, it.HalfExtents.Y) * scale
+		h := math.Max(2.5, it.Height) * scale
+		// Ground the foundation using the minimum corner elevation so rectangular buildings never float on uneven slopes
+		th := meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+		for _, off := range [4]vec.Vec2{{-hx * 0.85, -hz * 0.85}, {hx * 0.85, -hz * 0.85}, {hx * 0.85, hz * 0.85}, {-hx * 0.85, hz * 0.85}} {
+			if ch := meshSurfaceHeightAt(ter, it.Pos.X+off.X, it.Pos.Y+off.Y); ch < th {
+				th = ch
+			}
+		}
+		fwd := vec.V3(1, 0, 0)
+		up := vec.V3(0, 1, 0)
+		right := vec.V3(0, 0, 1)
+		origin := vec.V3(it.Pos.X, th-0.35, it.Pos.Y)
+		rl.DrawMesh(ur.buildingBox, mat, BasisMatrixScaled3(origin, fwd, up, right, hx, h+0.35, hz))
 	}
+}
+
+func buildingPalette(variant uint8) (wall [3]float32, roof [3]float32) {
+	switch variant % 3 {
+	case 0: // Cool concrete urban block
+		return [3]float32{146.0 / 255.0, 152.0 / 255.0, 158.0 / 255.0},
+			[3]float32{112.0 / 255.0, 118.0 / 255.0, 126.0 / 255.0}
+	case 1: // Warm weathered sandstone / plaster block
+		return [3]float32{164.0 / 255.0, 152.0 / 255.0, 134.0 / 255.0},
+			[3]float32{126.0 / 255.0, 116.0 / 255.0, 102.0 / 255.0}
+	default: // Industrial slate-steel warehouse block
+		return [3]float32{120.0 / 255.0, 130.0 / 255.0, 140.0 / 255.0},
+			[3]float32{88.0 / 255.0, 96.0 / 255.0, 108.0 / 255.0}
+	}
+}
+
+func buildBuildingBoxMesh() rl.Mesh {
+	var mb MeshBuilder
+	wallCol := rl.NewColor(232, 232, 232, 128)
+	roofCol := rl.NewColor(210, 210, 210, 235)
+	trimCol := rl.NewColor(96, 100, 106, 0)
+	// Main watertight rectangular building volume: [-1..+1] x [0..0.94] x [-1..+1]
+	mb.AddBox(0, 0.47, 0, 2.0, 0.94, 2.0, wallCol)
+	// Inset rooftop slab & parapet rim
+	mb.AddBox(0, 0.96, 0, 1.84, 0.08, 1.84, roofCol)
+	// Rooftop utility penthouse box (gives subtle architectural scale from 90° top-down)
+	mb.AddBox(0.28, 1.05, -0.22, 0.54, 0.12, 0.44, trimCol)
+	return mb.Upload()
 }
 
 func unitPalette(team int, scorched bool) (hull [3]float32, accent [3]float32) {

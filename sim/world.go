@@ -35,8 +35,10 @@ type Unit struct {
 	PartKind        PartKind
 	Parts           PartMask // attached modular sub-parts (Hull, TrackLeft, TrackRight, Turret, Gun)
 	BreakTier       uint8    // 0 = living vehicle/outcrop, 1 = major wreck/boulder, 2 = medium chunk, 3 = small fading scrap
-	ShapeVariant    uint8    // 0..2 for irregular fractured rock shapes
-	Height          float64  // visual height (used by rocks/boulders)
+	ShapeVariant    uint8    // 0..2 for irregular fractured rock shapes / building palettes
+	Height          float64  // visual height (used by rocks/boulders/buildings)
+	HalfExtents     vec.Vec2 // half-width / half-length for rectangular PartBuilding obstacles
+	Polygon         []vec.Vec2 // world-space polygon footprint for static obstacles (exact NavGrid stamping)
 	FadeTimer       float64  // > 0 only for Tier-3 small scrap/stone shards; Tier-1 & Tier-2 persist until blasted
 	HP              float64
 	MaxHP           float64
@@ -210,6 +212,7 @@ func (w *World) Units() []UnitSnapshot {
 			BreakTier:       u.BreakTier,
 			ShapeVariant:    u.ShapeVariant,
 			Height:          u.Height,
+			HalfExtents:     u.HalfExtents,
 			HP:              u.HP,
 			MaxHP:           u.MaxHP,
 			Radius:          u.Radius,

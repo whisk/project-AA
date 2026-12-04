@@ -266,8 +266,12 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		w, hint, _, err := BuildPathWildGauntlet(seed+99, gd, factory)
 		return w, hint, err
 
+	case "path_city":
+		w, hint, _, err := BuildPathCityGauntlet(seed+111, gd, factory)
+		return w, hint, err
+
 	default:
-		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, path, path_wild)", sceneName)
+		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, path, path_wild, path_city)", sceneName)
 	}
 }
 
@@ -1255,6 +1259,501 @@ func BuildPathWildGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 		{Name: "WildExpedition_14Units_8Turns", UnitIDs: expeditionIDs, Waypoints: expeditionWPs, AllowRadius: 24.0},
 		{Name: "WildConvoy1_WestMesa", UnitIDs: convoy1IDs, Waypoints: convoy1WPs, AllowRadius: 18.0},
 		{Name: "WildConvoy2_NorthRiver", UnitIDs: convoy2IDs, Waypoints: convoy2WPs, AllowRadius: 18.0},
+	}
+	return w, SandboxCamHint{X: 256, Y: 256, Zoom: 440}, groups, nil
+}
+
+// BuildPathCityGauntlet constructs a 512x512 urban wayfinding proving ground (-scene path_city)
+// with the same 22-vehicle crew as path_wild (14 mixed expedition vehicles + 2 opposing 4-vehicle
+// convoys + 6 parked allies), filled with rectangular concrete city building blocks, broad diagonal
+// motorways, orthogonal avenues, uneven ground elevations, two terraced cliff districts, an urban
+// cliff quarry, and three deep water pools. The expedition navigates 11 sequential waypoints (10 turns).
+func BuildPathCityGauntlet(seed int64, gd *data.GameData, factory phys.Factory) (*World, SandboxCamHint, []PathGauntletGroup, error) {
+	const W, H = 512, 512
+	surfCols := (W + mapfmt.SurfaceCellSize - 1) / mapfmt.SurfaceCellSize
+	surfRows := (H + mapfmt.SurfaceCellSize - 1) / mapfmt.SurfaceCellSize
+	waterLevel := gd.Physics.WaterLevel
+	if waterLevel <= 0 {
+		waterLevel = 2.0
+	}
+	baseH := waterLevel + 3.0
+	highH := waterLevel + 10.6
+
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "sandbox_path_city",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: waterLevel,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, surfCols*surfRows),
+	}
+
+	waterID, _ := gd.Surfaces.SurfaceID("water")
+	sandID, _ := gd.Surfaces.SurfaceID("sand")
+	roadID, _ := gd.Surfaces.SurfaceID("road")
+	mudID, _ := gd.Surfaces.SurfaceID("mud")
+	rockIDSurf, _ := gd.Surfaces.SurfaceID("rock")
+	rubbleID, _ := gd.Surfaces.SurfaceID("rubble")
+
+	rectMask := func(x, y, x0, y0, x1, y1, edge float64) float64 {
+		mx := vec.Smoothstep(x0-edge, x0+edge, x) * (1.0 - vec.Smoothstep(x1-edge, x1+edge, x))
+		my := vec.Smoothstep(y0-edge, y0+edge, y) * (1.0 - vec.Smoothstep(y1-edge, y1+edge, y))
+		return mx * my
+	}
+
+	segDist := func(p, a, b vec.Vec2) float64 {
+		ab := b.Sub(a)
+		l2 := ab.LenSq()
+		if l2 < 1e-6 {
+			return p.Dist(a)
+		}
+		t := vec.Clamp(p.Sub(a).Dot(ab)/l2, 0, 1)
+		return p.Dist(a.Add(ab.Scale(t)))
+	}
+
+	angledRamp := func(fx, fy float64, lowEnd, highEnd vec.Vec2, halfW float64) (float64, float64) {
+		ab := highEnd.Sub(lowEnd)
+		abLen := ab.Len()
+		dir := ab.Scale(1.0 / abLen)
+		perp := dir.Perp()
+		rel := vec.V2(fx, fy).Sub(lowEnd)
+		along := rel.Dot(dir)
+		across := math.Abs(rel.Dot(perp))
+		if along < -10 || along > abLen+10 || across > halfW+8 {
+			return baseH, 0
+		}
+		latMask := 1.0 - vec.Smoothstep(halfW-3.0, halfW+4.5, across)
+		t := vec.Smoothstep(0, abLen*0.76, along)
+		endMask := vec.Smoothstep(-8, 2, along) * (1.0 - vec.Smoothstep(abLen-2, abLen+8, along))
+		return vec.Lerp(baseH, highH, t), latMask * endMask
+	}
+
+	// Diagonal motorways crossing the city (carving wide smooth avenues through building blocks)
+	motorways := [][2]vec.Vec2{
+		// SW -> NE Diagonal Expressway (splits cleanly around the Central Plaza Pool at 256,256)
+		{vec.V2(32, 480), vec.V2(216, 296)},
+		{vec.V2(216, 296), vec.V2(216, 216)}, // West ring bypass of Central Pool
+		{vec.V2(216, 216), vec.V2(296, 216)}, // North ring bypass of Central Pool
+		{vec.V2(216, 296), vec.V2(296, 296)}, // South ring bypass of Central Pool
+		{vec.V2(296, 296), vec.V2(296, 216)}, // East ring bypass of Central Pool
+		{vec.V2(296, 216), vec.V2(480, 32)},
+		// NW -> SE Diagonal Expressway
+		{vec.V2(32, 32), vec.V2(216, 216)},
+		{vec.V2(296, 296), vec.V2(480, 480)},
+	}
+
+	// 4 Broad paved terrace ramps (connecting SW Industrial Terrace & NE Uptown Terrace cleanly)
+	ramps := []struct {
+		low, high vec.Vec2
+		halfW     float64
+	}{
+		// SW Terrace (x=14..202, y=312..498): diagonal NE motorway ramp + East avenue ramp
+		{vec.V2(236, 276), vec.V2(174, 338), 16.0},
+		{vec.V2(244, 412), vec.V2(180, 412), 16.0},
+		// NE Terrace (x=312..498, y=14..202): diagonal SW motorway ramp + West avenue ramp
+		{vec.V2(276, 236), vec.V2(338, 174), 16.0},
+		{vec.V2(268, 108), vec.V2(334, 108), 16.0},
+	}
+
+	// Urban water pools (deep pools with sandy/concrete rims)
+	type waterPool struct {
+		cx, cy, rx, ry float64
+	}
+	pools := []waterPool{
+		{256, 256, 26, 26}, // Central Plaza Flooded Basin
+		{416, 408, 30, 22}, // SE Dockside Basin
+		{152, 82, 22, 18},  // NW Park Pond
+	}
+
+	for y := 0; y < H; y++ {
+		fy := float64(y)
+		for x := 0; x < W; x++ {
+			fx := float64(x)
+
+			// 1. Uneven urban ground (subtle hills, dips, and terraced grades)
+			undul := 0.75*math.Sin(fx*0.022+0.5)*math.Cos(fy*0.020-0.2) +
+				0.38*math.Sin((fx-fy)*0.035) +
+				0.18*math.Cos(fx*0.075+fy*0.068)
+			h := baseH + undul
+
+			// 2. Two elevated terraced city districts + Mid-West cliff quarry
+			swTerrace := rectMask(fx, fy, 14, 312, 202, 498, 2.2)
+			neTerrace := rectMask(fx, fy, 312, 14, 498, 202, 2.2)
+			mwQuarry := rectMask(fx, fy, 32, 146, 98, 224, 2.0)
+			terrMask := math.Max(math.Max(swTerrace, neTerrace), mwQuarry)
+			if terrMask > 0 {
+				topH := highH + 0.30*math.Sin(fx*0.04+fy*0.03)
+				h = math.Max(h, vec.Lerp(baseH, topH, terrMask))
+			}
+
+			// 3. Carve smooth motorway & avenue ramps through the terrace cliffs (Lerp = zero cliff lips!)
+			for _, rm := range ramps {
+				rh, rmMask := angledRamp(fx, fy, rm.low, rm.high, rm.halfW)
+				if rmMask > 0 {
+					h = vec.Lerp(h, rh, rmMask)
+				}
+			}
+
+			// 4. Carve 3 urban water pools (deep impassable centers with gentle sloped shorelines)
+			for _, pl := range pools {
+				d := math.Hypot((fx-pl.cx)/pl.rx, (fy-pl.cy)/pl.ry)
+				if d < 1.35 {
+					m := 1.0 - vec.Smoothstep(0.68, 1.30, d)
+					h = vec.Lerp(h, waterLevel-2.45, m)
+				}
+			}
+
+			pkg.Heights[y*W+x] = float32(h)
+		}
+	}
+
+	// Paint urban surfaces: diagonal motorways, orthogonal city avenues, water pools, rubble/rock/mud lots
+	onStreetGrid := func(wx, wy float64) bool {
+		// Orthogonal city avenues every 64u centered at 48, 112, 176, 240, 304, 368, 432, 496 (half-width 10u)
+		gx := math.Mod(wx-48.0+512.0, 64.0)
+		gy := math.Mod(wy-48.0+512.0, 64.0)
+		return gx < 10.0 || gx > 54.0 || gy < 10.0 || gy > 54.0
+	}
+	onMotorway := func(p vec.Vec2, halfW float64) bool {
+		for _, mw := range motorways {
+			if segDist(p, mw[0], mw[1]) < halfW {
+				return true
+			}
+		}
+		return false
+	}
+
+	for cy := 0; cy < surfRows; cy++ {
+		wy := clampF64(float64(cy*mapfmt.SurfaceCellSize)+1.0, 0, float64(H-1))
+		for cx := 0; cx < surfCols; cx++ {
+			wx := clampF64(float64(cx*mapfmt.SurfaceCellSize)+1.0, 0, float64(W-1))
+			hv := float64(pkg.Heights[int(wy)*W+int(wx)])
+			idx := cy*surfCols + cx
+			p := vec.V2(wx, wy)
+
+			if hv < waterLevel {
+				pkg.Surfaces[idx] = waterID
+			} else if hv < waterLevel+0.75 {
+				pkg.Surfaces[idx] = sandID
+			} else if onMotorway(p, 11.5) || onStreetGrid(wx, wy) {
+				pkg.Surfaces[idx] = roadID
+			} else {
+				onRamp := false
+				for _, rm := range ramps {
+					if segDist(p, rm.low, rm.high) < rm.halfW-2.5 {
+						onRamp = true
+						break
+					}
+				}
+				if onRamp {
+					pkg.Surfaces[idx] = roadID
+				} else {
+					patch := math.Sin(wx*0.038+0.7)*math.Cos(wy*0.033-0.4)
+					if patch > 0.35 {
+						pkg.Surfaces[idx] = rubbleID
+					} else if patch < -0.55 && hv < baseH+1.5 {
+						pkg.Surfaces[idx] = mudID
+					} else {
+						pkg.Surfaces[idx] = rockIDSurf
+					}
+				}
+			}
+		}
+	}
+
+	// Expedition 11-waypoint multi-district urban tour (10 turns across streets, motorways & terraces)
+	expeditionWPs := []vec.Vec2{
+		vec.V2(176, 432), // Turn 1: East across SW Industrial Terrace avenues
+		vec.V2(240, 412), // Turn 2: Descended East ramp off SW Terrace into South Midtown
+		vec.V2(368, 464), // Turn 3: South of SE Dockside Pool through warehouse blocks
+		vec.V2(464, 336), // Turn 4: East waterfront boulevard around Dockside Pool
+		vec.V2(304, 304), // Turn 5: West onto SE->NW Diagonal Motorway hub
+		vec.V2(208, 208), // Turn 6: Rounded Central Plaza Pool onto NW Diagonal Motorway
+		vec.V2(112, 240), // Turn 7: West downtown avenue below Mid-West Cliff Quarry
+		vec.V2(78, 86),   // Turn 8: North along West Boulevard past Park Pond
+		vec.V2(240, 112), // Turn 9: East along North Avenue toward Uptown terrace ramp
+		vec.V2(368, 112), // Turn 10: Climbed West ramp onto NE Uptown Terrace
+		vec.V2(456, 64),  // Final Goal: NE Uptown Citadel Plaza
+	}
+
+	keepClear := append([]vec.Vec2{
+		vec.V2(64, 444),  // Expedition start
+		vec.V2(456, 448), // Convoy 1 start
+		vec.V2(112, 52),  // Convoy 2 start
+	}, expeditionWPs...)
+	for _, rm := range ramps {
+		keepClear = append(keepClear, rm.low, rm.high, rm.low.Lerp(rm.high, 0.5))
+	}
+
+	clampI := func(v, lo, hi int) int {
+		if v < lo {
+			return lo
+		}
+		if v > hi {
+			return hi
+		}
+		return v
+	}
+	heightAtRaw := func(x, y float64) float64 {
+		ix := clampI(int(math.Round(x)), 0, W-1)
+		iy := clampI(int(math.Round(y)), 0, H-1)
+		return float64(pkg.Heights[iy*W+ix])
+	}
+	slopeAtRaw := func(x, y float64) float64 {
+		ix := clampI(int(math.Round(x)), 1, W-2)
+		iy := clampI(int(math.Round(y)), 1, H-2)
+		gx := (float64(pkg.Heights[iy*W+ix+1]) - float64(pkg.Heights[iy*W+ix-1])) * 0.5
+		gy := (float64(pkg.Heights[(iy+1)*W+ix]) - float64(pkg.Heights[(iy-1)*W+ix])) * 0.5
+		return math.Hypot(gx, gy)
+	}
+
+	rng := uint64(seed*6364136223846793005 + 1442695040888963407)
+	nextF := func() float64 {
+		rng = rng*6364136223846793005 + 1442695040888963407
+		return float64((rng>>16)&0xFFFFFF) / float64(0x1000000)
+	}
+
+	// Populate crisp rectangular city building blocks inside the 64x64 urban blocks,
+	// carving clean corridors for both diagonal motorways, orthogonal avenues, cliffs, and water pools.
+	obsID := 1
+	type bldgRect struct {
+		cx, cy, hw, hh float64
+	}
+	var placedBldgs []bldgRect
+
+	tryPlaceBuilding := func(cx, cy, hw, hh, bh float64) {
+		if cx-hw < 22 || cx+hw > W-22 || cy-hh < 22 || cy+hh > H-22 {
+			return
+		}
+		// Check 5 footprint points (center + 4 corners with 4u clearance cushion)
+		checkPts := [5]vec.Vec2{
+			vec.V2(cx, cy),
+			vec.V2(cx-hw-3, cy-hh-3),
+			vec.V2(cx+hw+3, cy-hh-3),
+			vec.V2(cx+hw+3, cy+hh+3),
+			vec.V2(cx-hw-3, cy+hh+3),
+		}
+		for _, cp := range checkPts {
+			if heightAtRaw(cp.X, cp.Y) < waterLevel+1.0 {
+				return
+			}
+			if slopeAtRaw(cp.X, cp.Y) > 0.24 {
+				return
+			}
+			if onMotorway(cp, 14.0) {
+				return
+			}
+			for _, rm := range ramps {
+				if segDist(cp, rm.low, rm.high) < rm.halfW+4.0 {
+					return
+				}
+			}
+		}
+		center := vec.V2(cx, cy)
+		rad := math.Hypot(hw, hh)
+		for _, kc := range keepClear {
+			if center.Dist(kc) < rad+10.0 {
+				return
+			}
+		}
+		for _, pb := range placedBldgs {
+			if math.Abs(cx-pb.cx) < hw+pb.hw+5.5 && math.Abs(cy-pb.cy) < hh+pb.hh+5.5 {
+				return
+			}
+		}
+		poly := []vec.Vec2{
+			vec.V2(cx-hw, cy-hh),
+			vec.V2(cx+hw, cy-hh),
+			vec.V2(cx+hw, cy+hh),
+			vec.V2(cx-hw, cy+hh),
+		}
+		pkg.Meta.Obstacles = append(pkg.Meta.Obstacles, mapfmt.ObstacleSpec{
+			ID:      obsID,
+			Type:    "building",
+			Pos:     center,
+			Scale:   rad,
+			Height:  bh,
+			Polygon: poly,
+		})
+		placedBldgs = append(placedBldgs, bldgRect{cx, cy, hw, hh})
+		obsID++
+	}
+
+	// Iterate over the 7x7 interior city blocks (centers at 80, 144, 208, 272, 336, 400, 464)
+	for by := 0; by < 7; by++ {
+		blockCY := 80.0 + float64(by)*64.0
+		for bx := 0; bx < 7; bx++ {
+			blockCX := 80.0 + float64(bx)*64.0
+			pattern := (bx*3 + by*5 + int(nextF()*3)) % 4
+			switch pattern {
+			case 0: // Single large rectangular headquarters/apartment block
+				hw := 13.0 + nextF()*4.0
+				hh := 10.0 + nextF()*5.0
+				tryPlaceBuilding(blockCX, blockCY, hw, hh, 7.0+nextF()*6.5)
+			case 1: // Twin horizontal warehouse/office slabs separated by a passable alley
+				tryPlaceBuilding(blockCX, blockCY-11.0, 14.0+nextF()*3.0, 5.5+nextF()*1.5, 6.0+nextF()*5.0)
+				tryPlaceBuilding(blockCX, blockCY+11.0, 12.0+nextF()*4.0, 5.5+nextF()*1.5, 5.5+nextF()*4.5)
+			case 2: // Twin vertical mid-rise towers
+				tryPlaceBuilding(blockCX-11.0, blockCY, 5.5+nextF()*1.5, 13.5+nextF()*3.0, 8.0+nextF()*6.0)
+				tryPlaceBuilding(blockCX+11.0, blockCY, 5.5+nextF()*1.5, 11.5+nextF()*3.5, 6.5+nextF()*5.0)
+			default: // Corner L-cluster of 3 smaller rectangular shops/blocks
+				tryPlaceBuilding(blockCX-9.5, blockCY-9.5, 6.5, 6.0, 5.5+nextF()*4.5)
+				tryPlaceBuilding(blockCX+9.5, blockCY-9.5, 6.0, 6.5, 7.5+nextF()*5.5)
+				tryPlaceBuilding(blockCX-9.5, blockCY+9.5, 7.0, 5.5, 6.0+nextF()*4.0)
+			}
+		}
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := NewWorld(ter, gd, WorldConfig{Seed: seed, PhysFactory: factory})
+
+	// Scatter 10 loose rubble boulders & 8 burned-out tank wrecks in side streets/plazas
+	var placedDyn []vec.Vec2
+	canPlaceDyn := func(pos vec.Vec2) bool {
+		if pos.X < 28 || pos.X > W-28 || pos.Y < 28 || pos.Y > H-28 {
+			return false
+		}
+		if heightAtRaw(pos.X, pos.Y) < waterLevel+0.9 || slopeAtRaw(pos.X, pos.Y) > 0.22 {
+			return false
+		}
+		for _, kc := range keepClear {
+			if pos.Dist(kc) < 18.0 {
+				return false
+			}
+		}
+		for _, d := range placedDyn {
+			if pos.Dist(d) < 20.0 {
+				return false
+			}
+		}
+		cx, cy := w.nav.WorldToCell(pos)
+		return w.nav.Passable(2, cx, cy) && float64(w.nav.Clearance[2][cy*w.nav.Cols+cx]) >= 5.5
+	}
+
+	bouldersPlaced := 0
+	for attempt := 0; attempt < 500 && bouldersPlaced < 10; attempt++ {
+		legIdx := attempt % (len(expeditionWPs) - 1)
+		pos := expeditionWPs[legIdx].Lerp(expeditionWPs[legIdx+1], 0.2+nextF()*0.6).Add(vec.V2((nextF()-0.5)*56, (nextF()-0.5)*56))
+		if !canPlaceDyn(pos) {
+			continue
+		}
+		r := 1.85 + nextF()*0.4
+		w.SpawnBoulder(pos, r, r*1.1)
+		placedDyn = append(placedDyn, pos)
+		bouldersPlaced++
+	}
+
+	wreckTypes := [3]string{"light_tank", "medium_tank", "heavy_tank"}
+	wrecksPlaced := 0
+	for attempt := 0; attempt < 400 && wrecksPlaced < 8; attempt++ {
+		legIdx := attempt % (len(expeditionWPs) - 1)
+		pos := expeditionWPs[legIdx].Lerp(expeditionWPs[legIdx+1], 0.2+nextF()*0.6).Add(vec.V2((nextF()-0.5)*56, (nextF()-0.5)*56))
+		if !canPlaceDyn(pos) {
+			continue
+		}
+		w.SpawnUnit(wreckTypes[wrecksPlaced%3], -1, pos, nextF()*2*math.Pi, true)
+		placedDyn = append(placedDyn, pos)
+		wrecksPlaced++
+	}
+
+	// 6 Parked Holding Allies posted at intersections along the city tour
+	var parkedIDs []uint32
+	parkedSpots := []vec.Vec2{
+		vec.V2(128, 432),
+		vec.V2(312, 444),
+		vec.V2(384, 304),
+		vec.V2(216, 256),
+		vec.V2(112, 144),
+		vec.V2(368, 152),
+	}
+	for i, sp := range parkedSpots {
+		if cx, cy, ok := w.nav.NearestPassable(2, sp, 16); ok {
+			p := w.nav.CellCenter(cx, cy)
+			tk := "medium_tank"
+			if i%3 == 0 {
+				tk = "heavy_tank"
+			}
+			parkedIDs = append(parkedIDs, w.SpawnUnit(tk, 0, p, float64(i)*1.05, false))
+		}
+	}
+	w.Enqueue(Command{Kind: CmdHoldPosition, Player: 0, UnitIDs: parkedIDs})
+	w.refreshDynamicNavCosts()
+
+	queueMove := func(team int, ids []uint32, wps []vec.Vec2) {
+		for k, wp := range wps {
+			w.Enqueue(Command{
+				Kind:    CmdMove,
+				Player:  team,
+				UnitIDs: ids,
+				Target:  wp,
+				Queue:   k > 0,
+			})
+		}
+	}
+
+	spawnPassable := func(typeKey string, team int, p vec.Vec2, ang float64) uint32 {
+		uDef := gd.Units.Units[typeKey]
+		ci := terrain.ClassIndex(uDef.Class)
+		if cx, cy, ok := w.nav.NearestPassable(ci, p, 16); ok {
+			p = w.nav.CellCenter(cx, cy)
+		}
+		return w.SpawnUnit(typeKey, team, p, ang, false)
+	}
+
+	// Same 14-vehicle mixed Blue expedition crew as path_wild (2 Heavy, 5 Medium, 7 Light)
+	expeditionIDs := []uint32{
+		spawnPassable("heavy_tank", 0, vec.V2(80, 438), 0),
+		spawnPassable("heavy_tank", 0, vec.V2(80, 452), 0),
+		spawnPassable("medium_tank", 0, vec.V2(66, 426), 0),
+		spawnPassable("medium_tank", 0, vec.V2(66, 436), 0),
+		spawnPassable("medium_tank", 0, vec.V2(66, 446), 0),
+		spawnPassable("medium_tank", 0, vec.V2(66, 456), 0),
+		spawnPassable("medium_tank", 0, vec.V2(66, 466), 0),
+		spawnPassable("light_tank", 0, vec.V2(52, 422), 0),
+		spawnPassable("light_tank", 0, vec.V2(52, 430), 0),
+		spawnPassable("light_tank", 0, vec.V2(52, 438), 0),
+		spawnPassable("light_tank", 0, vec.V2(52, 446), 0),
+		spawnPassable("light_tank", 0, vec.V2(52, 454), 0),
+		spawnPassable("light_tank", 0, vec.V2(52, 462), 0),
+		spawnPassable("light_tank", 0, vec.V2(52, 470), 0),
+	}
+	queueMove(0, expeditionIDs, expeditionWPs)
+
+	// Opposing Urban Convoy 1 (SE -> NW along the SE->NW Diagonal Motorway)
+	convoy1IDs := []uint32{
+		spawnPassable("medium_tank", 0, vec.V2(452, 444), -math.Pi*0.75),
+		spawnPassable("medium_tank", 0, vec.V2(464, 444), -math.Pi*0.75),
+		spawnPassable("light_tank", 0, vec.V2(452, 456), -math.Pi*0.75),
+		spawnPassable("light_tank", 0, vec.V2(464, 456), -math.Pi*0.75),
+	}
+	convoy1WPs := []vec.Vec2{
+		vec.V2(304, 304),
+		vec.V2(208, 208),
+		vec.V2(48, 48),
+	}
+	queueMove(0, convoy1IDs, convoy1WPs)
+
+	// Opposing Urban Convoy 2 (NW -> East -> SW across the North & Central avenues)
+	convoy2IDs := []uint32{
+		spawnPassable("medium_tank", 0, vec.V2(106, 48), 0),
+		spawnPassable("medium_tank", 0, vec.V2(118, 48), 0),
+		spawnPassable("light_tank", 0, vec.V2(106, 58), 0),
+		spawnPassable("light_tank", 0, vec.V2(118, 58), 0),
+	}
+	convoy2WPs := []vec.Vec2{
+		vec.V2(240, 112),
+		vec.V2(304, 216),
+		vec.V2(240, 368),
+	}
+	queueMove(0, convoy2IDs, convoy2WPs)
+
+	groups := []PathGauntletGroup{
+		{Name: "CityExpedition_14Units_10Turns", UnitIDs: expeditionIDs, Waypoints: expeditionWPs, AllowRadius: 24.0},
+		{Name: "CityConvoy1_DiagMotorway", UnitIDs: convoy1IDs, Waypoints: convoy1WPs, AllowRadius: 18.0},
+		{Name: "CityConvoy2_CrossTown", UnitIDs: convoy2IDs, Waypoints: convoy2WPs, AllowRadius: 18.0},
 	}
 	return w, SandboxCamHint{X: 256, Y: 256, Zoom: 440}, groups, nil
 }

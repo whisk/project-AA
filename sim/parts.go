@@ -75,6 +75,8 @@ const (
 	PartBoulder     // Dynamic pushable/rollable loose boulder or Tier-1 broken stone chunk
 	PartRockMedium  // Tier-2 smaller fractured stone chunk (persistent until blasted)
 	PartRockShard   // Tier-3 small non-blocking gravel/stone shard (gradually shrinks & disappears)
+	// Urban building block (Tier 0 static rectangular concrete structure)
+	PartBuilding
 )
 
 // IsRockPart reports whether k is a rock outcrop, loose boulder, stone chunk, or stone shard.
