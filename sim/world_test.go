@@ -134,8 +134,15 @@ func TestWorldLarge2048MapSupport(t *testing.T) {
 		w.Step()
 	}
 	snaps := w.Units()
-	if len(snaps) != 1 || snaps[0].Pos.X <= 1024.5 {
-		t.Fatalf("expected tank to drive on 2048x2048 map, got %+v", snaps)
+	var tank *sim.UnitSnapshot
+	for i := range snaps {
+		if snaps[i].ID == u {
+			tank = &snaps[i]
+			break
+		}
+	}
+	if tank == nil || tank.Pos.X <= 1024.5 {
+		t.Fatalf("expected tank %d to drive on 2048x2048 map, got %+v", u, tank)
 	}
 }
 
@@ -428,5 +435,169 @@ func TestWorldExternalBlastDebrisNeverFliesTowardEpicenter(t *testing.T) {
 	}
 	if tier2Or3 < 3 {
 		t.Fatalf("expected >=3 Tier-2/3 pieces from wreck blast, got %d", tier2Or3)
+	}
+}
+
+func TestWorldDestructibleRocksAndDynamicBoulders(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	// Build a flat test map containing one large static rock outcrop
+	const W, H = 200, 140
+	surfCols := (W + mapfmt.SurfaceCellSize - 1) / mapfmt.SurfaceCellSize
+	surfRows := (H + mapfmt.SurfaceCellSize - 1) / mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "rock_test",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: -2.0,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, surfCols*surfRows),
+	}
+	for i := range pkg.Heights {
+		pkg.Heights[i] = 8.0
+	}
+	rockPos := vec.V2(90, 70)
+	poly := []vec.Vec2{
+		rockPos.Add(vec.V2(4.2, 0.4)),
+		rockPos.Add(vec.V2(2.4, -3.5)),
+		rockPos.Add(vec.V2(-1.6, -3.9)),
+		rockPos.Add(vec.V2(-4.1, -1.2)),
+		rockPos.Add(vec.V2(-3.4, 2.8)),
+		rockPos.Add(vec.V2(1.4, 3.6)),
+	}
+	pkg.Meta.Obstacles = []mapfmt.ObstacleSpec{
+		{ID: 7, Type: "rock", Pos: rockPos, Scale: 4.2, Height: 4.8, Polygon: poly},
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := sim.NewWorld(ter, gd, sim.WorldConfig{PhysFactory: box2d.New, Seed: 42})
+	defer w.Destroy()
+
+	// 1. Outcrop should be present as a static PartRockOutcrop and not counted as a living unit
+	living, wrecks := w.UnitCount()
+	if living != 0 || wrecks != 0 {
+		t.Fatalf("expected map rock not counted in UnitCount, got living=%d wrecks=%d", living, wrecks)
+	}
+	var outcropID uint32
+	for _, u := range w.Units() {
+		if u.PartKind == sim.PartRockOutcrop {
+			outcropID = u.ID
+		}
+	}
+	if outcropID == 0 {
+		t.Fatalf("expected static map rock to spawn as PartRockOutcrop")
+	}
+
+	// 2. Blast outcrop from the west until it shatters; verify all resulting boulders/shards splash east (+X)
+	blastWest := vec.V2(rockPos.X-6.5, rockPos.Y)
+	for i := 0; i < 4; i++ {
+		w.Enqueue(sim.Command{Kind: sim.CmdSandboxBlast, Player: 0, Target: blastWest, Value: 1.5})
+		w.Step()
+	}
+	w.Step() // one tick of free flight so Pos - PrevPos reflects velocity
+
+	var boulders, shards, outcrops int
+	for _, u := range w.Units() {
+		switch u.PartKind {
+		case sim.PartRockOutcrop:
+			outcrops++
+		case sim.PartBoulder:
+			boulders++
+			if u.Pos.X-u.PrevPos.X < -1e-4 {
+				t.Fatalf("splashed PartBoulder flew toward western blast (dx=%.4f)", u.Pos.X-u.PrevPos.X)
+			}
+		case sim.PartRockShard:
+			shards++
+			if u.Pos.X-u.PrevPos.X < -1e-4 {
+				t.Fatalf("splashed PartRockShard flew toward western blast (dx=%.4f)", u.Pos.X-u.PrevPos.X)
+			}
+		}
+	}
+	if outcrops != 0 {
+		t.Fatalf("expected outcrop destroyed after heavy blasts, still have %d", outcrops)
+	}
+	if boulders < 2 || shards < 2 {
+		t.Fatalf("expected >=2 dynamic PartBoulders and >=2 PartRockShards from outcrop breakup, got boulders=%d shards=%d", boulders, shards)
+	}
+
+	// 3. Dynamic boulder spawned via hotkey '4' (CmdSandboxSpawn "boulder") is pushable by a heavy tank
+	bPos := vec.V2(140, 70)
+	w.Enqueue(sim.Command{Kind: sim.CmdSandboxSpawn, Player: -1, Target: bPos, Arg: "boulder"})
+	w.Step()
+	var spawnedBoulder uint32
+	for _, u := range w.Units() {
+		if u.PartKind == sim.PartBoulder && u.Pos.Dist(bPos) < 2.0 {
+			spawnedBoulder = u.ID
+		}
+	}
+	if spawnedBoulder == 0 {
+		t.Fatalf("expected CmdSandboxSpawn boulder to create a PartBoulder")
+	}
+	tankID := w.SpawnUnit("heavy_tank", 0, vec.V2(128, 70), 0, false)
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{tankID}, Target: vec.V2(165, 70)})
+	for i := 0; i < 160; i++ {
+		w.Step()
+	}
+	var movedDist float64
+	for _, u := range w.Units() {
+		if u.ID == spawnedBoulder {
+			movedDist = u.Pos.X - bPos.X
+		}
+	}
+	if movedDist < 3.0 {
+		t.Fatalf("expected heavy tank to push dynamic boulder >= 3u east, got %.2f", movedDist)
+	}
+
+	// 4. Blast dynamic boulder until it breaks into persistent PartRockMedium chunks, then wait for Tier-3 shards to fade
+	for i := 0; i < 6; i++ {
+		var curBoulderPos vec.Vec2
+		found := false
+		for _, u := range w.Units() {
+			if u.ID == spawnedBoulder {
+				curBoulderPos = u.Pos
+				found = true
+				break
+			}
+		}
+		if !found {
+			break
+		}
+		w.Enqueue(sim.Command{Kind: sim.CmdSandboxBlast, Player: 0, Target: curBoulderPos.Add(vec.V2(-4.0, 0)), Value: 1.2})
+		w.Step()
+	}
+	var medCount int
+	for _, u := range w.Units() {
+		if u.PartKind == sim.PartRockMedium {
+			medCount++
+		}
+	}
+	if medCount < 2 {
+		t.Fatalf("expected dynamic boulder breakup to produce >=2 PartRockMedium chunks, got %d", medCount)
+	}
+
+	// Advance 550 ticks (~18.3s): all Tier-3 stone shards must fade away, while Tier-1/2 stone chunks persist
+	for i := 0; i < 550; i++ {
+		w.Step()
+	}
+	var remainPersistent, remainShards int
+	for _, u := range w.Units() {
+		if u.PartKind == sim.PartBoulder || u.PartKind == sim.PartRockMedium {
+			remainPersistent++
+		}
+		if u.PartKind == sim.PartRockShard {
+			remainShards++
+		}
+	}
+	if remainShards != 0 {
+		t.Fatalf("expected all Tier-3 stone shards to fade away after 18s, still have %d", remainShards)
+	}
+	if remainPersistent < 2 {
+		t.Fatalf("expected persistent Tier-1/2 stone chunks to remain indefinitely, got %d", remainPersistent)
 	}
 }

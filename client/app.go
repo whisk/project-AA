@@ -213,6 +213,14 @@ func Run(view sim.View, cfg AppConfig) error {
 							Value:  heading,
 						})
 					}
+					if rl.IsKeyPressed(rl.KeyFour) {
+						world.Enqueue(sim.Command{
+							Kind:   sim.CmdSandboxSpawn,
+							Player: -1,
+							Target: hoverPos.XY(),
+							Arg:    "boulder",
+						})
+					}
 					if rl.IsKeyPressed(rl.KeyX) {
 						world.Enqueue(sim.Command{
 							Kind:   sim.CmdSandboxBlast,
@@ -369,11 +377,13 @@ func buildRenderItems(snaps []sim.UnitSnapshot, alpha float64) []render.UnitRend
 	for i := range snaps {
 		u := &snaps[i]
 		items[i] = render.UnitRenderItem{
-			Kind:        unitKindFor(u.TypeKey, u.Wreck),
-			Team:        u.Team,
-			PartKind:    u.PartKind,
-			Parts:       u.Parts,
-			Pos:         u.PrevPos.Lerp(u.Pos, alpha),
+			Kind:         unitKindFor(u.TypeKey, u.Wreck),
+			Team:         u.Team,
+			PartKind:     u.PartKind,
+			Parts:        u.Parts,
+			ShapeVariant: u.ShapeVariant,
+			Height:       u.Height,
+			Pos:          u.PrevPos.Lerp(u.Pos, alpha),
 			Z:           vec.Lerp(u.PrevZ, u.Z, alpha),
 			Angle:       lerpAngle(u.PrevAngle, u.Angle, alpha),
 			TurretAngle: lerpAngle(u.PrevTurretAngle, u.TurretAngle, alpha),
@@ -494,7 +504,7 @@ func drawPerfOverlay(view sim.View, world *sim.World, ter *terrain.Terrain, cam 
 	boxW := int32(460)
 	boxH := int32(84)
 	if cfg.Sandbox {
-		boxW = 760
+		boxW = 810
 		boxH = 108
 	}
 	rl.DrawRectangle(10, 10, boxW, boxH, rl.NewColor(12, 16, 22, 190))
@@ -536,7 +546,7 @@ func drawPerfOverlay(view sim.View, world *sim.World, ter *terrain.Terrain, cam 
 		if spawnTeam == 1 {
 			teamName = "RED"
 		}
-		line4 := fmt.Sprintf("Sandbox [%s]: 1-3=Spawn | RClick=drive B=brake | X=blast | T=team | Space/P=pause .=step | C=clear R=reset", teamName)
+		line4 := fmt.Sprintf("Sandbox [%s]: 1-3=Tank 4=Boulder | RClick=drive B=brake | X=blast | T=team | Space/P=pause .=step | C=clear R=reset", teamName)
 		rl.DrawText(line4, 18, 86, 12, rl.NewColor(250, 215, 130, 255))
 	}
 }

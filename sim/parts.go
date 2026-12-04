@@ -21,7 +21,17 @@ const (
 	PartScrapA
 	PartScrapB
 	PartScrapC
+	// Destructible rocks & dynamic boulders (progressive 3-tier stone breakup)
+	PartRockOutcrop // Anchored large map rock formation (Tier 0 static, high HP)
+	PartBoulder     // Dynamic pushable/rollable loose boulder or Tier-1 broken stone chunk
+	PartRockMedium  // Tier-2 smaller fractured stone chunk (persistent until blasted)
+	PartRockShard   // Tier-3 small non-blocking gravel/stone shard (gradually shrinks & disappears)
 )
+
+// IsRockPart reports whether k is a rock outcrop, loose boulder, stone chunk, or stone shard.
+func (k PartKind) IsRockPart() bool {
+	return k == PartRockOutcrop || k == PartBoulder || k == PartRockMedium || k == PartRockShard
+}
 
 // PartMask tracks which modular sub-parts are currently attached to a vehicle or detached assembly.
 // Tanks consist of 5 explicit parts: Hull, TrackLeft, TrackRight, Turret, and Gun.

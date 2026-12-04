@@ -36,9 +36,11 @@ const (
 type UnitRenderItem struct {
 	Kind        UnitKind
 	Team        int          // 0 = blue, 1 = red, -1 = neutral/wreck
-	PartKind    sim.PartKind // PartAssembled for intact tanks, or specific detached part / chunk / scrap
-	Parts       sim.PartMask // bitmask of attached sub-parts (0 defaults based on Kind)
-	Pos         vec.Vec2
+	PartKind     sim.PartKind // PartAssembled for intact tanks, or specific detached part / chunk / scrap / rock
+	Parts        sim.PartMask // bitmask of attached sub-parts (0 defaults based on Kind)
+	ShapeVariant uint8        // visual shape/tint variant (0..2 for rocks/boulders)
+	Height       float64      // explicit 3D height for rock outcrops & boulders
+	Pos          vec.Vec2
 	Z           float64 // world elevation of bottom
 	Angle       float64 // heading in radians (0 = +X east, pi/2 = +Y south)
 	TurretAngle float64 // world turret heading in radians
@@ -80,6 +82,8 @@ type tankPartMeshes struct {
 type UnitRenderer struct {
 	classes    [chassisCount]tankPartMeshes
 	scrapShard [3]rl.Mesh // Tier-3 small jagged scrap shards
+	rockShapes [3]rl.Mesh // 3 irregular fractured stone shapes (crag, slab, weathered boulder)
+	rockShard  rl.Mesh    // Tier-3 small angular stone/gravel shard
 
 	shader             rl.Shader
 	material           rl.Material
@@ -120,6 +124,10 @@ func NewUnitRenderer(sunDir vec.Vec3) *UnitRenderer {
 	ur.scrapShard[0] = buildScrapShardMesh(0)
 	ur.scrapShard[1] = buildScrapShardMesh(1)
 	ur.scrapShard[2] = buildScrapShardMesh(2)
+	ur.rockShapes[0] = buildFracturedRockMesh(0)
+	ur.rockShapes[1] = buildFracturedRockMesh(1)
+	ur.rockShapes[2] = buildFracturedRockMesh(2)
+	ur.rockShard = buildRockShardMesh()
 	return ur
 }
 
@@ -160,6 +168,10 @@ func (ur *UnitRenderer) Unload() {
 	for i := range ur.scrapShard {
 		unloadIfValid(&ur.scrapShard[i])
 	}
+	for i := range ur.rockShapes {
+		unloadIfValid(&ur.rockShapes[i])
+	}
+	unloadIfValid(&ur.rockShard)
 	if ur.shader.ID > 0 {
 		rl.UnloadShader(ur.shader)
 		ur.shader = rl.Shader{}
@@ -190,20 +202,34 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 	}
 	ur.bindShadowUniforms(sm)
 
+	lastMode := -1 // 0 = vehicle/wreck, 1 = stone/rock
 	lastTeam := -999
 	lastScorched := false
+	lastRockVariant := uint8(255)
 	for i := range items {
 		it := &items[i]
 		if !itemVisible(it, minX, minY, maxX, maxY) {
 			continue
 		}
-		scorched := isItemScorched(it)
-		if it.Team != lastTeam || scorched != lastScorched {
-			hullRGB, accentRGB := unitPalette(it.Team, scorched)
-			rl.SetShaderValue(ur.shader, ur.locTeamColor, hullRGB[:], rl.ShaderUniformVec3)
-			rl.SetShaderValue(ur.shader, ur.locTeamAccent, accentRGB[:], rl.ShaderUniformVec3)
-			lastTeam = it.Team
-			lastScorched = scorched
+		if it.PartKind.IsRockPart() {
+			variant := it.ShapeVariant % 3
+			if lastMode != 1 || variant != lastRockVariant {
+				baseRGB, accentRGB := rockPalette(variant)
+				rl.SetShaderValue(ur.shader, ur.locTeamColor, baseRGB[:], rl.ShaderUniformVec3)
+				rl.SetShaderValue(ur.shader, ur.locTeamAccent, accentRGB[:], rl.ShaderUniformVec3)
+				lastMode = 1
+				lastRockVariant = variant
+			}
+		} else {
+			scorched := isItemScorched(it)
+			if lastMode != 0 || it.Team != lastTeam || scorched != lastScorched {
+				hullRGB, accentRGB := unitPalette(it.Team, scorched)
+				rl.SetShaderValue(ur.shader, ur.locTeamColor, hullRGB[:], rl.ShaderUniformVec3)
+				rl.SetShaderValue(ur.shader, ur.locTeamAccent, accentRGB[:], rl.ShaderUniformVec3)
+				lastMode = 0
+				lastTeam = it.Team
+				lastScorched = scorched
+			}
 		}
 		ur.drawItemMeshes(ter, it, ur.material)
 	}
@@ -345,6 +371,52 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 		origin, fwd, up, right := computeDebrisPose(ter, it)
 		s := scale * math.Max(0.75, it.Radius*2.2)
 		rl.DrawMesh(ur.scrapShard[2], mat, BasisMatrixScaled(origin, fwd, up, right, s))
+
+	case sim.PartRockOutcrop:
+		r := math.Max(0.8, it.Radius) * scale
+		h := it.Height * scale
+		if h <= 0.1 {
+			h = r * 1.15
+		}
+		th := meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+		fwd2 := vec.FromAngle(it.Angle)
+		right2 := fwd2.Perp()
+		fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+		up := vec.V3(0, 1, 0)
+		right := vec.V3(right2.X, 0, right2.Y)
+		// Subtle aspect variation per shape so outcrops read naturally without breaking collision fit
+		ax, az := 1.0, 1.0
+		switch it.ShapeVariant % 3 {
+		case 0:
+			ax, az = 1.05, 0.94
+		case 1:
+			ax, az = 0.96, 1.04
+		}
+		origin := vec.V3(it.Pos.X, th, it.Pos.Y)
+		rl.DrawMesh(ur.rockShapes[it.ShapeVariant%3], mat, BasisMatrixScaled3(origin, fwd, up, right, r*ax, h, r*az))
+
+	case sim.PartBoulder, sim.PartRockMedium:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		r := math.Max(0.55, it.Radius) * scale
+		h := it.Height * scale
+		if h <= 0.1 {
+			h = r * 1.08
+		}
+		// Pivot rolling/tumbling boulders around their center so rolling 360° stays flush on the terrain
+		cY := 0.44 * h
+		drawOrigin := origin.Add(vec.V3(0, cY, 0)).Sub(up.Scale(cY))
+		rl.DrawMesh(ur.rockShapes[it.ShapeVariant%3], mat, BasisMatrixScaled3(drawOrigin, fwd, up, right, r, h, r))
+
+	case sim.PartRockShard:
+		origin, fwd, up, right := computeDebrisPose(ter, it)
+		r := math.Max(0.35, it.Radius) * scale
+		h := it.Height * scale
+		if h <= 0.1 {
+			h = r * 0.85
+		}
+		cY := 0.28 * h
+		drawOrigin := origin.Add(vec.V3(0, cY, 0)).Sub(up.Scale(cY))
+		rl.DrawMesh(ur.rockShard, mat, BasisMatrixScaled3(drawOrigin, fwd, up, right, r, h, r))
 	}
 }
 

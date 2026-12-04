@@ -39,10 +39,13 @@ type Unit struct {
 	TypeKey         string
 	Team            int // 0 = blue, 1 = red, -1 = neutral/wreck
 	Wreck           bool
+	Static          bool
 	PartKind        PartKind
 	Parts           PartMask // attached modular sub-parts (Hull, TrackLeft, TrackRight, Turret, Gun)
-	BreakTier       uint8    // 0 = living vehicle, 1 = major wreck/part, 2 = medium chunk, 3 = small fading scrap
-	FadeTimer       float64  // > 0 only for Tier-3 small scrap shards; Tier-1 & Tier-2 persist until blasted
+	BreakTier       uint8    // 0 = living vehicle/outcrop, 1 = major wreck/boulder, 2 = medium chunk, 3 = small fading scrap
+	ShapeVariant    uint8    // 0..2 for irregular fractured rock shapes
+	Height          float64  // visual height (used by rocks/boulders)
+	FadeTimer       float64  // > 0 only for Tier-3 small scrap/stone shards; Tier-1 & Tier-2 persist until blasted
 	HP              float64
 	MaxHP           float64
 	Mass            float64
@@ -130,16 +133,230 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 	if seed == 0 {
 		seed = 0x9e3779b97f4a7c15
 	}
-	return &World{
+	w := &World{
 		rng:        seed,
 		ter:        ter,
 		gd:         gd,
-		phys:       phys.NewWorld(factory(), ter, gd),
+		phys:       phys.NewWorldWithOptions(factory(), ter, gd, false),
 		owners:     owners,
 		units:      make(map[uint32]*Unit, 128),
 		bodyToUnit: make(map[phys.BodyID]uint32, 128),
 		nextUnitID: 1,
 	}
+	w.spawnMapObstacles()
+	return w
+}
+
+// spawnMapObstacles populates map rock formations and loose boulders from ter.Meta.Obstacles
+// as real destructible simulation entities (large outcrops static & high-HP; smaller stones
+// dynamic, pushable, and rollable).
+func (w *World) spawnMapObstacles() {
+	rockDef := w.gd.Obstacles.Obstacles["rock"]
+	boulderDef := w.gd.Obstacles.Obstacles["boulder"]
+	baseRockHP := rockDef.HP
+	if baseRockHP <= 0 {
+		baseRockHP = 600
+	}
+	baseBoulderHP := boulderDef.HP
+	if baseBoulderHP <= 0 {
+		baseBoulderHP = 250
+	}
+	baseBoulderMass := boulderDef.Mass
+	if baseBoulderMass <= 0 {
+		baseBoulderMass = 85
+	}
+
+	for _, obs := range w.ter.Meta.Obstacles {
+		if obs.Type != "rock" && obs.Type != "boulder" {
+			continue
+		}
+		if len(obs.Polygon) < 3 {
+			continue
+		}
+		local := make([]vec.Vec2, len(obs.Polygon))
+		maxR := obs.Scale
+		if maxR < 0.8 {
+			maxR = 1.0
+		}
+		for i, p := range obs.Polygon {
+			rel := p.Sub(obs.Pos)
+			local[i] = rel
+			if d := rel.Len(); d > maxR {
+				maxR = d
+			}
+		}
+
+		isLooseBoulder := obs.Type == "boulder" || obs.Scale <= 2.4
+		ang := float64((obs.ID*37)%360) * 0.0174532925
+		variant := uint8(obs.ID % 3)
+		h := obs.Height
+		if h <= 0 {
+			h = maxR * 1.15
+		}
+
+		if isLooseBoulder {
+			scaleFrac := vec.Clamp(obs.Scale/2.2, 0.55, 1.35)
+			mass := baseBoulderMass * scaleFrac
+			hp := baseBoulderHP * vec.Clamp(obs.Scale/2.2, 0.70, 1.25)
+			bodyID := w.phys.AddBody(phys.BodySpec{
+				Static:      false,
+				Shape:       phys.ShapeCircle,
+				Radius:      maxR * 0.88,
+				Pos:         obs.Pos,
+				Angle:       ang,
+				BodyHeight:  h,
+				Mass:        mass,
+				Friction:    0.65,
+				Restitution: 0.08,
+				Rolling:     true,
+			})
+			st, _ := w.phys.Body(bodyID)
+			id := w.nextUnitID
+			w.nextUnitID++
+			u := &Unit{
+				ID:           id,
+				BodyID:       bodyID,
+				TypeKey:      "boulder",
+				Team:         -1,
+				Wreck:        true,
+				Static:       false,
+				PartKind:     PartBoulder,
+				BreakTier:    1,
+				ShapeVariant: variant,
+				Height:       h,
+				HP:           hp,
+				MaxHP:        hp,
+				Mass:         mass,
+				Radius:       maxR,
+				Pos:          st.Pos,
+				PrevPos:      st.Pos,
+				Z:            st.Z,
+				PrevZ:        st.Z,
+				Angle:        st.Angle,
+				PrevAngle:    st.Angle,
+				Scale:        1.0,
+				PrevScale:    1.0,
+			}
+			w.units[id] = u
+			w.bodyToUnit[bodyID] = id
+			w.insertUnitSorted(id)
+		} else {
+			hp := baseRockHP * vec.Clamp(obs.Scale/4.0, 0.70, 1.45)
+			bodyID := w.phys.AddBody(phys.BodySpec{
+				Static:      true,
+				Shape:       phys.ShapePolygon,
+				Radius:      maxR,
+				Polygon:     local,
+				Pos:         obs.Pos,
+				Angle:       0,
+				BodyHeight:  h,
+				Friction:    0.85,
+				Restitution: 0.05,
+			})
+			st, _ := w.phys.Body(bodyID)
+			id := w.nextUnitID
+			w.nextUnitID++
+			u := &Unit{
+				ID:           id,
+				BodyID:       bodyID,
+				TypeKey:      "rock",
+				Team:         -1,
+				Wreck:        true,
+				Static:       true,
+				PartKind:     PartRockOutcrop,
+				BreakTier:    0,
+				ShapeVariant: variant,
+				Height:       h,
+				HP:           hp,
+				MaxHP:        hp,
+				Mass:         1000,
+				Radius:       maxR,
+				Pos:          st.Pos,
+				PrevPos:      st.Pos,
+				Z:            st.Z,
+				PrevZ:        st.Z,
+				Angle:        ang,
+				PrevAngle:    ang,
+				Scale:        1.0,
+				PrevScale:    1.0,
+			}
+			w.units[id] = u
+			w.bodyToUnit[bodyID] = id
+			w.insertUnitSorted(id)
+		}
+	}
+}
+
+// SpawnBoulder spawns a dynamic, pushable, destructible loose boulder at pos.
+func (w *World) SpawnBoulder(pos vec.Vec2, radius, height float64) uint32 {
+	if radius <= 0 {
+		radius = 2.0 + w.randUnit()*0.65
+	}
+	if height <= 0 {
+		height = radius * (1.05 + w.randUnit()*0.30)
+	}
+	margin := radius + 2.0
+	pos.X = vec.Clamp(pos.X, margin, float64(w.ter.Width-1)-margin)
+	pos.Y = vec.Clamp(pos.Y, margin, float64(w.ter.Height-1)-margin)
+
+	boulderDef := w.gd.Obstacles.Obstacles["boulder"]
+	baseHP := boulderDef.HP
+	if baseHP <= 0 {
+		baseHP = 250
+	}
+	baseMass := boulderDef.Mass
+	if baseMass <= 0 {
+		baseMass = 85
+	}
+	scaleFrac := vec.Clamp(radius/2.2, 0.55, 1.4)
+	mass := baseMass * scaleFrac
+	hp := baseHP * scaleFrac
+	ang := w.randUnit() * 2.0 * math.Pi
+	variant := uint8(w.nextRand() % 3)
+
+	bodyID := w.phys.AddBody(phys.BodySpec{
+		Static:      false,
+		Shape:       phys.ShapeCircle,
+		Radius:      radius * 0.90,
+		Pos:         pos,
+		Angle:       ang,
+		BodyHeight:  height,
+		Mass:        mass,
+		Friction:    0.65,
+		Restitution: 0.08,
+		Rolling:     true,
+	})
+	st, _ := w.phys.Body(bodyID)
+	id := w.nextUnitID
+	w.nextUnitID++
+	u := &Unit{
+		ID:           id,
+		BodyID:       bodyID,
+		TypeKey:      "boulder",
+		Team:         -1,
+		Wreck:        true,
+		Static:       false,
+		PartKind:     PartBoulder,
+		BreakTier:    1,
+		ShapeVariant: variant,
+		Height:       height,
+		HP:           hp,
+		MaxHP:        hp,
+		Mass:         mass,
+		Radius:       radius,
+		Pos:          st.Pos,
+		PrevPos:      st.Pos,
+		Z:            st.Z,
+		PrevZ:        st.Z,
+		Angle:        st.Angle,
+		PrevAngle:    st.Angle,
+		Scale:        1.0,
+		PrevScale:    1.0,
+	}
+	w.units[id] = u
+	w.bodyToUnit[bodyID] = id
+	w.insertUnitSorted(id)
+	return id
 }
 
 // Destroy releases underlying physics backend resources.
@@ -185,6 +402,8 @@ func (w *World) Units() []UnitSnapshot {
 			PartKind:        u.PartKind,
 			Parts:           u.Parts,
 			BreakTier:       u.BreakTier,
+			ShapeVariant:    u.ShapeVariant,
+			Height:          u.Height,
 			HP:              u.HP,
 			MaxHP:           u.MaxHP,
 			Radius:          u.Radius,
@@ -224,10 +443,14 @@ func (w *World) RecentBlasts() []BlastEvent {
 	return out
 }
 
-// UnitCount returns the number of living units and wreck/debris pieces.
+// UnitCount returns the number of living vehicles and vehicle wreck/debris pieces (excluding map rocks).
 func (w *World) UnitCount() (living, wrecks int) {
 	for _, id := range w.order {
-		if w.units[id].Wreck {
+		u := w.units[id]
+		if u.PartKind.IsRockPart() {
+			continue
+		}
+		if u.Wreck {
 			wrecks++
 		} else {
 			living++
@@ -353,18 +576,30 @@ func (w *World) spawnDebrisPart(
 		bodyH = 0.45
 	}
 
+	shape := phys.ShapeBox
+	bodyRadius := radius
+	friction := 1.05
+	rolling := false
+	if kind == PartBoulder || kind == PartRockMedium {
+		shape = phys.ShapeCircle
+		bodyRadius = radius * 0.90
+		friction = 0.65
+		rolling = true
+	}
+
 	bodyID := w.phys.AddBody(phys.BodySpec{
-		Shape:       phys.ShapeBox,
-		Radius:      radius,
+		Shape:       shape,
+		Radius:      bodyRadius,
 		HalfExtents: halfExt,
 		Mass:        math.Max(1.2, mass),
-		Friction:    1.05,
+		Friction:    friction,
 		Restitution: 0.08,
 		Pos:         pos,
 		Angle:       angle,
 		Z:           z,
 		StartAir:    vz > 0.5 || z > w.ter.HeightAt(pos.X, pos.Y)+0.2,
 		BodyHeight:  bodyH,
+		Rolling:     rolling,
 		NonBlocking: nonBlocking,
 	})
 	airborne := vz > 0.5 || z > w.ter.HeightAt(pos.X, pos.Y)+0.2
@@ -467,15 +702,18 @@ func (w *World) Explode(pos vec.Vec2, radius, maxImpulse, upwardRatio, maxDamage
 	}
 }
 
-// ClearUnits removes all dynamic units, wrecks, detached parts, and scrap shards.
+// ClearUnits removes all dynamic units, wrecks, detached parts, loose boulders, and scrap shards,
+// while preserving anchored static map rock outcrops.
 func (w *World) ClearUnits() {
+	var toDel []uint32
 	for _, id := range w.order {
-		u := w.units[id]
-		w.phys.RemoveBody(u.BodyID)
+		if !w.units[id].Static {
+			toDel = append(toDel, id)
+		}
 	}
-	w.units = make(map[uint32]*Unit, 64)
-	w.bodyToUnit = make(map[phys.BodyID]uint32, 64)
-	w.order = w.order[:0]
+	for _, id := range toDel {
+		w.removeUnit(id)
+	}
 	w.blasts = w.blasts[:0]
 }
 
@@ -536,6 +774,9 @@ func (w *World) Step() {
 	var tier3IDs []uint32
 	for _, id := range w.order {
 		u := w.units[id]
+		if u.Static {
+			continue
+		}
 		st, ok := w.phys.Body(u.BodyID)
 		if !ok {
 			toRemove = append(toRemove, id)
@@ -553,20 +794,33 @@ func (w *World) Step() {
 		u.Sinking = st.Sinking
 		u.SinkTimer = st.SinkTimer
 
-		// 3D tumble integration for flying detached parts, medium chunks, and small scrap shards
-		if u.Wreck && u.PartKind != PartWreckHull {
+		// 3D tumble integration for flying detached parts, medium chunks, boulders, and shards
+		if u.Wreck && u.PartKind != PartWreckHull && !u.Static {
 			if u.Airborne {
 				u.Pitch += u.PitchVel * dt
 				u.Roll += u.RollVel * dt
 			} else {
 				if wasAirborne {
-					// Heavy metallic clatter on touchdown damps tumble spin
+					// Heavy clatter on touchdown damps tumble spin
 					u.PitchVel *= 0.25
 					u.RollVel *= 0.25
 				}
-				// Settle smoothly toward flat resting attitude on the ground
-				u.Pitch = settleAngle(u.Pitch, dt*7.5)
-				u.Roll = settleAngle(u.Roll, dt*7.5)
+				// Rolling boulders rock gently with horizontal motion down hills!
+				if u.PartKind == PartBoulder || u.PartKind == PartRockMedium {
+					spd := u.Vel.Len()
+					if spd > 1.2 {
+						fwd := vec.FromAngle(u.Angle)
+						right := fwd.Perp()
+						u.Pitch += (u.Vel.Dot(fwd) / math.Max(0.8, u.Radius)) * dt
+						u.Roll -= (u.Vel.Dot(right) / math.Max(0.8, u.Radius)) * dt
+					} else {
+						u.Pitch = settleAngle(u.Pitch, dt*5.0)
+						u.Roll = settleAngle(u.Roll, dt*5.0)
+					}
+				} else {
+					u.Pitch = settleAngle(u.Pitch, dt*7.5)
+					u.Roll = settleAngle(u.Roll, dt*7.5)
+				}
 				u.PitchVel *= math.Max(0, 1.0-10.0*dt)
 				u.RollVel *= math.Max(0, 1.0-10.0*dt)
 			}
@@ -779,15 +1033,22 @@ func (w *World) Step() {
 		if !uA.Wreck && !uB.Wreck && uA.Team == uB.Team {
 			continue
 		}
-		// Only living vehicles deal overrun/crushing damage (detached debris parts flying out of
-		// the same explosion must not crush each other on contact).
+		// Only living vehicles or heavy rolling/falling boulders deal crushing damage on impact
 		if uA.Wreck && uB.Wreck {
 			continue
 		}
-		if !uA.Wreck && uA.Mass >= uB.Mass*overrunRatio {
+		if (!uA.Wreck || uA.PartKind == PartBoulder) && uA.Mass >= uB.Mass*overrunRatio {
 			uB.HP -= (ce.RelativeSpeed - 3.0) * (uA.Mass / math.Max(1, uB.Mass)) * 1.4
-		} else if !uB.Wreck && uB.Mass >= uA.Mass*overrunRatio {
+		} else if (!uB.Wreck || uB.PartKind == PartBoulder) && uB.Mass >= uA.Mass*overrunRatio {
 			uA.HP -= (ce.RelativeSpeed - 3.0) * (uB.Mass / math.Max(1, uA.Mass)) * 1.4
+		} else if (uA.PartKind == PartBoulder || uB.PartKind == PartBoulder) && ce.RelativeSpeed > 5.0 {
+			// Heavy boulder rolling/falling onto a tank deals impact damage to the tank
+			dmg := (ce.RelativeSpeed - 4.5) * 14.0
+			if uA.PartKind == PartBoulder && !uB.Wreck {
+				uB.HP -= dmg
+			} else if uB.PartKind == PartBoulder && !uA.Wreck {
+				uA.HP -= dmg
+			}
 		} else if ce.RelativeSpeed > 10.0 {
 			base := (ce.RelativeSpeed - 10.0) * 3.0
 			totalM := math.Max(1, uA.Mass+uB.Mass)
@@ -852,7 +1113,11 @@ func (w *World) applyCommands() {
 	for _, cmd := range cmds {
 		switch cmd.Kind {
 		case CmdSandboxSpawn:
-			w.SpawnUnit(cmd.Arg, cmd.Player, cmd.Target, cmd.Value, false)
+			if cmd.Arg == "boulder" {
+				w.SpawnBoulder(cmd.Target, 0, 0)
+			} else {
+				w.SpawnUnit(cmd.Arg, cmd.Player, cmd.Target, cmd.Value, false)
+			}
 		case CmdSandboxBlast:
 			scale := cmd.Value
 			if scale <= 0 {
@@ -1041,6 +1306,11 @@ func (w *World) breakApart(unitID uint32, cause BreakCause) {
 	fwd := vec.FromAngle(u.Angle)
 	right := fwd.Perp()
 	scaleR := uDef.Radius / 1.5 // 1.0 for light, 1.33 for med, 2.0 for heavy
+
+	if u.PartKind.IsRockPart() {
+		w.breakApartRock(u, cause, baseVel, baseVZ, parentPos, parentRadius, hasBlastPos, blastPos, hitPow)
+		return
+	}
 
 	switch u.BreakTier {
 	case 0:
@@ -1318,6 +1588,117 @@ func (w *World) spawnScrapBurst(
 			r, vec.V2(r*1.1, r*0.75),
 			sMass, 12.0,
 		)
+	}
+}
+
+func (w *World) spawnRockPiece(
+	kind PartKind,
+	tier uint8,
+	pos vec.Vec2,
+	z float64,
+	radius float64,
+	height float64,
+	vel vec.Vec2,
+	angVel float64,
+	vz float64,
+	mass float64,
+	hp float64,
+) uint32 {
+	id := w.spawnDebrisPart(
+		"boulder", kind, 0, tier,
+		pos, z, w.randUnit()*2.0*math.Pi,
+		vel, angVel, vz,
+		w.randSigned()*7.5, w.randSigned()*7.5,
+		radius, vec.V2(radius*0.95, radius*0.85),
+		mass, hp,
+	)
+	if u := w.units[id]; u != nil {
+		u.ShapeVariant = uint8(w.nextRand() % 3)
+		u.Height = height
+	}
+	return id
+}
+
+// breakApartRock performs progressive 3-tier stone breakup using directional blast splash:
+//   - Tier 0 (static PartRockOutcrop) -> 3 persistent dynamic PartBoulder chunks + 3 fading gravel shards
+//   - Tier 1 (dynamic PartBoulder)    -> 2-3 persistent dynamic PartRockMedium chunks + 2 fading gravel shards
+//   - Tier 2 (dynamic PartRockMedium) -> 2-3 small non-blocking Tier-3 PartRockShard gravel (fades out)
+func (w *World) breakApartRock(
+	u *Unit,
+	cause BreakCause,
+	baseVel vec.Vec2,
+	baseVZ float64,
+	parentPos vec.Vec2,
+	parentRadius float64,
+	hasBlastPos bool,
+	blastPos vec.Vec2,
+	hitPow float64,
+) {
+	id := u.ID
+	z := u.Z
+	origR := math.Max(1.0, u.Radius)
+	origH := math.Max(1.0, u.Height)
+	kind := u.PartKind
+	w.removeUnit(id)
+
+	var outward vec.Vec2
+	if cause == BreakExternalBlast && hasBlastPos && parentPos.Dist(blastPos) > 0.1 {
+		outward = parentPos.Sub(blastPos).Norm()
+	} else {
+		outward = w.randDir()
+	}
+	perp := outward.Perp()
+
+	spawnGravel := func(count int, baseScale float64) {
+		for i := 0; i < count; i++ {
+			off := outward.Scale(0.2 + w.randUnit()*0.6).Add(perp.Scale(w.randSigned() * origR * 0.55))
+			sPos := parentPos.Add(off)
+			sMass := 2.0 + w.randUnit()*1.4
+			sVel, sVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, sPos, baseVel, baseVZ, sMass, 1.05)
+			r := (0.35 + w.randUnit()*0.20) * baseScale
+			w.spawnRockPiece(PartRockShard, 3, sPos, z+0.35, r, r*1.1, sVel, w.randSigned()*9.5, sVZ, sMass, 12.0)
+		}
+	}
+
+	switch kind {
+	case PartRockOutcrop:
+		// Split large anchored outcrop into 3 non-overlapping pushable boulders + 3 gravel shards
+		offsets := [3]vec.Vec2{
+			outward.Scale(origR * 0.55),
+			perp.Scale(origR * 0.62).Add(outward.Scale(origR * 0.12)),
+			perp.Scale(-origR * 0.62).Add(outward.Scale(origR * 0.12)),
+		}
+		for _, off := range offsets {
+			cPos := parentPos.Add(off)
+			cR := vec.Clamp(origR*(0.42+w.randUnit()*0.10), 1.3, 2.3)
+			cH := vec.Clamp(origH*(0.50+w.randUnit()*0.14), 1.6, 3.4)
+			cMass := 36.0 + w.randUnit()*18.0
+			cVel, cVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, cPos, baseVel, baseVZ, cMass, 0.95)
+			w.spawnRockPiece(PartBoulder, 1, cPos, z+0.4, cR, cH, cVel, w.randSigned()*5.0, cVZ, cMass, 165.0)
+		}
+		spawnGravel(3, 1.15)
+
+	case PartBoulder:
+		// Split dynamic boulder into 3 persistent medium fractured stones + 2 gravel shards
+		count := 3
+		if origR < 1.6 {
+			count = 2
+		}
+		for i := 0; i < count; i++ {
+			ang := float64(i)*(2.0*math.Pi/float64(count)) + w.randSigned()*0.3
+			off := outward.Scale(math.Abs(math.Cos(ang))*origR*0.48 + 0.15).Add(perp.Scale(math.Sin(ang) * origR * 0.58))
+			cPos := parentPos.Add(off)
+			cR := vec.Clamp(origR*(0.48+w.randUnit()*0.10), 0.78, 1.35)
+			cH := vec.Clamp(origH*(0.55+w.randUnit()*0.15), 0.95, 1.9)
+			cMass := 14.0 + w.randUnit()*8.0
+			cVel, cVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, cPos, baseVel, baseVZ, cMass, 1.0)
+			w.spawnRockPiece(PartRockMedium, 2, cPos, z+0.35, cR, cH, cVel, w.randSigned()*6.5, cVZ, cMass, 85.0)
+		}
+		spawnGravel(2, 1.0)
+
+	case PartRockMedium:
+		// Split medium stone into 3 small non-blocking gravel shards that gradually fade out
+		spawnGravel(3, 0.95)
 	}
 }
 

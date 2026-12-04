@@ -48,6 +48,7 @@ type BodySpec struct {
 	MaxAccel    float64 // max drive acceleration (u/s^2)
 	TurnRate    float64 // max turn rate (rad/s)
 	Wheeled     bool
+	Rolling     bool // roundish boulders & stone chunks use lower isotropic rolling resistance
 	NonBlocking bool // tiny Tier-3 scrap shards do not collide with living vehicles
 }
 
@@ -141,8 +142,14 @@ type World struct {
 	contacts []ContactEvent
 }
 
-// NewWorld creates a hybrid physics World over ter using backend.
+// NewWorld creates a hybrid physics World over ter using backend, pre-registering all map obstacles.
 func NewWorld(backend Backend, ter *terrain.Terrain, gd *data.GameData) *World {
+	return NewWorldWithOptions(backend, ter, gd, true)
+}
+
+// NewWorldWithOptions creates a hybrid physics World; set registerMapObstacles=false when sim.World
+// manages map rocks/boulders directly as destructible entities.
+func NewWorldWithOptions(backend Backend, ter *terrain.Terrain, gd *data.GameData, registerMapObstacles bool) *World {
 	w := &World{
 		backend: backend,
 		ter:     ter,
@@ -153,30 +160,32 @@ func NewWorld(backend Backend, ter *terrain.Terrain, gd *data.GameData) *World {
 	backend.SetFilter(w)
 	backend.AddBounds(float64(ter.Width), float64(ter.Height))
 
-	// Register static rock formations from map metadata in deterministic slice order.
-	for _, obs := range ter.Meta.Obstacles {
-		if len(obs.Polygon) < 3 {
-			continue
-		}
-		local := make([]vec.Vec2, len(obs.Polygon))
-		maxR := 1.0
-		for i, p := range obs.Polygon {
-			rel := p.Sub(obs.Pos)
-			local[i] = rel
-			if d := rel.Len(); d > maxR {
-				maxR = d
+	if registerMapObstacles {
+		// Register static rock formations from map metadata in deterministic slice order.
+		for _, obs := range ter.Meta.Obstacles {
+			if len(obs.Polygon) < 3 {
+				continue
 			}
+			local := make([]vec.Vec2, len(obs.Polygon))
+			maxR := 1.0
+			for i, p := range obs.Polygon {
+				rel := p.Sub(obs.Pos)
+				local[i] = rel
+				if d := rel.Len(); d > maxR {
+					maxR = d
+				}
+			}
+			w.AddBody(BodySpec{
+				Static:      true,
+				Shape:       ShapePolygon,
+				Radius:      maxR,
+				Polygon:     local,
+				Pos:         obs.Pos,
+				BodyHeight:  obs.Height,
+				Friction:    0.8,
+				Restitution: 0.05,
+			})
 		}
-		w.AddBody(BodySpec{
-			Static:      true,
-			Shape:       ShapePolygon,
-			Radius:      maxR,
-			Polygon:     local,
-			Pos:         obs.Pos,
-			BodyHeight:  obs.Height,
-			Friction:    0.8,
-			Restitution: 0.05,
-		})
 	}
 
 	// Register traced one-way cliff segments in deterministic slice order.
@@ -525,7 +534,13 @@ func (w *World) stepSub(dt float64) {
 			vLat := b.Vel.Dot(lat)
 
 			var muFwd, muLat, angMu float64
-			if b.Spec.Friction >= 0.90 {
+			if b.Spec.Rolling {
+				// Roundish loose boulders & stone chunks roll isotropically with low rolling resistance
+				// (heavy/medium tanks can shove them, light tanks bounce off, steep slopes make them roll)
+				muFwd = 0.28 * fric
+				muLat = 0.28 * fric
+				angMu = 0.50 * fric
+			} else if b.Spec.Friction >= 0.90 {
 				// Dead wrecks and detached metal chunks scrape heavily in every direction
 				muFwd = 1.10 * fric
 				muLat = 1.25 * fric
@@ -752,24 +767,34 @@ func (w *World) Explode(pos vec.Vec2, blastZ, radius, maxImpulse, upwardRatio, m
 
 	for _, id := range w.order {
 		b := w.bodies[id]
-		if b.Spec.Static {
-			continue
-		}
 		bodyCenterZ := b.Z + b.Spec.BodyHeight*0.5
 		dx := b.Pos.X - pos.X
 		dy := b.Pos.Y - pos.Y
 		dz := bodyCenterZ - blastZ
-		dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+		rawDist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+		// Measure blast distance to outer surface for wide static outcrops so blasts right beside them hit hard
+		dist := rawDist
+		if b.Spec.Static {
+			dist = math.Max(0, rawDist-b.Spec.Radius*0.55)
+		}
 		if dist >= radius {
 			continue
 		}
 
-		// Terrain occlusion check: march from blast to body centre
-		if w.blastBlockedByTerrain(pos, blastZ, b.Pos, bodyCenterZ) {
+		// Terrain occlusion check: march from blast to body centre (skip for very close hits)
+		if dist > 2.0 && w.blastBlockedByTerrain(pos, blastZ, b.Pos, bodyCenterZ) {
 			continue
 		}
 
 		falloff := 1.0 - dist/radius
+
+		// Static destructible obstacles (rock outcrops, walls, ruins) take blast damage without moving
+		if b.Spec.Static {
+			if maxDamage > 0 {
+				hits = append(hits, BlastHit{ID: id, Damage: maxDamage * falloff, Distance: dist})
+			}
+			continue
+		}
 		horiz := vec.V2(dx, dy)
 		var dir2D vec.Vec2
 		if horiz.LenSq() > 1e-6 {

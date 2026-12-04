@@ -47,7 +47,9 @@ type UnitSnapshot struct {
 	Wreck           bool
 	PartKind        PartKind
 	Parts           PartMask // attached sub-parts (Hull, TrackLeft, TrackRight, Turret, Gun)
-	BreakTier       uint8    // 0 = intact vehicle, 1 = major wreck/part, 2 = medium chunk, 3 = small fading scrap
+	BreakTier       uint8    // 0 = intact vehicle/outcrop, 1 = major wreck/boulder, 2 = medium chunk, 3 = small fading scrap
+	ShapeVariant    uint8    // visual shape variant (0..2 for irregular fractured rocks)
+	Height          float64  // visual height (used by rocks/boulders)
 	HP              float64
 	MaxHP           float64
 	Radius          float64
@@ -140,6 +142,41 @@ func (v *StaticView) SectorOwner(sectorID int) int {
 	}
 	return v.owners[sectorID]
 }
-func (v *StaticView) Units() []UnitSnapshot      { return nil }
+func (v *StaticView) Units() []UnitSnapshot {
+	if v.terrain == nil || len(v.terrain.Meta.Obstacles) == 0 {
+		return nil
+	}
+	out := make([]UnitSnapshot, 0, len(v.terrain.Meta.Obstacles))
+	for _, obs := range v.terrain.Meta.Obstacles {
+		if obs.Type != "rock" && obs.Type != "boulder" {
+			continue
+		}
+		z := v.terrain.HeightAt(obs.Pos.X, obs.Pos.Y)
+		kind := PartRockOutcrop
+		if obs.Type == "boulder" || obs.Scale <= 2.4 {
+			kind = PartBoulder
+		}
+		ang := float64((obs.ID*37)%360) * 0.0174532925
+		out = append(out, UnitSnapshot{
+			ID:           uint32(obs.ID),
+			TypeKey:      obs.Type,
+			Team:         -1,
+			Wreck:        true,
+			PartKind:     kind,
+			ShapeVariant: uint8(obs.ID % 3),
+			Radius:       obs.Scale,
+			Height:       obs.Height,
+			Pos:          obs.Pos,
+			PrevPos:      obs.Pos,
+			Z:            z,
+			PrevZ:        z,
+			Angle:        ang,
+			PrevAngle:    ang,
+			Scale:        1.0,
+			PrevScale:    1.0,
+		})
+	}
+	return out
+}
 func (v *StaticView) RecentBlasts() []BlastEvent { return nil }
 func (v *StaticView) BackendName() string        { return "none" }

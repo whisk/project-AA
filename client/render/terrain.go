@@ -96,9 +96,10 @@ float sampleShadowPCF(vec4 lightPos) {
     float edge = min(min(proj.x, 1.0 - proj.x), min(proj.y, 1.0 - proj.y));
     float borderFade = smoothstep(0.0, 0.04, edge);
 
-    // Since terrain chunks are excluded from the dynamic shadow map, terrain never self-shadows:
-    // ultra-tight bias (~0.04u) completely eliminates Peter Panning / hovering stone gaps!
-    float cmpZ = proj.z - 0.00012;
+    // Since terrain chunks are excluded from the dynamic shadow map, terrain never self-shadows.
+    // A tiny positive bias (+0.00018, ~6 cm) pulls front-face-culled object shadows flush into
+    // steep/wide bases (such as rock slabs) with zero bright ground-seam hairline!
+    float cmpZ = proj.z + 0.00018;
 
     vec2 off = vec2(shadowTexelSize * 0.55);
     float lit = 0.0;
@@ -204,8 +205,7 @@ type TerrainRenderer struct {
 	chunks        []terrainChunk
 	sectorBorders []sectorPolyline
 
-	// Baked static GPU prop meshes (single rock batch + shared HQ/factory/flag archetypes)
-	rockMesh    rl.Mesh
+	// Baked static GPU prop meshes (shared HQ/factory/flag archetypes; rocks render dynamically via UnitRenderer)
 	hqMesh      rl.Mesh
 	factoryMesh rl.Mesh
 	flagMesh    rl.Mesh
@@ -352,8 +352,7 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	tr.TotalChunks = len(tr.chunks)
 	tr.sectorBorders = buildSectorBorderPolylines(ter)
 
-	// 4. Bake static rock formations & building archetypes into GPU meshes
-	tr.rockMesh = buildRockBatchMesh(ter)
+	// 4. Bake building archetypes into GPU meshes (rocks/boulders are rendered per-entity via UnitRenderer)
 	tr.hqMesh = buildHQMesh()
 	tr.factoryMesh = buildFactoryMesh()
 	tr.flagMesh = buildFlagMesh()
@@ -368,9 +367,6 @@ func (tr *TerrainRenderer) Unload() {
 		tr.chunks[i].lod2.unload()
 	}
 	tr.chunks = nil
-	if tr.rockMesh.VertexCount > 0 {
-		rl.UnloadMesh(&tr.rockMesh)
-	}
 	if tr.hqMesh.VertexCount > 0 {
 		rl.UnloadMesh(&tr.hqMesh)
 	}
@@ -395,15 +391,11 @@ func (tr *TerrainRenderer) DrawShadowPass(sm *ShadowMap, minX, minY, maxX, maxY,
 	if tr == nil || sm == nil || !sm.Valid() {
 		return
 	}
-	ident := rl.MatrixIdentity()
 	mat := sm.DepthMaterial()
 	_ = orthoHeight
 
 	// Watertight solid props use front-face culling in the shadow pass so sun-facing facets never self-shadow!
 	sm.SetSolidCasterCulling(true)
-	if tr.rockMesh.VertexCount > 0 {
-		rl.DrawMesh(tr.rockMesh, mat, ident)
-	}
 	ter := tr.ter
 	for _, hq := range ter.Meta.HQs {
 		if hq.Pos.X+12 < minX || hq.Pos.X-12 > maxX || hq.Pos.Y+12 < minY || hq.Pos.Y-12 > maxY {
@@ -485,11 +477,6 @@ func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, 
 
 	// Draw thin vector sector border polylines draped over terrain
 	drawSectorBorders(tr.sectorBorders, minX, minY, maxX, maxY)
-
-	// Draw baked GPU rock formations (1 draw call, full directional lighting + shadow receiving)
-	if tr.rockMesh.VertexCount > 0 {
-		rl.DrawMesh(tr.rockMesh, tr.propMat, ident)
-	}
 
 	// Draw HQs, factories, and sector flags using GPU meshes + shadow shader
 	tr.drawMapMarkers(view, minX, minY, maxX, maxY)
@@ -799,62 +786,6 @@ func uploadRGBA(img *image.RGBA) rl.Texture2D {
 	rl.UnloadImage(blank)
 	rl.UpdateTexture(tex, img.Pix)
 	return tex
-}
-
-// buildRockBatchMesh bakes all static map rock obstacles into a single GPU-resident flat-shaded mesh.
-func buildRockBatchMesh(ter *terrain.Terrain) rl.Mesh {
-	var mb MeshBuilder
-	for _, obs := range ter.Meta.Obstacles {
-		if obs.Type != "rock" || len(obs.Polygon) < 3 {
-			continue
-		}
-		baseY := ter.HeightAt(obs.Pos.X, obs.Pos.Y) - 0.5
-		topY := baseY + obs.Height
-		n := len(obs.Polygon)
-
-		// Ensure polygon winds CCW in (X, Z) when viewed from +Y so side normals point outward
-		signedArea := 0.0
-		for i := 0; i < n; i++ {
-			a := obs.Polygon[i]
-			b := obs.Polygon[(i+1)%n]
-			signedArea += a.X*b.Y - b.X*a.Y
-		}
-		pts := make([]vec.Vec2, n)
-		if signedArea > 0 {
-			// In raylib (X right, Z down), clockwise in screen-down (X,Y) is CCW from +Y above;
-			// flip order if signedArea > 0 so bot[i]->top[i]->top[j]->bot[j] faces outward!
-			for i := 0; i < n; i++ {
-				pts[i] = obs.Polygon[n-1-i]
-			}
-		} else {
-			copy(pts, obs.Polygon)
-		}
-
-		botRing := make([]vec.Vec3, n)
-		topRing := make([]vec.Vec3, n)
-		for i, p := range pts {
-			botRing[i] = vec.V3(p.X, baseY, p.Y)
-			tp := obs.Pos.Lerp(p, 0.62)
-			topRing[i] = vec.V3(tp.X, topY, tp.Y)
-		}
-		topCenter := vec.V3(obs.Pos.X, topY+0.6, obs.Pos.Y)
-		botCenter := vec.V3(obs.Pos.X, baseY, obs.Pos.Y)
-
-		tint := hashNoise(obs.ID*17, obs.ID*31) * 14.0
-		sideCol := rl.NewColor(clampByte(122+tint), clampByte(119+tint*0.95), clampByte(112+tint*0.8), 0)
-		topCol := rl.NewColor(clampByte(138+tint), clampByte(135+tint*0.95), clampByte(126+tint*0.8), 0)
-
-		for i := 0; i < n; i++ {
-			j := (i + 1) % n
-			// Side quad outward normal
-			mb.AddQuad(botRing[i], botRing[j], topRing[j], topRing[i], sideCol)
-			// Top facet facing +Y
-			mb.AddTri(topCenter, topRing[i], topRing[j], topCol)
-			// Bottom cap facing -Y (makes rock watertight for front-face-culled shadow casting)
-			mb.AddTri(botCenter, botRing[j], botRing[i], sideCol)
-		}
-	}
-	return mb.Upload()
 }
 
 func buildHQMesh() rl.Mesh {

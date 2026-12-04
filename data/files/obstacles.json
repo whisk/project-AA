@@ -2,8 +2,8 @@
   "obstacles": {
     "rock": {
       "height": 8.0,
-      "destructible": false,
-      "hp": 0,
+      "destructible": true,
+      "hp": 600,
       "dynamic": false,
       "blocksVision": true,
       "blocksShells": true,
@@ -12,10 +12,10 @@
     },
     "boulder": {
       "height": 4.0,
-      "destructible": false,
-      "hp": 0,
+      "destructible": true,
+      "hp": 250,
       "dynamic": true,
-      "mass": 90.0,
+      "mass": 85.0,
       "blocksVision": false,
       "blocksShells": true,
       "crushClasses": [],

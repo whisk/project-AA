@@ -132,8 +132,12 @@ void main() {
 
     vec3 N = normalize(fragNormal);
     vec3 L = normalize(sunDir);
-    float ndotl = clamp(dot(N, L), 0.0, 1.0);
-    float objShadow = sampleShadowPCF(fragLightSpace);
+    float rawNdotL = dot(N, L);
+    float ndotl = clamp(rawNdotL, 0.0, 1.0);
+    // Facets facing away from the sun (rawNdotL <= 0) are the back-faces rendered into the
+    // front-face-culled shadow map; geometrically they are already in self-shadow, so forcing
+    // objShadow to 0 when rawNdotL <= 0 prevents discrete shadow-texel stair-step acne on shaded flanks!
+    float objShadow = (rawNdotL <= 0.0) ? 0.0 : sampleShadowPCF(fragLightSpace) * smoothstep(0.0, 0.06, rawNdotL);
     float cliffShadow = sampleTerrainCliffShadow(fragWorldPos);
     float shadow = min(objShadow, cliffShadow);
 
