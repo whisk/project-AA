@@ -465,12 +465,18 @@ func (w *World) stepPathfindingAndSteering() {
 					if k == len(res.Waypoints)-1 {
 						wps = append(wps, u.order.Target)
 					} else {
-						shifted := wp.Add(off.Scale(0.65))
+						shifted := wp.Add(off.Scale(0.85))
 						cx, cy := w.nav.WorldToCell(shifted)
 						if w.nav.Passable(ci, cx, cy) {
 							wps = append(wps, shifted)
 						} else {
-							wps = append(wps, wp)
+							shiftedHalf := wp.Add(off.Scale(0.45))
+							hcx, hcy := w.nav.WorldToCell(shiftedHalf)
+							if w.nav.Passable(ci, hcx, hcy) {
+								wps = append(wps, shiftedHalf)
+							} else {
+								wps = append(wps, wp)
+							}
 						}
 					}
 				}
@@ -719,7 +725,9 @@ func (w *World) steerUnit(u *Unit) {
 	}
 
 	wantDir := toWP.Norm()
-	wantDir = w.applyTrafficPassing(u, ci, wantDir, dist, uDef.Speed)
+	finalApproaching := isFinal && !hasQueuedNext && dist < stopR*2.2
+	wantDir, trafficSpdScale := w.applyTrafficPassing(u, ci, wantDir, dist, uDef.Speed, finalApproaching)
+	spd *= trafficSpdScale
 	desiredHeading := w.guardCliffHeading(u, ci, wantDir.Angle())
 
 	slope := w.ter.SlopeAt(u.Pos.X, u.Pos.Y)
@@ -743,13 +751,46 @@ func (w *World) steerUnit(u *Unit) {
 }
 
 // applyTrafficPassing adds deterministic local right-hand passing for oncoming traffic,
-// overtaking around slower/heavier vehicles, and sidestep deflection around stationary allies.
-func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, maxSpeed float64) vec.Vec2 {
+// overtaking around slower/heavier vehicles, sidestep deflection around stationary allies,
+// and clearance-aware personal-space separation + convoy spacing for nearby moving vehicles.
+func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, maxSpeed float64, finalApproaching bool) (vec.Vec2, float64) {
 	if wpDist < 2.2 {
-		return wantDir
+		return wantDir, 1.0
 	}
 	rightDir := wantDir.Perp() // Starboard (+right in East=+X, South=+Y world)
 	var deflect float64
+	spdScale := 1.0
+
+	uDef := w.gd.Units.Units[u.TypeKey]
+	maxSafeSlope := w.gd.Physics.MaxSlope * 0.85
+	maxSafeDepth := uDef.WadeDepth * 0.85
+
+	// Scale personal-space separation by local nav clearance so vehicles keep a tidy gap in open
+	// terrain while still squeezing smoothly through narrow bridges, ramps, and maze canyons.
+	spaceFactor := 1.0
+	if w.nav != nil {
+		ucx, ucy := w.nav.WorldToCell(u.Pos)
+		clr := float64(w.nav.Clearance[ci][ucy*w.nav.Cols+ucx])
+		spaceFactor = vec.Clamp((clr-2.2)/3.2, 0.0, 1.0)
+	}
+	if finalApproaching {
+		spaceFactor *= 0.35
+	}
+
+	flankSafe := func(side, dist float64) bool {
+		probe := u.Pos.Add(rightDir.Scale(side * dist))
+		pcx, pcy := w.nav.WorldToCell(probe)
+		if !w.nav.Passable(ci, pcx, pcy) {
+			return false
+		}
+		if w.ter.SlopeAt(probe.X, probe.Y) > maxSafeSlope {
+			return false
+		}
+		if maxSafeDepth > 0 && w.ter.WaterLevel-w.ter.HeightAt(probe.X, probe.Y) > maxSafeDepth {
+			return false
+		}
+		return true
+	}
 
 	chooseFlank := func(lat float64) float64 {
 		side := 1.0
@@ -785,12 +826,13 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 			continue
 		}
 		ahead := rel.Dot(wantDir)
-		if ahead <= -0.3 || ahead > lookDist {
+		if ahead <= -combR*0.85 || ahead > lookDist {
 			continue
 		}
 		lat := rel.Dot(rightDir)
 		corridorW := combR * 1.45
-		if math.Abs(lat) > corridorW {
+		sepDist := combR + 1.35 // ~1.35u personal-space hull gap when room is available
+		if math.Abs(lat) > math.Max(corridorW, sepDist) {
 			continue
 		}
 
@@ -799,7 +841,7 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 
 		// 0. Loose pushable boulder directly ahead: S/M tanks curve cleanly around (L/XL can push through)
 		if isBoulder {
-			if ci <= 1 && ahead > 0 && d < combR*2.8 {
+			if ci <= 1 && ahead > 0 && d < combR*2.8 && math.Abs(lat) <= corridorW {
 				side := chooseFlank(lat)
 				strength := (0.60 + 0.85*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
 				deflect += side * strength
@@ -817,6 +859,9 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 			}
 		}
 		if oncoming {
+			if ahead <= -0.3 || math.Abs(lat) > corridorW {
+				continue
+			}
 			side := 1.0
 			if lat > 0.25 {
 				side = -1.0 // already offset to our right -> widen left away from its hull (only bias right when head-on/left)
@@ -840,7 +885,7 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 
 		// 2. Stationary/parked/holding vehicle directly ahead: sidestep toward clearer passable flank
 		stationary := o.order.Kind == OrderNone || o.order.Kind == OrderHoldPosition || o.Vel.LenSq() < 0.64
-		if stationary && ahead > 0 && d < combR*3.0 {
+		if stationary && ahead > 0 && d < combR*3.0 && math.Abs(lat) <= corridorW {
 			side := chooseFlank(lat)
 			strength := (0.55 + 0.75*prox) * (1.0 - math.Abs(lat)/(corridorW*1.1))
 			deflect += side * strength
@@ -848,18 +893,49 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 		}
 
 		// 3. Slower or heavier moving vehicle blocking/crossing directly ahead: overtake smoothly
-		if ahead > 0 && d < combR*2.6 && (o.Vel.Dot(wantDir) < maxSpeed*0.72 || o.Mass > u.Mass*1.5) {
+		oFwd := o.Vel.Dot(wantDir)
+		if ahead > 0 && d < combR*2.6 && math.Abs(lat) <= corridorW && (oFwd < maxSpeed*0.72 || o.Mass > u.Mass*1.5) {
 			side := chooseFlank(lat)
 			strength := (0.55 + 0.95*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
 			deflect += side * strength
+			continue
+		}
+
+		// 4. Personal-space separation & convoy following gap for nearby moving vehicles
+		if !stationary && d < sepDist+0.45 {
+			// Gentle lateral nudge away from side-by-side or converging neighbors when flank is open
+			if spaceFactor > 0.05 && d < sepDist {
+				pushSide := -1.0
+				if lat < -0.10 {
+					pushSide = 1.0
+				} else if math.Abs(lat) <= 0.10 {
+					// Deterministic tie-breaker when nearly dead-ahead/behind
+					if u.ID < o.ID {
+						pushSide = 1.0
+					}
+				}
+				if flankSafe(pushSide, u.Radius+1.8) {
+					overlap := vec.Clamp((sepDist-d)/1.35, 0, 1)
+					deflect += pushSide * (0.28 + 0.44*overlap) * spaceFactor
+				}
+			}
+			// Gentle convoy tailgating cushion when directly behind a same-direction ally
+			if ahead > 0.2 && ahead < combR+1.35 && math.Abs(lat) < combR*0.85 && oFwd > 0.5 && maxSpeed > 0.1 {
+				gapRatio := vec.Clamp((ahead-combR)/1.35, 0, 1)
+				// Match leader's forward speed smoothly (floored at 0.50 so convoys keep flowing)
+				targetRatio := vec.Clamp((oFwd/maxSpeed)*(0.72+0.28*gapRatio), 0.50, 1.0)
+				if targetRatio < spdScale {
+					spdScale = targetRatio
+				}
+			}
 		}
 	}
 
 	if math.Abs(deflect) < 0.02 {
-		return wantDir
+		return wantDir, spdScale
 	}
 	deflect = vec.Clamp(deflect, -1.25, 1.25)
-	return wantDir.Add(rightDir.Scale(deflect)).Norm()
+	return wantDir.Add(rightDir.Scale(deflect)).Norm(), spdScale
 }
 
 // guardCliffHeading prevents steering overshoot or passing deflection from aiming a vehicle

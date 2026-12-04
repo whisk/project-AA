@@ -1166,6 +1166,81 @@ func TestUnreachableDestinationSettlesGracefully(t *testing.T) {
 	}
 }
 
+// TestGroupMovementPersonalSpace verifies that a tightly grouped squad marching across open ground
+// fans out slightly to maintain a clean hull-to-hull cushion instead of grinding side-by-side,
+// while still arriving cleanly at the destination.
+func TestGroupMovementPersonalSpace(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	w, _, err := sim.BuildSandboxScene("push", 314, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("build flat world: %v", err)
+	}
+	defer w.Destroy()
+	w.ClearUnits()
+
+	// Spawn 6 medium tanks very tightly packed (only ~0.25u hull gap) on open flat terrain
+	var ids []uint32
+	for row := 0; row < 2; row++ {
+		for col := 0; col < 3; col++ {
+			pos := vec.V2(18.0+float64(row)*4.0, 58.0+float64(col)*4.0)
+			ids = append(ids, w.SpawnUnit("medium_tank", 0, pos, 0, false))
+		}
+	}
+	goal := vec.V2(106.0, 64.0)
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: ids, Target: goal})
+
+	var gapSum float64
+	var gapSamples int
+	var touchingSamples int
+	for tick := 0; tick < 520; tick++ {
+		w.Step()
+		// Measure open-ground cruising separation after initial 45-tick spread ramp-up
+		if tick >= 45 && tick <= 220 {
+			snaps := w.Units()
+			for i := 0; i < len(snaps); i++ {
+				if !snaps[i].Kind.IsVehicle() {
+					continue
+				}
+				minGap := 1e9
+				for j := 0; j < len(snaps); j++ {
+					if i == j || !snaps[j].Kind.IsVehicle() {
+						continue
+					}
+					g := snaps[i].Pos.Dist(snaps[j].Pos) - (snaps[i].Radius + snaps[j].Radius)
+					if g < minGap {
+						minGap = g
+					}
+				}
+				if minGap < 1e8 {
+					gapSum += minGap
+					gapSamples++
+					if minGap < 0.12 {
+						touchingSamples++
+					}
+				}
+			}
+		}
+	}
+
+	avgGap := gapSum / float64(gapSamples)
+	touchPct := 100.0 * float64(touchingSamples) / float64(gapSamples)
+	t.Logf("Open-ground 6-tank cruise: avg nearest hull gap = %.2fu, touching samples = %.1f%%", avgGap, touchPct)
+	if avgGap < 0.70 {
+		t.Fatalf("expected >= 0.70u average hull gap during open-ground cruise, got %.2fu", avgGap)
+	}
+	if touchPct > 10.0 {
+		t.Fatalf("expected <= 10%% touching samples during open-ground cruise, got %.1f%%", touchPct)
+	}
+	for _, u := range w.Units() {
+		if u.Kind.IsVehicle() && u.Pos.Dist(goal) > 16.0 {
+			t.Fatalf("unit %d did not reach goal near %v: pos=%v", u.ID, goal, u.Pos)
+		}
+	}
+}
+
 // BenchmarkWorldStep_50Units measures per-tick authoritative simulation cost (physics + HPA*
 // steering + suspension) with 50 ordered vehicles maneuvering simultaneously on phase1_main.
 func BenchmarkWorldStep_50Units(b *testing.B) {
