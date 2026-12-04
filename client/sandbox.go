@@ -1,7 +1,6 @@
 package client
 
 import (
-	"fmt"
 	"math"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
@@ -22,6 +21,7 @@ func (sb *sandboxState) handleInput(
 	act FrameActions,
 	hoverPos vec.Vec3,
 	hoverOK bool,
+	hasSelection bool,
 	cfg AppConfig,
 ) *sim.World {
 	if rl.IsKeyPressed(rl.KeyT) {
@@ -49,7 +49,7 @@ func (sb *sandboxState) handleInput(
 	if shiftDown {
 		team = 1 - team
 	}
-	if act.OrderClick {
+	if act.OrderClick && !hasSelection {
 		movePlayer := sb.spawnTeam
 		if shiftDown {
 			movePlayer = -1
@@ -58,6 +58,7 @@ func (sb *sandboxState) handleInput(
 			Kind:   sim.CmdMove,
 			Player: movePlayer,
 			Target: hoverPos.XY(),
+			Queue:  shiftDown,
 		})
 	}
 
@@ -113,10 +114,9 @@ func (sb *sandboxState) handleInput(
 	return nil
 }
 
-func (sb *sandboxState) overlayLine() string {
-	teamName := "BLUE"
+func (sb *sandboxState) teamLabel() string {
 	if sb.spawnTeam == 1 {
-		teamName = "RED"
+		return "RED"
 	}
-	return fmt.Sprintf("Sandbox [%s]: 1-3=Tank 4=Boulder | RClick=drive B=brake | X=blast | T=team | Space/P=pause .=step | C=clear R=reset", teamName)
+	return "BLUE"
 }

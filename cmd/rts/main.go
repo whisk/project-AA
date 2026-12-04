@@ -29,8 +29,9 @@ func main() {
 	cameraFlag := flag.String("camera", "", "optional camera override x,y,zoom")
 	widthFlag := flag.Int("width", 1280, "window/screenshot width")
 	heightFlag := flag.Int("height", 720, "window/screenshot height")
-	sandboxFlag := flag.Bool("sandbox", false, "run interactive physics sandbox mode (spawn units with 1-3, blasts with X)")
-	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension (implies -sandbox)")
+	sandboxFlag := flag.Bool("sandbox", false, "run interactive physics sandbox mode (1-3 tanks, 4 boulder, X blast)")
+	staticFlag := flag.Bool("static", false, "open static map viewer without starting a live simulation world")
+	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension | orders | path | path_wild (implies -sandbox)")
 	physFlag := flag.String("phys", "box2d", "physics backend: box2d | chipmunk")
 	flag.Parse()
 
@@ -79,7 +80,10 @@ func main() {
 			os.Exit(1)
 		}
 		ter := terrain.New(pkg, gd)
-		if isSandbox {
+		if *staticFlag && !isSandbox {
+			view = sim.NewStaticView(ter, gd)
+			title = fmt.Sprintf("rts-demo — %s (%dx%d)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height)
+		} else if isSandbox {
 			world = sim.NewWorld(ter, gd, sim.WorldConfig{Seed: *seedFlag, PhysFactory: factory})
 			view = world
 			title = fmt.Sprintf("rts-demo — sandbox %s (%dx%d, %s)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, world.BackendName())
@@ -88,8 +92,20 @@ func main() {
 				return sim.NewWorld(ter, gd, sim.WorldConfig{Seed: seedCopy, PhysFactory: factory}), nil
 			}
 		} else {
-			view = sim.NewStaticView(ter, gd)
-			title = fmt.Sprintf("rts-demo — %s (%dx%d)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height)
+			world = sim.NewWorld(ter, gd, sim.WorldConfig{Seed: *seedFlag, PhysFactory: factory})
+			world.SpawnStarterSquads()
+			view = world
+			title = fmt.Sprintf("rts-demo — %s (%dx%d, %s)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, world.BackendName())
+			if len(ter.Meta.HQs) > 0 {
+				defaultCam = sim.SandboxCamHint{X: ter.Meta.HQs[0].Pos.X + 12, Y: ter.Meta.HQs[0].Pos.Y, Zoom: 96}
+				hasDefaultCam = true
+			}
+			seedCopy := *seedFlag
+			resetFn = func() (*sim.World, error) {
+				nw := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: seedCopy, PhysFactory: factory})
+				nw.SpawnStarterSquads()
+				return nw, nil
+			}
 		}
 	}
 	defer func() {

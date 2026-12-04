@@ -24,8 +24,9 @@ type InputState struct {
 	PanSpeed   float64
 	ZoomSpeed  float64
 
-	dragging  bool
-	lastMouse vec.Vec2
+	dragging     bool
+	lastMouse    vec.Vec2
+	prevLeftDown bool
 }
 
 // NewInputState creates an InputState from the requested mode ("auto", "mouse", "trackpad").
@@ -53,12 +54,18 @@ func (in *InputState) ToggleMode() {
 	in.Configured = in.Active
 }
 
-// FrameActions summarizes camera and click interactions from the current frame.
+// FrameActions summarizes camera and click/drag interactions from the current frame.
 type FrameActions struct {
-	OrderClick bool
-	SelectClick bool
-	MouseFBX   float64
-	MouseFBY   float64
+	OrderClick   bool
+	SelectClick  bool
+	LeftDown     bool
+	LeftReleased bool
+	MouseFBX     float64
+	MouseFBY     float64
+	MouseScreenX float32
+	MouseScreenY float32
+	ClickStartX  float32 // exact press coordinates (populated when SelectClick is true)
+	ClickStartY  float32
 }
 
 // Update processes keyboard, mouse, and trackpad input to move/zoom the camera
@@ -85,18 +92,18 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 	nx := vec.Clamp(fbX/math.Max(1, fbW), 0, 1)
 	ny := vec.Clamp(fbY/math.Max(1, fbH), 0, 1)
 
-	// 1. Keyboard panning (WASD + arrow keys)
+	// 1. Keyboard panning (Arrow keys; A/S/H are dedicated to unit orders)
 	var panX, panY float64
-	if rl.IsKeyDown(rl.KeyW) || rl.IsKeyDown(rl.KeyUp) {
+	if rl.IsKeyDown(rl.KeyUp) {
 		panY -= 1
 	}
-	if rl.IsKeyDown(rl.KeyS) || rl.IsKeyDown(rl.KeyDown) {
+	if rl.IsKeyDown(rl.KeyDown) {
 		panY += 1
 	}
-	if rl.IsKeyDown(rl.KeyA) || rl.IsKeyDown(rl.KeyLeft) {
+	if rl.IsKeyDown(rl.KeyLeft) {
 		panX -= 1
 	}
-	if rl.IsKeyDown(rl.KeyD) || rl.IsKeyDown(rl.KeyRight) {
+	if rl.IsKeyDown(rl.KeyRight) {
 		panX += 1
 	}
 
@@ -139,12 +146,24 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 
 	altDown := rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt)
 	ctrlDown := rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl)
+	ev := drainTrackpadEvents()
+	tapAlt := altDown || ev.leftDownAlt
+	tapCtrl := ctrlDown || ev.leftDownCtrl
+
+	rawLeftDown := rl.IsMouseButtonDown(rl.MouseButtonLeft) && !altDown && !ctrlDown
+	rawLeftPressed := rl.IsMouseButtonPressed(rl.MouseButtonLeft) && !altDown && !ctrlDown
+	rawLeftReleased := rl.IsMouseButtonReleased(rl.MouseButtonLeft)
+	nativeLeftDown := ev.leftDownCount > 0 && !tapAlt && !tapCtrl
+	nativeLeftUp := ev.leftUpCount > 0
+	nativeRightDown := ev.rightDownCount > 0
 
 	if wheel.X != 0 || wheel.Y != 0 {
 		if in.Active == InputTrackpad && !altDown {
-			// Two-finger scroll pans on trackpad
-			panScale := cam.OrthoHeight * 0.08
-			cam.Pan(-float64(wheel.X)*panScale, -float64(wheel.Y)*panScale)
+			// Two-finger scroll pans on trackpad (locked out while left-dragging a selection box)
+			if !rawLeftDown && !in.prevLeftDown && !nativeLeftDown {
+				panScale := cam.OrthoHeight * 0.08
+				cam.Pan(-float64(wheel.X)*panScale, -float64(wheel.Y)*panScale)
+			}
 		} else {
 			// Mouse wheel or Option+scroll zooms around cursor
 			zoomFactor := math.Pow(1.0-in.ZoomSpeed, float64(wheel.Y))
@@ -168,17 +187,63 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 		in.dragging = false
 	}
 
-	// 5. Order / select clicks
+	// 5. Order / select clicks & same-frame macOS trackpad tap-to-click capture
 	var act FrameActions
 	act.MouseFBX = fbX
 	act.MouseFBY = fbY
+	act.MouseScreenX = mouse.X
+	act.MouseScreenY = mouse.Y
+	act.ClickStartX = mouse.X
+	act.ClickStartY = mouse.Y
 
-	if rl.IsMouseButtonPressed(rl.MouseButtonRight) ||
-		(in.Active == InputTrackpad && ctrlDown && rl.IsMouseButtonPressed(rl.MouseButtonLeft)) {
+	nativeCtrlLeft := in.Active == InputTrackpad && ev.leftDownCount > 0 && tapCtrl && !tapAlt
+	if rl.IsMouseButtonPressed(rl.MouseButtonRight) || nativeRightDown ||
+		(in.Active == InputTrackpad && ctrlDown && rl.IsMouseButtonPressed(rl.MouseButtonLeft)) || nativeCtrlLeft {
 		act.OrderClick = true
-	} else if rl.IsMouseButtonPressed(rl.MouseButtonLeft) && !altDown && !ctrlDown {
-		act.SelectClick = true
+		if nativeRightDown {
+			act.MouseScreenX = ev.rightDownX
+			act.MouseScreenY = ev.rightDownY
+			act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.rightDownX), float64(ev.rightDownY), float64(dpi.X), float64(dpi.Y))
+		} else if nativeCtrlLeft {
+			act.MouseScreenX = ev.leftDownX
+			act.MouseScreenY = ev.leftDownY
+			act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftDownX), float64(ev.leftDownY), float64(dpi.X), float64(dpi.Y))
+		}
+	} else if !altDown && !ctrlDown {
+		// Fire SelectClick on raylib press, native Cocoa press (catches same-frame trackpad tap-to-click
+		// where GLFW PRESS+RELEASE arrive in one poll and overwrite currentButtonState back to 0!),
+		// or a fresh !prevLeftDown -> rawLeftDown edge.
+		if rawLeftPressed || nativeLeftDown || (rawLeftDown && !in.prevLeftDown) {
+			act.SelectClick = true
+			if nativeLeftDown {
+				act.ClickStartX = ev.leftDownX
+				act.ClickStartY = ev.leftDownY
+				// For same-frame tap (Down + Up in one frame), use exact tap position for picking
+				if nativeLeftUp && !rawLeftDown && ev.leftDragCount == 0 {
+					act.MouseScreenX = ev.leftDownX
+					act.MouseScreenY = ev.leftDownY
+					act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftDownX), float64(ev.leftDownY), float64(dpi.X), float64(dpi.Y))
+				}
+			}
+		}
+		if ev.leftDragCount > 0 && rawLeftDown {
+			act.MouseScreenX = ev.leftDragX
+			act.MouseScreenY = ev.leftDragY
+			act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftDragX), float64(ev.leftDragY), float64(dpi.X), float64(dpi.Y))
+		}
+		act.LeftDown = rawLeftDown || (ev.leftDragCount > 0 && !nativeLeftUp)
+		if rawLeftReleased || (nativeLeftUp && !rawLeftDown) || (!act.LeftDown && in.prevLeftDown) {
+			act.LeftReleased = true
+			if nativeLeftUp {
+				act.MouseScreenX = ev.leftUpX
+				act.MouseScreenY = ev.leftUpY
+				act.MouseFBX, act.MouseFBY = ScreenToFramebuffer(float64(ev.leftUpX), float64(ev.leftUpY), float64(dpi.X), float64(dpi.Y))
+			}
+		}
+	} else if in.prevLeftDown {
+		act.LeftReleased = true
 	}
+	in.prevLeftDown = act.LeftDown
 	return act
 }
 

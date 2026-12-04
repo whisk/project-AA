@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/whisk/project-aa/data"
+	"github.com/whisk/project-aa/sim/path"
 	"github.com/whisk/project-aa/sim/phys"
 	"github.com/whisk/project-aa/sim/phys/box2d"
 	"github.com/whisk/project-aa/sim/terrain"
@@ -87,24 +88,39 @@ type Unit struct {
 	prevGroundRoll  float64
 	hasPrevGround   bool
 
-	// Simple direct-drive waypoint (used by Milestone 2 sandbox right-click move & S hard-brake)
-	hasMoveGoal bool
-	moveGoal    vec.Vec2
+	// Active order, Shift-queued follow-up orders, HPA* path waypoints, and stuck/repath tracking
+	order          Order
+	orderQueue     []Order
+	waypoints      []vec.Vec2
+	segStart       vec.Vec2
+	pathPending    bool
+	repathForced   bool
+	inFormation    bool
+	stuckTicks     int
+	waitTicks      int
+	repathCooldown int
+	progressPos    vec.Vec2
+	lastPathTick   int64
 }
 
 // World owns the authoritative headless simulation state, running deterministically at TickRate (30 Hz).
 type World struct {
 	tick   int64
 	rng    uint64
-	ter    *terrain.Terrain
-	gd     *data.GameData
-	phys   *phys.World
-	owners []int
+	ter        *terrain.Terrain
+	gd         *data.GameData
+	phys       *phys.World
+	nav        *terrain.NavGrid
+	pathfinder path.Pathfinder
+	owners     []int
 
 	units      map[uint32]*Unit
 	bodyToUnit map[phys.BodyID]uint32
 	order      []uint32 // strictly ascending UnitID order; never iterate Go maps in sim logic
 	nextUnitID uint32
+
+	pendingGroups  map[uint32]*pendingGroupPath
+	nextGroupReqID uint32
 
 	pendingCmds []Command
 	blasts      []BlastEvent
@@ -136,6 +152,7 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 		nextUnitID: 1,
 	}
 	w.spawnMapObstacles()
+	w.initNavigation()
 	return w
 }
 
@@ -174,6 +191,14 @@ func (w *World) Units() []UnitSnapshot {
 	out := make([]UnitSnapshot, 0, len(w.order))
 	for _, id := range w.order {
 		u := w.units[id]
+		var wps []vec.Vec2
+		if len(u.waypoints) > 0 {
+			wps = append([]vec.Vec2(nil), u.waypoints...)
+		}
+		var oq []Order
+		if len(u.orderQueue) > 0 {
+			oq = append([]Order(nil), u.orderQueue...)
+		}
 		out = append(out, UnitSnapshot{
 			ID:              u.ID,
 			Kind:            u.Kind,
@@ -213,6 +238,9 @@ func (w *World) Units() []UnitSnapshot {
 			Sinking:         u.Sinking,
 			SinkProgress:    vec.Clamp(u.SinkTimer/sinkMax, 0, 1),
 			WaterDepth:      u.WaterDepth,
+			Order:           u.order,
+			Waypoints:       wps,
+			OrderQueue:      oq,
 		})
 	}
 	return out
@@ -439,27 +467,8 @@ func (w *World) Step() {
 		w.onTickHook(w)
 	}
 
-	// 3b. Simple direct-drive steering for sandbox move orders
-	for _, id := range w.order {
-		u := w.units[id]
-		if !u.Kind.IsVehicle() || !u.hasMoveGoal {
-			continue
-		}
-		toGoal := u.moveGoal.Sub(u.Pos)
-		dist := toGoal.Len()
-		stopR := math.Max(2.2, u.Radius*1.35)
-		if dist <= stopR {
-			u.hasMoveGoal = false
-			w.phys.ClearDrive(u.BodyID)
-			continue
-		}
-		uDef := w.gd.Units.Units[u.TypeKey]
-		spd := uDef.Speed
-		if dist < stopR*2.5 {
-			spd *= vec.Clamp(dist/(stopR*2.5), 0.35, 1.0)
-		}
-		w.phys.SetDrive(u.BodyID, spd, toGoal.Angle())
-	}
+	// 3b. Budgeted HPA* pathfinding and physics steering for ordered vehicles
+	w.stepPathfindingAndSteering()
 
 	// 4. Advance hybrid 2D+vertical physics
 	w.phys.StepTick()
@@ -632,24 +641,28 @@ func (w *World) applyContactDamage() {
 		if uA.Kind.IsAlive() && uB.Kind.IsAlive() && uA.Team == uB.Team {
 			continue
 		}
-		// Only living vehicles or heavy rolling/falling boulders deal crushing damage on impact
+		// Only living vehicles or genuinely fast-moving/falling boulders deal crushing damage on impact.
+		// Stationary or gently-nudged boulders must NOT crush tanks that merely bump into them.
 		if !uA.Kind.IsAlive() && !uB.Kind.IsAlive() {
 			continue
 		}
-		if (uA.Kind.IsAlive() || uA.PartKind == PartBoulder) && uA.Mass >= uB.Mass*overrunRatio {
+		aCrusher := uA.Kind.IsAlive() || (uA.PartKind == PartBoulder && (uA.Airborne || uA.Vel.Len() >= 4.5))
+		bCrusher := uB.Kind.IsAlive() || (uB.PartKind == PartBoulder && (uB.Airborne || uB.Vel.Len() >= 4.5))
+
+		if aCrusher && uA.Mass >= uB.Mass*overrunRatio {
 			uB.HP -= (ce.RelativeSpeed - 3.0) * (uA.Mass / math.Max(1, uB.Mass)) * 1.4
-		} else if (uB.Kind.IsAlive() || uB.PartKind == PartBoulder) && uB.Mass >= uA.Mass*overrunRatio {
+		} else if bCrusher && uB.Mass >= uA.Mass*overrunRatio {
 			uA.HP -= (ce.RelativeSpeed - 3.0) * (uB.Mass / math.Max(1, uA.Mass)) * 1.4
-		} else if (uA.PartKind == PartBoulder || uB.PartKind == PartBoulder) && ce.RelativeSpeed > 5.0 {
-			// Heavy boulder rolling/falling onto a vehicle deals impact damage
+		} else if ((uA.PartKind == PartBoulder && aCrusher) || (uB.PartKind == PartBoulder && bCrusher)) && ce.RelativeSpeed > 5.0 {
+			// Fast rolling/falling boulder hitting a vehicle deals impact damage
 			dmg := (ce.RelativeSpeed - 4.5) * 14.0
 			if uA.PartKind == PartBoulder && uB.Kind.IsAlive() {
 				uB.HP -= dmg
 			} else if uB.PartKind == PartBoulder && uA.Kind.IsAlive() {
 				uA.HP -= dmg
 			}
-		} else if ce.RelativeSpeed > 10.0 {
-			base := (ce.RelativeSpeed - 10.0) * 3.0
+		} else if ce.RelativeSpeed > 10.5 {
+			base := (ce.RelativeSpeed - 10.5) * 3.0
 			totalM := math.Max(1, uA.Mass+uB.Mass)
 			uA.HP -= base * (uB.Mass / totalM)
 			uB.HP -= base * (uA.Mass / totalM)
@@ -685,53 +698,8 @@ func (w *World) applyCommands() {
 			w.Explode(cmd.Target, 18.0*scale, 220.0*scale, 0.74, 125.0*scale)
 		case CmdSandboxClear:
 			w.ClearUnits()
-		case CmdMove:
-			var targets []*Unit
-			if len(cmd.UnitIDs) > 0 {
-				for _, uid := range cmd.UnitIDs {
-					if u, ok := w.units[uid]; ok && u.Kind.IsVehicle() {
-						targets = append(targets, u)
-					}
-				}
-			} else {
-				for _, id := range w.order {
-					if u := w.units[id]; u.Kind.IsVehicle() && (cmd.Player < 0 || u.Team == cmd.Player) {
-						targets = append(targets, u)
-					}
-				}
-			}
-			// Spread multi-unit sandbox orders slightly so tanks don't fight over the exact same point
-			cols := int(math.Ceil(math.Sqrt(float64(len(targets)))))
-			if cols < 1 {
-				cols = 1
-			}
-			for i, u := range targets {
-				r := i / cols
-				c := i % cols
-				off := vec.V2(float64(c-cols/2)*5.5, float64(r-cols/2)*5.5)
-				if len(targets) == 1 {
-					off = vec.Vec2{}
-				}
-				u.hasMoveGoal = true
-				u.moveGoal = cmd.Target.Add(off)
-			}
-		case CmdStop, CmdHoldPosition:
-			if len(cmd.UnitIDs) > 0 {
-				for _, uid := range cmd.UnitIDs {
-					if u, ok := w.units[uid]; ok {
-						u.hasMoveGoal = false
-					}
-					w.ClearUnitDrive(uid)
-				}
-			} else {
-				for _, id := range w.order {
-					u := w.units[id]
-					if u.Kind.IsVehicle() && (cmd.Player < 0 || u.Team == cmd.Player) {
-						u.hasMoveGoal = false
-						w.ClearUnitDrive(id)
-					}
-				}
-			}
+		case CmdMove, CmdAttackMove, CmdAttack, CmdStop, CmdHoldPosition:
+			w.issueOrderCommand(cmd)
 		}
 	}
 }
@@ -748,6 +716,9 @@ func (w *World) removeUnit(unitID uint32) {
 		return
 	}
 	delete(w.bodyToUnit, u.BodyID)
+	if w.pathfinder != nil {
+		w.pathfinder.Cancel(unitID)
+	}
 	w.phys.RemoveBody(u.BodyID)
 	delete(w.units, unitID)
 	idx := sort.Search(len(w.order), func(i int) bool { return w.order[i] >= unitID })

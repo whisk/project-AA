@@ -1,0 +1,790 @@
+package client
+
+import (
+	"math"
+	"sort"
+
+	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/client/ui"
+	"github.com/whisk/project-aa/sim"
+	"github.com/whisk/project-aa/sim/terrain"
+	"github.com/whisk/project-aa/vec"
+)
+
+const (
+	boxDragThresholdPx       = 1.0
+	clickFallbackThresholdPx = 10.0
+	doubleClickWindow        = 0.35
+)
+
+type orderFeedback struct {
+	pos   vec.Vec3
+	color rl.Color
+	timer float64
+}
+
+// selectionState manages player unit selection, instant box-drag selection, double-click type selection,
+// control groups (0-9), attack-move targeting mode, and 2D screen-space tactical overlays.
+type selectionState struct {
+	selected map[uint32]bool
+	groups   [10][]uint32
+
+	boxDragging   bool
+	boxStart      rl.Vector2
+	boxCur        rl.Vector2
+	boxStartHover vec.Vec3
+	boxStartOK    bool
+
+	attackMoveArmed bool
+
+	lastClickUnit uint32
+	lastClickTime float64
+
+	lastGroupKey  int
+	lastGroupTime float64
+
+	ping orderFeedback
+}
+
+func newSelectionState() *selectionState {
+	return &selectionState{
+		selected:     make(map[uint32]bool, 32),
+		lastGroupKey: -1,
+	}
+}
+
+func (s *selectionState) clear() {
+	for id := range s.selected {
+		delete(s.selected, id)
+	}
+	s.attackMoveArmed = false
+	s.boxDragging = false
+}
+
+func (s *selectionState) count() int {
+	return len(s.selected)
+}
+
+func (s *selectionState) isSelected(id uint32) bool {
+	return s.selected[id]
+}
+
+func (s *selectionState) selectedIDs() []uint32 {
+	if len(s.selected) == 0 {
+		return nil
+	}
+	out := make([]uint32, 0, len(s.selected))
+	for id := range s.selected {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// prune removes dead, drowned, or vanished units from selection and control groups.
+func (s *selectionState) prune(snaps []sim.UnitSnapshot) {
+	alive := make(map[uint32]bool, len(snaps))
+	for i := range snaps {
+		if snaps[i].Kind.IsSelectable() {
+			alive[snaps[i].ID] = true
+		}
+	}
+	for id := range s.selected {
+		if !alive[id] {
+			delete(s.selected, id)
+		}
+	}
+	for g := range s.groups {
+		if len(s.groups[g]) == 0 {
+			continue
+		}
+		kept := s.groups[g][:0]
+		for _, id := range s.groups[g] {
+			if alive[id] {
+				kept = append(kept, id)
+			}
+		}
+		s.groups[g] = kept
+	}
+	if len(s.selected) == 0 {
+		s.attackMoveArmed = false
+	}
+}
+
+// unitScreenRect computes the projected logical-screen bounding rectangle of a unit.
+func unitScreenRect(u *sim.UnitSnapshot, alpha float64, rlCam rl.Camera3D, cam *Camera, minHalfPx float32) ui.Rect {
+	pos := u.PrevPos.Lerp(u.Pos, alpha)
+	z := vec.Lerp(u.PrevZ, u.Z, alpha)
+	sp := rl.GetWorldToScreen(rl.NewVector3(float32(pos.X), float32(z+0.65), float32(pos.Y)), rlCam)
+
+	screenH := float64(rl.GetScreenHeight())
+	if screenH <= 0 {
+		screenH = 720
+	}
+	pxPerWorld := screenH / math.Max(1.0, cam.OrthoHeight)
+	r := math.Max(1.45, u.Radius*1.16)
+	pitchSin := math.Sin(cam.PitchDeg * math.Pi / 180.0)
+
+	halfW := float32(r * pxPerWorld)
+	halfH := float32(r * pxPerWorld * math.Max(0.75, pitchSin))
+	if halfW < minHalfPx {
+		halfW = minHalfPx
+	}
+	if halfH < minHalfPx {
+		halfH = minHalfPx
+	}
+	return ui.R(sp.X-halfW, sp.Y-halfH, halfW*2, halfH*2)
+}
+
+func rectsOverlap(ax0, ay0, ax1, ay1 float32, b ui.Rect) bool {
+	return ax0 <= b.X+b.W && ax1 >= b.X && ay0 <= b.Y+b.H && ay1 >= b.Y
+}
+
+// handleInput processes RTS selection, instant box-drag, double-click, control groups, and A/S/H/right-click orders.
+func (s *selectionState) handleInput(
+	world *sim.World,
+	snaps []sim.UnitSnapshot,
+	alpha float64,
+	cam *Camera,
+	act FrameActions,
+	hoverPos vec.Vec3,
+	hoverOK bool,
+	sandboxMode bool,
+	playerTeam int,
+	dt float64,
+	escConsumed bool,
+) {
+	if s.ping.timer > 0 {
+		s.ping.timer -= dt
+	}
+
+	now := rl.GetTime()
+	shiftDown := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
+	ctrlOrCmd := rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl) ||
+		rl.IsKeyDown(rl.KeyLeftSuper) || rl.IsKeyDown(rl.KeyRightSuper)
+	altDown := rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt)
+	rlCam := cam.RaylibCamera()
+
+	// 1. Escape cancels attack-move first, then clears selection (unless Help panel already consumed Esc)
+	if !escConsumed && rl.IsKeyPressed(rl.KeyEscape) {
+		if s.attackMoveArmed {
+			s.attackMoveArmed = false
+		} else {
+			s.clear()
+		}
+	}
+
+	// 2. Unit order hotkeys: A (attack-move), S (stop), H (hold position)
+	if len(s.selected) > 0 {
+		if rl.IsKeyPressed(rl.KeyA) {
+			s.attackMoveArmed = !s.attackMoveArmed
+		}
+		if rl.IsKeyPressed(rl.KeyS) {
+			s.attackMoveArmed = false
+			world.Enqueue(sim.Command{
+				Kind:    sim.CmdStop,
+				Player:  -1,
+				UnitIDs: s.selectedIDs(),
+			})
+		}
+		if rl.IsKeyPressed(rl.KeyH) {
+			s.attackMoveArmed = false
+			world.Enqueue(sim.Command{
+				Kind:    sim.CmdHoldPosition,
+				Player:  -1,
+				UnitIDs: s.selectedIDs(),
+			})
+		}
+	}
+
+	// 3. Control groups (0-9): Ctrl/Cmd+digit assigns; digit recalls (Alt+digit in sandbox so 1-4 stay spawn keys)
+	digitKeys := [10]int32{
+		rl.KeyZero, rl.KeyOne, rl.KeyTwo, rl.KeyThree, rl.KeyFour,
+		rl.KeyFive, rl.KeySix, rl.KeySeven, rl.KeyEight, rl.KeyNine,
+	}
+	for g, key := range digitKeys {
+		if !rl.IsKeyPressed(key) {
+			continue
+		}
+		if ctrlOrCmd {
+			ids := s.selectedIDs()
+			if len(ids) > 0 {
+				s.groups[g] = append([]uint32(nil), ids...)
+			}
+			continue
+		}
+		// In sandbox mode, bare 1-4 spawn tanks/boulders; Alt+0-9 (or bare 5-9/0) recall control groups
+		if sandboxMode && !altDown && g >= 1 && g <= 4 {
+			continue
+		}
+		if len(s.groups[g]) == 0 {
+			continue
+		}
+		if !shiftDown {
+			s.clear()
+		}
+		for _, id := range s.groups[g] {
+			s.selected[id] = true
+		}
+		// Double-tap control group key centers camera on group centroid
+		if s.lastGroupKey == g && now-s.lastGroupTime <= doubleClickWindow {
+			if center, ok := groupCentroid(snaps, s.groups[g]); ok {
+				cam.X = center.X
+				cam.Y = center.Y
+				cam.Clamp()
+			}
+			s.lastGroupKey = -1
+		} else {
+			s.lastGroupKey = g
+			s.lastGroupTime = now
+		}
+	}
+
+	// 4. Armed Attack-Move left-click
+	if s.attackMoveArmed {
+		if act.OrderClick {
+			s.attackMoveArmed = false
+			return
+		}
+		if act.SelectClick && hoverOK && len(s.selected) > 0 {
+			world.Enqueue(sim.Command{
+				Kind:    sim.CmdAttackMove,
+				Player:  -1,
+				UnitIDs: s.selectedIDs(),
+				Target:  hoverPos.XY(),
+				Queue:   shiftDown,
+			})
+			s.setPing(hoverPos, rl.NewColor(246, 86, 78, 255))
+			if !shiftDown {
+				s.attackMoveArmed = false
+			}
+			return
+		}
+	}
+
+	// 5. Left-click / instant box-drag selection (trackpad-friendly)
+	if act.SelectClick {
+		s.boxDragging = true
+		s.boxStart = rl.NewVector2(act.ClickStartX, act.ClickStartY)
+		s.boxCur = rl.NewVector2(act.MouseScreenX, act.MouseScreenY)
+		s.boxStartHover = hoverPos
+		s.boxStartOK = hoverOK
+	}
+	if s.boxDragging && act.LeftDown {
+		s.boxCur = rl.NewVector2(act.MouseScreenX, act.MouseScreenY)
+	}
+	if s.boxDragging && (act.LeftReleased || !act.LeftDown) {
+		s.boxDragging = false
+		s.boxCur = rl.NewVector2(act.MouseScreenX, act.MouseScreenY)
+		dragDist := math.Hypot(float64(s.boxCur.X-s.boxStart.X), float64(s.boxCur.Y-s.boxStart.Y))
+		if dragDist >= clickFallbackThresholdPx {
+			s.applyBoxSelect(snaps, alpha, rlCam, cam, shiftDown, playerTeam)
+		} else if dragDist >= boxDragThresholdPx {
+			// Short drag (2..10 px): check box overlap first; if <=1 unit or finger drift on tap, use click-select
+			// (preserving double-click type selection and forgiving slight trackpad drift on single taps).
+			if count := s.countBoxHits(snaps, alpha, rlCam, cam, playerTeam); count > 1 {
+				s.applyBoxSelect(snaps, alpha, rlCam, cam, shiftDown, playerTeam)
+			} else {
+				s.applyClickSelectWithFallback(snaps, alpha, hoverPos, hoverOK, rlCam, cam, shiftDown, now)
+			}
+		} else {
+			s.applyClickSelectWithFallback(snaps, alpha, hoverPos, hoverOK, rlCam, cam, shiftDown, now)
+		}
+	}
+
+	// 6. Right-click order (Move on ground, Attack on enemy unit)
+	if act.OrderClick && hoverOK && len(s.selected) > 0 {
+		selIDs := s.selectedIDs()
+		selTeam := primarySelectionTeam(snaps, s.selected)
+		picked := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, act.MouseScreenX, act.MouseScreenY)
+		if picked != nil && picked.Team >= 0 && selTeam >= 0 && picked.Team != selTeam {
+			world.Enqueue(sim.Command{
+				Kind:         sim.CmdAttack,
+				Player:       -1,
+				UnitIDs:      selIDs,
+				Target:       picked.Pos,
+				TargetUnitID: picked.ID,
+				Queue:        shiftDown,
+			})
+			s.setPing(vec.V3(picked.Pos.X, picked.Pos.Y, picked.Z), rl.NewColor(246, 86, 78, 255))
+		} else {
+			world.Enqueue(sim.Command{
+				Kind:    sim.CmdMove,
+				Player:  -1,
+				UnitIDs: selIDs,
+				Target:  hoverPos.XY(),
+				Queue:   shiftDown,
+			})
+			s.setPing(hoverPos, rl.NewColor(88, 242, 132, 255))
+		}
+	}
+}
+
+func (s *selectionState) setPing(pos vec.Vec3, col rl.Color) {
+	s.ping = orderFeedback{pos: pos, color: col, timer: 0.9}
+}
+
+func (s *selectionState) boxHitLists(
+	snaps []sim.UnitSnapshot,
+	alpha float64,
+	rlCam rl.Camera3D,
+	cam *Camera,
+	playerTeam int,
+) (friendly, anyTeam []uint32) {
+	minX := float32(math.Min(float64(s.boxStart.X), float64(s.boxCur.X)))
+	maxX := float32(math.Max(float64(s.boxStart.X), float64(s.boxCur.X)))
+	minY := float32(math.Min(float64(s.boxStart.Y), float64(s.boxCur.Y)))
+	maxY := float32(math.Max(float64(s.boxStart.Y), float64(s.boxCur.Y)))
+
+	for i := range snaps {
+		u := &snaps[i]
+		if !u.Kind.IsSelectable() {
+			continue
+		}
+		rect := unitScreenRect(u, alpha, rlCam, cam, 6.0)
+		if rectsOverlap(minX, minY, maxX, maxY, rect) {
+			anyTeam = append(anyTeam, u.ID)
+			if u.Team == playerTeam {
+				friendly = append(friendly, u.ID)
+			}
+		}
+	}
+	return friendly, anyTeam
+}
+
+func (s *selectionState) countBoxHits(
+	snaps []sim.UnitSnapshot,
+	alpha float64,
+	rlCam rl.Camera3D,
+	cam *Camera,
+	playerTeam int,
+) int {
+	friendly, anyTeam := s.boxHitLists(snaps, alpha, rlCam, cam, playerTeam)
+	if len(friendly) > 0 {
+		return len(friendly)
+	}
+	return len(anyTeam)
+}
+
+func (s *selectionState) applyBoxSelect(
+	snaps []sim.UnitSnapshot,
+	alpha float64,
+	rlCam rl.Camera3D,
+	cam *Camera,
+	shiftDown bool,
+	playerTeam int,
+) {
+	friendly, anyTeam := s.boxHitLists(snaps, alpha, rlCam, cam, playerTeam)
+	picked := friendly
+	// Prefer player's team when mixed in the box; fall back to opposite-team units when box contains only them
+	if len(picked) == 0 {
+		picked = anyTeam
+	}
+	if !shiftDown {
+		s.clear()
+	}
+	for _, id := range picked {
+		s.selected[id] = true
+	}
+}
+
+func (s *selectionState) applyClickSelectWithFallback(
+	snaps []sim.UnitSnapshot,
+	alpha float64,
+	hoverPos vec.Vec3,
+	hoverOK bool,
+	rlCam rl.Camera3D,
+	cam *Camera,
+	shiftDown bool,
+	now float64,
+) {
+	// Try release point first, then press point (handles slight finger drift during MacBook trackpad tap)
+	picked := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, s.boxCur.X, s.boxCur.Y)
+	if picked == nil {
+		picked = pickUnitAt(snaps, alpha, s.boxStartHover, s.boxStartOK, rlCam, cam, s.boxStart.X, s.boxStart.Y)
+	}
+	if picked == nil {
+		if !shiftDown {
+			s.clear()
+		}
+		s.lastClickUnit = 0
+		return
+	}
+
+	// Double-click selects all visible living units of the same type and team on screen
+	if picked.ID == s.lastClickUnit && now-s.lastClickTime <= doubleClickWindow {
+		sw := float32(rl.GetScreenWidth())
+		sh := float32(rl.GetScreenHeight())
+		if !shiftDown {
+			s.clear()
+		}
+		for i := range snaps {
+			u := &snaps[i]
+			if !u.Kind.IsSelectable() || u.TypeKey != picked.TypeKey || u.Team != picked.Team {
+				continue
+			}
+			pos := u.PrevPos.Lerp(u.Pos, alpha)
+			z := vec.Lerp(u.PrevZ, u.Z, alpha)
+			sp := rl.GetWorldToScreen(rl.NewVector3(float32(pos.X), float32(z+0.65), float32(pos.Y)), rlCam)
+			if sp.X >= 0 && sp.X <= sw && sp.Y >= 0 && sp.Y <= sh {
+				s.selected[u.ID] = true
+			}
+		}
+		s.lastClickUnit = 0
+		return
+	}
+
+	s.lastClickUnit = picked.ID
+	s.lastClickTime = now
+
+	if shiftDown {
+		if s.selected[picked.ID] {
+			delete(s.selected, picked.ID)
+		} else {
+			s.selected[picked.ID] = true
+		}
+		return
+	}
+	s.clear()
+	s.selected[picked.ID] = true
+}
+
+func pickUnitAt(
+	snaps []sim.UnitSnapshot,
+	alpha float64,
+	hoverPos vec.Vec3,
+	hoverOK bool,
+	rlCam rl.Camera3D,
+	cam *Camera,
+	mx, my float32,
+) *sim.UnitSnapshot {
+	var best *sim.UnitSnapshot
+	bestScore := 1e9
+	for i := range snaps {
+		u := &snaps[i]
+		if !u.Kind.IsSelectable() {
+			continue
+		}
+		pos := u.PrevPos.Lerp(u.Pos, alpha)
+		rect := unitScreenRect(u, alpha, rlCam, cam, 11.0)
+		// Generous 5px outer cushion makes single-clicking moving/small tanks crisp on trackpads
+		hitRect := ui.R(rect.X-5, rect.Y-5, rect.W+10, rect.H+10)
+		cx := rect.X + rect.W*0.5
+		cy := rect.Y + rect.H*0.5
+		pxDist := math.Hypot(float64(cx-mx), float64(cy-my))
+
+		worldHit := false
+		worldDist := 1e6
+		if hoverOK {
+			worldDist = pos.Dist(hoverPos.XY())
+			worldR := math.Max(2.4, u.Radius*1.4)
+			worldHit = worldDist <= worldR
+		}
+
+		if hitRect.Contains(mx, my) || worldHit || pxDist <= 22.0 {
+			score := pxDist
+			if worldHit {
+				score = worldDist * 2.0
+			}
+			if score < bestScore {
+				bestScore = score
+				best = u
+			}
+		}
+	}
+	return best
+}
+
+func primarySelectionTeam(snaps []sim.UnitSnapshot, sel map[uint32]bool) int {
+	for i := range snaps {
+		if sel[snaps[i].ID] {
+			return snaps[i].Team
+		}
+	}
+	return -1
+}
+
+func groupCentroid(snaps []sim.UnitSnapshot, ids []uint32) (vec.Vec2, bool) {
+	idSet := make(map[uint32]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	var sum vec.Vec2
+	cnt := 0
+	for i := range snaps {
+		if idSet[snaps[i].ID] {
+			sum = sum.Add(snaps[i].Pos)
+			cnt++
+		}
+	}
+	if cnt == 0 {
+		return vec.Vec2{}, false
+	}
+	return sum.Scale(1.0 / float64(cnt)), true
+}
+
+// drawOverlays2D renders always-on-top 2D screen-space order path traces, queued legs, waypoint
+// markers, tactical corner-bracket selection frames, and click-order pings AFTER EndMode3D so
+// terrain ridges, cliffs, water, and tank hulls never occlude or clip them.
+func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, snaps []sim.UnitSnapshot, alpha float64, cam *Camera) {
+	if len(s.selected) == 0 && s.ping.timer <= 0 {
+		return
+	}
+	rlCam := cam.RaylibCamera()
+	project := func(wx, wy, wz float64) rl.Vector2 {
+		return rl.GetWorldToScreen(rl.NewVector3(float32(wx), float32(wz), float32(wy)), rlCam)
+	}
+
+	// Pass 1: Subtle semi-translucent dashed path & queued order traces starting at each unit's outer bracket border
+	for i := range snaps {
+		u := &snaps[i]
+		if !s.selected[u.ID] {
+			continue
+		}
+		if u.Order.Kind == sim.OrderNone || u.Order.Kind == sim.OrderHoldPosition {
+			continue
+		}
+
+		pos := u.PrevPos.Lerp(u.Pos, alpha)
+		z := vec.Lerp(u.PrevZ, u.Z, alpha)
+		rect := unitScreenRect(u, alpha, rlCam, cam, 9.0)
+
+		lineCol := rl.NewColor(92, 245, 146, 140)
+		if u.Order.Kind == sim.OrderAttackMove || u.Order.Kind == sim.OrderAttackUnit {
+			lineCol = rl.NewColor(250, 96, 86, 155)
+		}
+
+		// Build active leg screen polyline
+		centerPt := project(pos.X, pos.Y, math.Max(z, ter.WaterLevel)+0.45)
+		activePts := make([]rl.Vector2, 0, len(u.Waypoints)+1)
+		activePts = append(activePts, centerPt)
+		if len(u.Waypoints) > 0 {
+			for _, wp := range u.Waypoints {
+				wy := math.Max(ter.HeightAt(wp.X, wp.Y), ter.WaterLevel) + 0.35
+				activePts = append(activePts, project(wp.X, wp.Y, wy))
+			}
+		} else if u.Order.Target.LenSq() > 0 {
+			wy := math.Max(ter.HeightAt(u.Order.Target.X, u.Order.Target.Y), ter.WaterLevel) + 0.35
+			activePts = append(activePts, project(u.Order.Target.X, u.Order.Target.Y, wy))
+		}
+
+		// Trim start of polyline to the unit's outer selection border so lines don't cut through the hull
+		trimmed := clipPolylineStartToRect(activePts, rect, 2.0)
+		if len(trimmed) >= 2 {
+			drawDashedPolyline2D(trimmed, 1.25, 7.0, 5.0, lineCol)
+			drawDiamondMarker2D(trimmed[len(trimmed)-1], 3.5, lineCol)
+		}
+
+		prev := activePts[len(activePts)-1]
+		// Shift-queued follow-up legs: lighter, thinner, wider-spaced dashes
+		for _, q := range u.OrderQueue {
+			qCol := rl.NewColor(126, 232, 172, 102)
+			if q.Kind == sim.OrderAttackMove || q.Kind == sim.OrderAttackUnit {
+				qCol = rl.NewColor(248, 134, 126, 115)
+			}
+			wy := math.Max(ter.HeightAt(q.Target.X, q.Target.Y), ter.WaterLevel) + 0.35
+			cur := project(q.Target.X, q.Target.Y, wy)
+			drawDashedPolyline2D([]rl.Vector2{prev, cur}, 1.05, 5.0, 6.0, qCol)
+			drawDiamondMarker2D(cur, 2.8, qCol)
+			prev = cur
+		}
+	}
+
+	// Pass 2: Tactical 2D corner-bracket selection rectangles
+	for i := range snaps {
+		u := &snaps[i]
+		if !s.selected[u.ID] {
+			continue
+		}
+		rect := unitScreenRect(u, alpha, rlCam, cam, 9.0)
+		accent := ui.TeamAccent(u.Team)
+		leg := float32(vec.Clamp(float64(rect.W)*0.27, 4.5, 13.0))
+		drawCornerBrackets2D(rect, leg, 2.0, accent)
+
+		if u.Order.Kind == sim.OrderHoldPosition {
+			inner := rect.Inset(3.5)
+			if inner.W > 6 && inner.H > 6 {
+				innerLeg := float32(vec.Clamp(float64(inner.W)*0.22, 3.0, 8.0))
+				drawCornerBrackets2D(inner, innerLeg, 1.5, rl.NewColor(250, 206, 86, 235))
+			}
+		}
+	}
+
+	// Pass 3: Always-on-top expanding click-order feedback ping
+	if s.ping.timer > 0 {
+		t := 1.0 - s.ping.timer/0.9
+		screenH := float64(rl.GetScreenHeight())
+		if screenH <= 0 {
+			screenH = 720
+		}
+		pxPerWorld := screenH / math.Max(1.0, cam.OrthoHeight)
+		r := float32(math.Max(6.0, (1.0+t*3.2)*pxPerWorld))
+		a := uint8(vec.Clamp(1.0-t, 0, 1) * 235)
+		py := math.Max(s.ping.pos.Z, ter.WaterLevel) + 0.25
+		sp := project(s.ping.pos.X, s.ping.pos.Y, py)
+		shadow := rl.NewColor(8, 12, 16, uint8(float64(a)*0.65))
+		col := rl.NewColor(s.ping.color.R, s.ping.color.G, s.ping.color.B, a)
+		rl.DrawRing(sp, r-1.2, r+1.6, 0, 360, 28, shadow)
+		rl.DrawRing(sp, r-0.5, r+1.0, 0, 360, 28, col)
+		// Crisp inner crosshair ticks
+		tick := float32(4.0)
+		rl.DrawLineEx(rl.NewVector2(sp.X-tick, sp.Y), rl.NewVector2(sp.X+tick, sp.Y), 1.5, col)
+		rl.DrawLineEx(rl.NewVector2(sp.X, sp.Y-tick), rl.NewVector2(sp.X, sp.Y+tick), 1.5, col)
+	}
+}
+
+// clipPolylineStartToRect trims the beginning of a screen-space polyline to the outer edge
+// of the unit's selection rectangle (plus padPx) so path traces begin at the unit border rather
+// than cutting across the unit hull.
+func clipPolylineStartToRect(pts []rl.Vector2, r ui.Rect, padPx float32) []rl.Vector2 {
+	if len(pts) < 2 {
+		return pts
+	}
+	cx := r.X + r.W*0.5
+	cy := r.Y + r.H*0.5
+	halfW := float64(r.W*0.5 + padPx)
+	halfH := float64(r.H*0.5 + padPx)
+
+	// Walk segments until we exit the padded unit box
+	for i := 0; i < len(pts)-1; i++ {
+		a, b := pts[i], pts[i+1]
+		dx := float64(b.X - a.X)
+		dy := float64(b.Y - a.Y)
+		segLen := math.Hypot(dx, dy)
+		if segLen < 1e-3 {
+			continue
+		}
+		// Check if b is still inside the padded box
+		if math.Abs(float64(b.X-cx)) <= halfW && math.Abs(float64(b.Y-cy)) <= halfH {
+			continue
+		}
+		// Compute exact ray-box exit point from a -> b (works whether a is at center or offset)
+		var tMin, tMax float64 = 0.0, 1.0
+		if math.Abs(dx) > 1e-6 {
+			tx0 := (float64(cx) - halfW - float64(a.X)) / dx
+			tx1 := (float64(cx) + halfW - float64(a.X)) / dx
+			if tx0 > tx1 {
+				tx0, tx1 = tx1, tx0
+			}
+			if tx0 > tMin {
+				tMin = tx0
+			}
+			if tx1 < tMax {
+				tMax = tx1
+			}
+		}
+		if math.Abs(dy) > 1e-6 {
+			ty0 := (float64(cy) - halfH - float64(a.Y)) / dy
+			ty1 := (float64(cy) + halfH - float64(a.Y)) / dy
+			if ty0 > ty1 {
+				ty0, ty1 = ty1, ty0
+			}
+			if ty0 > tMin {
+				tMin = ty0
+			}
+			if ty1 < tMax {
+				tMax = ty1
+			}
+		}
+		tExit := vec.Clamp(tMax, 0.0, 1.0)
+		startPt := rl.NewVector2(a.X+float32(dx*tExit), a.Y+float32(dy*tExit))
+		out := make([]rl.Vector2, 0, len(pts)-i)
+		out = append(out, startPt)
+		out = append(out, pts[i+1:]...)
+		return out
+	}
+	return nil
+}
+
+// drawDashedPolyline2D renders a continuous-phase semi-translucent dashed 2D polyline with a subtle contrast backing.
+func drawDashedPolyline2D(pts []rl.Vector2, thick, dashLen, gapLen float32, col rl.Color) {
+	if len(pts) < 2 {
+		return
+	}
+	period := float64(dashLen + gapLen)
+	dash := float64(dashLen)
+	shadow := rl.NewColor(8, 12, 16, uint8(float64(col.A)*0.30))
+
+	distSoFar := 0.0
+	for i := 0; i < len(pts)-1; i++ {
+		a, b := pts[i], pts[i+1]
+		dx := float64(b.X - a.X)
+		dy := float64(b.Y - a.Y)
+		segLen := math.Hypot(dx, dy)
+		if segLen < 0.5 {
+			continue
+		}
+		ux, uy := dx/segLen, dy/segLen
+
+		pos := 0.0
+		for pos < segLen {
+			phase := math.Mod(distSoFar+pos, period)
+			if phase < dash {
+				run := math.Min(dash-phase, segLen-pos)
+				if run >= 0.8 {
+					p0 := rl.NewVector2(a.X+float32(ux*pos), a.Y+float32(uy*pos))
+					p1 := rl.NewVector2(a.X+float32(ux*(pos+run)), a.Y+float32(uy*(pos+run)))
+					rl.DrawLineEx(p0, p1, thick+1.0, shadow)
+					rl.DrawLineEx(p0, p1, thick, col)
+				}
+				pos += run
+			} else {
+				pos += period - phase
+			}
+		}
+		distSoFar += segLen
+	}
+}
+
+func drawDiamondMarker2D(c rl.Vector2, r float32, col rl.Color) {
+	top := rl.NewVector2(c.X, c.Y-r)
+	right := rl.NewVector2(c.X+r, c.Y)
+	bot := rl.NewVector2(c.X, c.Y+r)
+	left := rl.NewVector2(c.X-r, c.Y)
+	shadow := rl.NewColor(8, 12, 16, uint8(float64(col.A)*0.32))
+	drawEdge := func(p0, p1 rl.Vector2) {
+		rl.DrawLineEx(p0, p1, 2.0, shadow)
+		rl.DrawLineEx(p0, p1, 1.2, col)
+	}
+	drawEdge(top, right)
+	drawEdge(right, bot)
+	drawEdge(bot, left)
+	drawEdge(left, top)
+}
+
+func drawCornerBrackets2D(r ui.Rect, leg, thick float32, col rl.Color) {
+	x0, y0 := r.X, r.Y
+	x1, y1 := r.X+r.W, r.Y+r.H
+	bg := rl.NewColor(8, 12, 16, 175)
+
+	drawPair := func(a, b, c rl.Vector2) {
+		rl.DrawLineEx(a, b, thick+1.6, bg)
+		rl.DrawLineEx(b, c, thick+1.6, bg)
+		rl.DrawLineEx(a, b, thick, col)
+		rl.DrawLineEx(b, c, thick, col)
+	}
+	// Top-left
+	drawPair(rl.NewVector2(x0, y0+leg), rl.NewVector2(x0, y0), rl.NewVector2(x0+leg, y0))
+	// Top-right
+	drawPair(rl.NewVector2(x1-leg, y0), rl.NewVector2(x1, y0), rl.NewVector2(x1, y0+leg))
+	// Bottom-right
+	drawPair(rl.NewVector2(x1, y1-leg), rl.NewVector2(x1, y1), rl.NewVector2(x1-leg, y1))
+	// Bottom-left
+	drawPair(rl.NewVector2(x0+leg, y1), rl.NewVector2(x0, y1), rl.NewVector2(x0, y1-leg))
+}
+
+// drawBoxSelect2D renders the translucent green screen-space selection box immediately on drag.
+func (s *selectionState) drawBoxSelect2D() {
+	if !s.boxDragging {
+		return
+	}
+	x0 := float32(math.Min(float64(s.boxStart.X), float64(s.boxCur.X)))
+	y0 := float32(math.Min(float64(s.boxStart.Y), float64(s.boxCur.Y)))
+	w := float32(math.Abs(float64(s.boxCur.X - s.boxStart.X)))
+	h := float32(math.Abs(float64(s.boxCur.Y - s.boxStart.Y)))
+	if w < boxDragThresholdPx && h < boxDragThresholdPx {
+		return
+	}
+	rl.DrawRectangle(int32(x0), int32(y0), int32(w), int32(h), rl.NewColor(80, 225, 128, 42))
+	rl.DrawRectangleLines(int32(x0), int32(y0), int32(w), int32(h), rl.NewColor(102, 245, 148, 225))
+}

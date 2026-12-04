@@ -634,7 +634,14 @@ func (w *World) stepSub(dt float64) {
 				if maxAcc <= 0 {
 					maxAcc = 18.0
 				}
-				accCmd := vec.Clamp((targetSpeed-curFwd)*5.2, -maxAcc, maxAcc) * fric
+				uphillComp := 0.0
+				if slope > 0.02 && b.DriveSpeed > 0.1 {
+					denom := math.Sqrt(1.0 + slope*slope)
+					if ug := (grav * 0.50 / denom) * grad.Dot(fwd); ug > 0 {
+						uphillComp = ug * 0.95
+					}
+				}
+				accCmd := vec.Clamp((targetSpeed-curFwd)*5.2+uphillComp, -maxAcc, maxAcc+uphillComp*0.6) * fric
 				latGrip := vec.Clamp(-curLat*6.5*fric, -maxAcc, maxAcc)
 				driveForce := fwd.Scale(b.Spec.Mass * accCmd).Add(lat.Scale(b.Spec.Mass * latGrip))
 				w.backend.ApplyForce(id, driveForce)
@@ -745,8 +752,17 @@ func (w *World) stepSub(dt float64) {
 			if maxAcc <= 0 {
 				maxAcc = 18.0
 			}
+			// Low-gear grade compensation: tracked/wheeled drive trains apply extra torque to climb
+			// passable slopes (including mud & rubble) without stalling/sliding backward under gravity.
+			uphillComp := 0.0
+			if slope > 0.02 && b.DriveSpeed > 0.1 {
+				denom := math.Sqrt(1.0 + slope*slope)
+				if ug := (grav / denom) * grad.Dot(fwd); ug > 0 {
+					uphillComp = ug * 0.95
+				}
+			}
 			// Traction-limited longitudinal force
-			accCmd := vec.Clamp((targetSpeed-curFwd)*5.5, -maxAcc, maxAcc) * fric
+			accCmd := vec.Clamp((targetSpeed-curFwd)*5.5+uphillComp, -maxAcc, maxAcc+uphillComp*0.6) * fric
 			// Lateral track/tire grip resists sideways skidding (scaled by surface friction!)
 			latGrip := vec.Clamp(-curLat*7.5*fric, -maxAcc*1.2, maxAcc*1.2)
 

@@ -42,7 +42,7 @@ This is a single-player game first. Multiplayer is a distant maybe, and if it co
 - **Modular by design.** Every subsystem is its own package with a small interface, and the pieces that are likely to change sit behind interfaces with swappable implementations (see Modularity).
 - **The sim is headless and deterministic on one machine.** Package `sim` must not import raylib. It uses `float64` and a small vector package (a physics backend behind `sim/phys/<backend>` may use `float32` internally if deterministic). Determinism means the same binary on the same machine, given the same seed and commands, produces the same result bit for bit. Cross-machine determinism is not required. Rules: an own seeded RNG; never iterate over Go maps in logic; process entities and collision pairs in stable ID order; no goroutines inside a sim step; no wall-clock time anywhere in the sim.
 - **Worlds are cheap to build and clone.** `World.Clone()` deep-copies the dynamic state and shares immutable data (terrain, unit definitions) by pointer. Physics backends can't snapshot themselves, so cloning rebuilds the backend world from our own body state (shapes, positions, angles, velocities). A clone doesn't carry cached contacts, so its future can differ slightly from the original's. That's fine for lookahead; replays always run from the start. `NewRegionWorld(terrain, bodies, center, radius)` builds a small world from a given list of bodies. The AI's combat lookahead builds these from its belief state.
-- **Gameplay physics vs cosmetic physics.** Anything that can change the outcome (unit bodies, wrecks, projectiles, blasts) lives in `sim`. Small debris, flying turrets, sparks, smoke, dust, track marks and camera shake live in `client`, are not deterministic, and never feed back into `sim`.
+- **Gameplay physics vs cosmetic effects.** Anything that has a physical body or progressive breakup (unit bodies, 3-tier modular wrecks/turrets/chunks/fading shards, rocks, boulders, projectiles, blasts) lives deterministically in `sim`. Purely visual effects (sparks, smoke, dust, track marks, water ripples, camera shake) live in `client`, are not deterministic, and never feed back into `sim`.
 - **Commands are the only way to change the world.** Player input and the AI both produce `Command` values (`{Tick, Player, Kind, UnitIDs, Target, Arg}`), applied at the start of a tick. This is the seam for replays, the AI's action cap, and any future networking.
 - **Fixed tick:** the sim runs at 30 ticks/s with 2 physics substeps per tick. Rendering runs at 60+ fps and interpolates between the last two ticks.
 - **Data-driven:** unit, weapon, physics, economy and AI numbers live in JSON under `data/files/` (embedded by package `data`). Balancing and AI tuning never need a code change.
@@ -100,20 +100,20 @@ data/files/         units.json, weapons.json, surfaces.json, obstacles.json, phy
   - **cliff:** above `maxSlope`, impassable when driving up; you can still fall or be pushed off
 - **Surface layer:** a grid of surface types at 2-unit cells: ground (the biome's base), road, mud, sand, snow, rock (bare stone on steep ground), rubble, water and lava.
 - **Biomes** (temperate, desert, arctic, volcanic, Z-style) set the palette, the base surface, and which surfaces and obstacles the generator uses.
-- **Surfaces** are defined in `data/files/surfaces.json`. Each one has a speed multiplier per size class, ground friction (low friction means longer slides after pushes and blasts), damage per second, a passability flag, and render colours. Starting values:
-  - **Road:** x1.3 speed for all classes.
+- **Surfaces** are defined in `data/files/surfaces.json`. Each one has a speed multiplier per size class, ground friction (low friction means longer slides after pushes and blasts), surface roughness (driving chassis suspension bobbing), damage per second, a passability flag, and render colours. Starting values:
+  - **Road:** x1.3 speed for all classes, smooth (`roughness` 0.08).
   - **Mud:** x0.6 for S/M, x0.5 for L/XL.
   - **Sand:** x0.75. Wheeled units suffer more (x0.6).
   - **Snow:** x0.8, and friction 0.5 of normal, so knocked-back units slide further.
-  - **Rubble:** x0.7, left behind by destroyed ruins and walls.
-  - **Water:** impassable to all land units. Units pushed in sink and are destroyed after 3 s. Shells splash.
+  - **Rubble:** x0.7, high roughness (1.0), left behind by destroyed ruins and walls.
+  - **Water:** depth-based (`WaterLevel - bedHeight` vs each unit's `wadeDepth` in `units.json`). Units can wade across shallow water/fords (`depth <= wadeDepth`) with hydrodynamic drag; over-depth water floods the engine over ~3 s, stalling the unit into an intact submerged wreck resting on the riverbed. Plunging into water cushions fall speed, and water blasts throw up spray plumes with damped impulse.
   - **Lava:** impassable for pathfinding. A body that ends up in it (pushed, blasted, falling off a bridge) takes 300 HP/s, and no wreck is left. Lava glows.
 - **Bridges:** each bridge is a chain of segments, every segment a static body with HP.
   - A destroyed segment drops: the cells under it become the water, lava or gap below, and bodies on it fall (physics).
   - Engineers rebuild a segment, drawing flow (cost per segment in `economy.json`).
   - Bridge width decides which size classes can cross: narrow (5.5 units, S/M only) and wide (14 units, all classes up to XL), enforced both physically and as an explicit size-class filter on bridge cells.
 - **Occluder raster:** a grid at 2-unit cells storing solid occluder height (terrain height plus rock formations, ruins and walls) separately from tree-canopy height (`+6` to `+14` units). Line-of-sight checks (fog, targeting) march over this raster: solid occluders block rays immediately, while canopy cells accumulate forest traversal distance so units inside or at a forest edge can see out without treating adjacent trees as solid walls. Updated locally when an obstacle is destroyed or a tree falls.
-- **Passability:** for pathfinding, a navigation grid at 2-unit cells with a **clearance map**: for each cell, the distance from the cell centre to the boundary of the nearest impassable cell or obstacle (cliff slope, water, lava, static obstacles, destroyed bridge segments), rather than centre-to-centre distance. A size class can use a cell only if the clearance is at least its radius. Trees count as passable for L/XL (they crush them) and as a high-cost blocker for S/M. The grid also maintains **connected-component IDs per size class** so unreachable goals fail or snap to the nearest reachable cell in `O(1)`, and pathfinding uses a **deterministic FIFO per-tick search budget** (ordered by unit ID) so burst repathing on 1024x1024–2048x2048 maps stays within the tick budget. Clearance and components are rebuilt locally when the terrain changes (a bridge falls or is rebuilt, trees are flattened, an obstacle is destroyed, a building appears), and affected units repath.
+- **Passability:** for pathfinding, a navigation grid at 2-unit cells with a **clearance map**: for each cell, the distance from the cell centre to the boundary of the nearest impassable cell or obstacle (cliff slope, water deeper than the class `wadeDepth`, lava, static obstacles, destroyed bridge segments), rather than centre-to-centre distance. A size class can use a cell only if the clearance is at least its radius. Trees count as passable for L/XL (they crush them) and as a high-cost blocker for S/M. The grid also maintains **connected-component IDs per size class** so unreachable goals fail or snap to the nearest reachable cell in `O(1)`, and pathfinding uses a **deterministic FIFO per-tick search budget** (ordered by request ID) so burst repathing on 1024x1024–2048x2048 maps stays within the tick budget. Clearance and components are rebuilt locally when the terrain changes (a bridge falls or is rebuilt, trees are flattened, an obstacle is destroyed, a building appears), and affected units repath.
 - **Rendering, and how height reads from straight above.** Vertical cliff faces are invisible from directly overhead, so height has to come from other cues:
   - **Height bands:** subtle colour bands every N units of height (like contour bands), plus thin contour lines at a configurable interval.
   - **Hillshading:** a low directional light from the north-west lights up slopes and hills.
@@ -126,8 +126,8 @@ data/files/         units.json, weapons.json, surfaces.json, obstacles.json, phy
  
 Obstacles are map objects with a type, position, rotation, scale and shape (convex polygons, or a few convex pieces for complex shapes). Each one is a body in the physics backend, plus a height used for shells and line of sight. Types are defined in `data/files/obstacles.json`.
  
-- **Rock formations:** large static outcrops of any size, from a 3-unit rock to a 40-unit ridge. They block movement, direct-fire shells and vision. Indestructible.
-- **Boulders:** loose heavy rocks (mass 40-200) that are dynamic bodies. L/XL tanks can shove them, blasts roll and push them, and they can block a ramp or be pushed off a cliff onto units below. Indestructible.
+- **Rock formations:** large static outcrops (`Scale > 2.4`), from a 3-unit rock to a 40-unit ridge. They block movement, direct-fire shells and vision, have high HP, and shatter under heavy blasts into dynamic boulders and fading stone gravel.
+- **Boulders:** loose heavy rocks (mass 40-200) that are dynamic bodies with rolling resistance. L/XL tanks (and M tanks slowly) can shove them, blasts roll and push them, they can block a ramp or roll off a cliff onto units below (dealing impact damage), and heavy blasts fracture them into medium stone chunks and gravel shards.
 - **Ruins and buildings:** static polygons with HP. They block movement, shells and vision. When destroyed they collapse: the body is removed, the area becomes rubble surface, and cosmetic debris flies. They give cover to units behind them.
 - **Walls and fences:** chains of short static segments with HP.
   - **Fences** are low: shells and vision pass over them, and L/XL tanks crush them on contact.
@@ -180,7 +180,7 @@ Write up the results in `DESIGN-NOTES.md`, recommend one, and wait for the user'
  
 **Map edges** are solid walls for bodies. Projectiles that leave the map are removed.
  
-**Wrecks.** When a unit dies, its hull becomes a wreck body: same radius, 80% of the mass, high friction, no drive. An XL wreck is a serious obstacle. Wrecks can be pushed, block movement and shells, and take damage. They disappear when their HP hits 0 or after 90 s. The turret pops off as cosmetic debris in the client.
+**Wrecks & progressive breakup.** Vehicles have 5 modular parts (hull, left/right tracks, turret, gun) and damped spring suspension (`units.json`). When a unit dies, it breaks progressively across 3 tiers in `sim`: Tier 1 leaves a persistent wreck hull (`80%` mass, high friction) while popping off the turret/track as physical debris; Tier 2 shatters wrecks/parts into medium chunks; Tier 3 breaks medium chunks into small non-blocking scrap shards that gradually shrink and disappear. Wrecks can be pushed, block movement (S/M detour around them; L/XL push through) and shells, and take blast/impact damage.
  
 ## Units and buildings (starting numbers, tunable)
  
@@ -261,17 +261,17 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
  
 ## Client
  
-- **Camera:** orthographic, straight down, north-up, no rotation. WASD/arrows and edge scrolling pan, and zoom changes the ortho size (see the input bullet below for mouse and trackpad). The pitch is a config value (default 90 degrees). If cliffs read poorly, try 75-80 degrees, but straight down is the target.
-- **Picking:** at 90 degrees, the ground point is just the unprojected mouse position. For any other pitch, march the mouse ray against the heightmap. Units are picked by their footprint circle. Box selection works in screen space.
-- **Selection and orders:** left-click, box drag, shift adds, double-click selects all visible units of that type. Right-click to move, right-click an enemy to attack, `A` + click to attack-move, `H` to hold position, `S` to stop. Control groups: Cmd/Ctrl+1-9 to assign, 1-9 to select, double-tap to centre the camera on the group. An engineer with a defence button armed shows a placement ghost: valid spots in green, invalid in red. With engineers selected, right-clicking a damaged friendly unit or building repairs it, and right-clicking a destroyed bridge segment rebuilds it. Stance buttons sit in the selection strip.
+- **Camera:** orthographic, straight down, north-up, no rotation. Arrow keys, drag, and edge scrolling pan, and zoom changes the ortho size (see the input bullet below for mouse and trackpad; `A`/`S`/`H` are reserved for unit orders rather than WASD pan). The pitch is a config value (default 90 degrees). If cliffs read poorly, try 75-80 degrees, but straight down is the target.
+- **Picking:** at 90 degrees, the ground point is just the unprojected mouse position. For any other pitch, march the mouse ray against the heightmap. Units are picked and box-selected against their projected screen footprint.
+- **Selection and orders:** left-click, box drag, shift adds, double-click selects all visible units of that type. Right-click to move, right-click an enemy to attack, `A` + click to attack-move, `H` to hold position, `S` to stop. Control groups: Cmd/Ctrl+0-9 to assign, 0-9 to select, double-tap to centre the camera on the group. An engineer with a defence hotkey/action armed shows a placement ghost: valid spots in green, invalid in red. With engineers selected, right-clicking a damaged friendly unit or building repairs it, and right-clicking a destroyed bridge segment rebuilds it.
 - **Pause and speed:** Space toggles an active pause (you can give orders while paused), and `[`/`]` set game speed from 0.5x to 3x.
 - **Mouse and trackpad:** both are supported, selected with `-input mouse|trackpad|auto` and switchable in game with F6. `auto` guesses from scroll events (fractional or horizontal deltas mean a trackpad).
   - **Mouse:** wheel zooms, middle-drag pans, right-click gives orders.
-  - **Trackpad:** two-finger scroll pans, Option+scroll zooms, Option+left-drag pans, and two-finger click or Ctrl+click gives orders.
+  - **Trackpad:** two-finger scroll pans (paused while left-dragging a selection box), Option+scroll zooms, Option+left-drag pans, and two-finger click or Ctrl+click gives orders.
   - `+`/`-` zoom in either mode. GLFW (raylib's backend) doesn't deliver pinch gestures, so pinch-to-zoom isn't required.
-- **Movement:** A* on the passability grid (8 directions, no corner cutting). A group shares one path, with formation offsets. Units steer toward waypoints through the drive force, and repath if they get pushed far off the path.
-- **Rendering:** procedural low-poly meshes with team colours and the same directional light as the terrain. Every unit, wreck, projectile and debris chunk casts a blob shadow onto the ground, offset along the light direction in proportion to its height above the ground. That's what makes airborne tanks and artillery arcs readable from straight above. Selection rings, health bars on damaged units, and capture progress bars on flags.
-- **Cosmetic effects:** on death, the turret flies off and 5-10 hull chunks scatter. These use float physics, bounce on the heightmap, and fade out. Also muzzle flashes, explosion fireballs and smoke, dust from fast-moving tanks, and camera shake near big blasts.
+- **Movement:** HPA* / A* on the 2-unit passability grid (8 directions, no corner cutting, slope/cliff-margin/wreck-aware costs). Cohesive groups share a path per size class with formation offsets. Units steer toward waypoints through the drive force, yield/pass head-on friendly traffic, and repath if blocked or pushed off course.
+- **Rendering:** procedural low-poly GPU meshes with team colours, directional sun lighting, prebaked terrain cliff shadows (`cueTex`), real-time `2048x2048` orthographic directional shadow mapping (`ShadowMap`), and a translucent animated water plane over a real underwater riverbed. Selected units are framed by 2D tactical corner-bracket rectangles, health bars show on damaged/selected units (`Alt` shows all), and flag capture progress shows on flags.
+- **Visual effects:** modular 3D tumbling debris & stone shards, water plunge/blast spray plumes and wave rings, muzzle flashes, explosion fireballs and smoke, dust from fast-moving tanks, and camera shake near big blasts.
 - Window 1280x720 by default, resizable, with optional fullscreen. The HUD and screens are described in the next section.
 ## User interface
  
@@ -292,10 +292,7 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
   - terrain levels, water, lava, roads, sector tint and borders, fog
   - units as dots sized by class, buildings as squares, the camera rectangle, alert pings
   - left-click or drag moves the camera; right-click gives the current selection a move order (attack-move with `A`)
-- **Selection strip** (bottom centre; only while something is selected):
-  - **One unit:** icon, name, size class, HP, stance buttons, weapon range and damage, and the order queue.
-  - **Several units:** icons grouped by type with counts and combined HP bars. Click a group to narrow the selection to it; Shift-click removes it.
-  - **Engineers:** build buttons (gun turret, heavy cannon), repair, rebuild bridge.
+- **No unit selection strip or command-button bar:** To keep the HUD minimal and modern, individual selected units and command buttons are not drawn in a bottom HUD strip; orders and stances use direct mouse/hotkey controls (`?` toggles a clean controls reference card; Engineer build actions in Phase 3 use hotkeys or a compact contextual prompt).
 - **Factory popup:** opens next to a selected factory or HQ, follows it as the camera moves, and is kept on screen.
   - Unit buttons with icon, cost and build time. Locked units are greyed out with a countdown.
   - The queue (max 5) with a progress bar, a repeat toggle, and the flow this factory is drawing right now.
@@ -307,9 +304,9 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
   - `Tab` jumps the camera to the latest alert; pressing it again steps back through older ones.
 - **Help:** `?` shows a controls overlay.
 ### In the world
-- **Selection rings** in team colour. **Health bars** on damaged or selected units; holding Alt shows all of them.
+- **Tactical selection brackets** (2D screen-space corner brackets) in team colour. **Health bars** on damaged or selected units; holding Alt shows all of them.
 - **Range and sight circles** for the selected units: weapon range (solid), minimum range (dashed), sight (faint). They also show while placing a defence. A setting chooses always, selected only, or never.
-- **Order queue:** Shift-click queues move, attack, attack-move, repair, rebuild and build orders. The selected units' queues are drawn as lines with markers. Each click shows a short marker: green for move, red for attack, yellow for engineer jobs.
+- **Order queue:** Shift-click queues move, attack, attack-move, repair, rebuild and build orders. The selected units' active paths and queued legs are drawn in an unoccluded 2D overlay pass over terrain and units, with waypoint and click markers (green for move, red for attack, yellow for engineer jobs).
 - **Context cursors:** move, attack (over an enemy), repair (engineer over a damaged friendly), rebuild (over a destroyed bridge segment), capture (over an abandoned vehicle), and invalid.
 - **Flags:** a capture ring with progress. Hovering a sector shows its name, income, factory and owner.
 - **Tooltips** (after hovering 0.4 s) on every button, unit and building: cost, build time, HP, mass, size class, speed, damage/reload, range, sight, unlock time, and what it's strong and weak against (generated from the counter table in the data files).
@@ -475,7 +472,7 @@ In the client, F1-F4 toggle overlays: the threat map, squad tasks and targets, c
  
 ## Phases
  
-The sections above describe the **full game**. Build it in phases. Each phase ends with a playable game, and you (the user) play it before the next phase starts. In each phase, build only what that phase lists. The architecture decisions (headless deterministic sim, Commands, data-driven numbers, clonable worlds, the sim/client split) apply from day one, so later phases never force a rewrite.
+The sections above describe the **full game**. Build it in phases. Each phase ends with a playable game, and you (the user) play it before the next phase starts. In each phase, build only what that phase lists. Individual phases or milestones may spin off short-term sub-plan files alongside `PLAN.md` (such as `PLAN-M3-FIXES.md`) to scope focused playtest fixes and iterations; stable rule or UX changes from those sub-plans are folded back into `PLAN.md` and `DESIGN-NOTES.md`. The architecture decisions (headless deterministic sim, Commands, data-driven numbers, clonable worlds, the sim/client split) apply from day one, so later phases never force a rewrite.
  
 Hour ranges are rough estimates of the user's hands-on time (prompting, reviewing, playtesting).
  
@@ -484,26 +481,26 @@ Hour ranges are rough estimates of the user's hands-on time (prompting, reviewin
 The smallest version that still feels like this game: territory, flow economy and physics on terrain with height.
  
 **Phase 1 simplifications to the full spec:**
-- **Terrain:** the continuous heightmap and variable map sizes from the start. The sketch format and a first refiner (steps 1-4 and 8-9: levels, warped cliffs, ramps, detail noise, water, markers, sectors, validation). Surfaces: ground, rock and water only. Obstacles: rock formations only.
+- **Terrain:** the continuous heightmap and variable map sizes from the start. The sketch format and a first refiner (steps 1-4 and 8-9: levels, warped cliffs, ramps, detail noise, water, markers, sectors, validation). Surfaces: ground, rock and water (with translucent water plane and depth-based wading/flooding). Obstacles: destructible rock formations and dynamic rolling boulders.
 - **Maps:** a main playable hand-made sketch of 1024 x 1024 units with about 10 sectors (2 home, 4 with factories, 4 plain), mirrored, plus small 128 x 128 / 256 x 256 maps kept only for automated tests and sandbox scenes.
 - **Units:** light, medium and heavy tank only, all unlocked from the start. Gun turret only.
 - **Turrets:** no engineers yet. A "Build turret" button on the top bar puts a placement ghost in any owned sector (outside the flag no-build radius and away from nearby enemies). The turret builds in place from 10% HP up to full HP as flow is invested, firing only once complete, with the same limit of 3 friendly defences per sector.
 - **Targeting:** nearest visible enemy in range with a clear line of fire. No overkill avoidance, no stances.
-- **Group movement:** a shared path with formation offsets, waiting and repathing when blocked. No chokepoint queueing.
+- **Group movement:** a shared path per size-class cohort with formation offsets, waiting, head-on yielding, and repathing when blocked.
 - **No fog of war.** Win by destroying the HQ only.
-- **UI:** top bar (resources, income/demand, efficiency, sectors, clock), selection strip (simple), factory popup, a simple minimap (terrain, sector tint, unit dots, camera rectangle, click to move the camera), win/lose text with a restart key. Mouse and trackpad input from the start.
-- **Basic controls:** move, attack, attack-move, stop, hold position, control groups, active pause, game speed.
+- **UI:** top bar (resources, income/demand, efficiency, sectors, clock), no bottom unit selection strip (`?` toggles controls help), factory popup, a simple minimap (terrain, sector tint, unit dots, camera rectangle, click to move the camera), win/lose text with a restart key. Mouse and trackpad input from the start.
+- **Basic controls:** move, attack, attack-move, stop, hold position, Shift-queued orders, control groups, active pause, game speed.
 **Milestones:**
 1. **Foundations:** `vec`, `mapfmt`, the sketch format and the first refiner, `mapgen refine` and `mapgen preview`, terrain rendering with all the height cues (chunked mesh), top-down camera, picking, mouse and trackpad input.
-2. **Physics core and sandbox:** the backend spike in `cmd/physbench` (stop for the user's choice), the `phys.Physics` interface, the vertical layer, meshes for the three tanks, sandbox spawning and blasts, drive and turning, gravity, slopes, ledges and falling, landing damage, sinking in water, body collisions with mass, render interpolation, screenshot mode.
-3. **Orders and movement:** a minimal `client/ui` toolkit, selection and the selection strip, the basic controls, clearance map and connected components per size class, hierarchical pathfinding (HPA*) with a budgeted A* queue behind `path.Pathfinder` (to keep 1024x1024–2048x2048 maps within the 5 ms tick budget), group movement steered through physics, repathing.
+2. **Physics core and sandbox:** the backend spike in `cmd/physbench` (stop for the user's choice), the `phys.Physics` interface, the vertical layer, modular meshes & suspension for the three tanks, real-time `ShadowMap`, destructible rocks/boulders, translucent water & wading/flooding, sandbox spawning and blasts, drive and turning, gravity, slopes, ledges and falling, landing damage, body collisions with mass, render interpolation, screenshot mode.
+3. **Orders and movement:** minimal `client/ui` toolkit, trackpad-friendly selection (corner brackets) and `?` help overlay, the basic controls, clearance map and connected components per size class, hierarchical pathfinding (HPA*) with a budgeted A* queue behind `path.Pathfinder` (to keep 1024x1024–2048x2048 maps within the 5 ms tick budget), unoccluded 2D path overlays, group movement steered through physics, repathing, and automated pathfinding gauntlet tests (`-scene path`).
 4. **Weapons:** turret aiming, direct-fire projectiles against terrain, rock formations and bodies, line of fire, the high-ground bonus, blasts with knockback, friendly fire, wrecks, nearest-target auto-targeting, basic cosmetic effects (debris, flying turrets, smoke, muzzle flash).
 5. **Sectors, economy, factories, turrets:** flags and capture, the flow economy with proportional slowdown, factory popup and queues, rally points, top bar, turret placement, the phase 1 map.
 6. **Basic AI and a full match:** the scripted baseline AI, HQ win, simple minimap, headless AI-vs-AI, determinism tests. **Then stop, and play it for a while.**
 ### Phase 2: terrain variety, maps and units (~30-50 h)
 - **Maps:** the full refiner (roads, all surfaces, all obstacle zones, bridges), the procedural layout (`mapgen generate` with presets up to 2048x2048), importers (`mapgen import --to sketch|base`), `mapgen coarsen`, and a full-size default map of 1536 x 1536 or 2048 x 1536 with about 20 sectors.
 - **Surfaces:** roads, mud, sand, snow (low friction), rubble, lava, biomes.
-- **Obstacles:** trees (blocking, cover, crushing, falling, vision), boulders, ruins and buildings, walls and fences, tank traps.
+- **Obstacles:** trees (blocking, cover, crushing, falling, vision), ruins and buildings, walls and fences, tank traps (destructible rocks and boulders were pulled forward into Phase 1).
 - **Destructible bridges** (rebuilding comes in phase 3).
 - **New units and defences:** scout buggy, artillery (high arc, minimum range), super-heavy tank (XL, overrun), heavy cannon.
 - **Combat rules:** facing armour, escalation unlocks, abandoned vehicles.
@@ -520,7 +517,7 @@ The smallest version that still feels like this game: territory, flow economy an
 1. **Part 1:** belief state, fairness limits, shared analysis, the strategy, operations and tactics layers, debug overlays, AI sandbox scenes.
 2. **Part 2:** `World.Clone`/`NewRegionWorld`, combat lookahead, adaptation, `cmd/tourney`, tuning.
 ### Stretch
-Terrain craters from big blasts (heightmap deformation in the sim), real-time shadow mapping for units, command-log replay file and viewer, sound effects, then air units and tactical rockets.
+Terrain craters from big blasts (heightmap deformation in the sim), command-log replay file and viewer, sound effects, then air units and tactical rockets (*real-time shadow mapping was completed in Phase 1 Milestone 2*).
  
 Commit at the end of every milestone, with `go vet` and `go test ./...` passing and the game runnable.
  
@@ -597,7 +594,7 @@ Networking, research, base-building beyond defences, naval units, infantry, uniq
 - Build only the current phase. Don't build features from later phases early, but don't make choices that block them either: follow the architecture decisions.
 - Build the milestones in order. Keep the game runnable after each one.
 - **Stop after each milestone for review.** Summarise what was built, show the relevant sandbox scenes or screenshots (screenshot mode), list what you simplified (also recorded in `DESIGN-NOTES.md`), and wait before starting the next milestone.
-- Keep this plan in the repo as `PLAN.md`. When a decision changes, update the plan in the same commit.
+- Keep this plan in the repo as `PLAN.md` (with optional short-term sub-plan files like `PLAN-M3-FIXES.md` during focused milestone iterations). When a decision changes, update `PLAN.md` in the same commit.
 - All balance and physics numbers come from the data files, never hardcoded in logic.
 - Never commit maps based on third-party content without recording the source and licence in `map.json`.
 - Tune physics and AI tactics in the sandbox scenes, and AI strategy with `cmd/tourney`, not by playing matches.

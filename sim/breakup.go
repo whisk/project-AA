@@ -33,7 +33,7 @@ func (w *World) drownUnit(unitID uint32) {
 	u.MaxHP = u.HP
 	u.Sinking = false
 	u.SinkTimer = 0
-	u.hasMoveGoal = false
+	w.clearUnitOrder(u)
 	resetUnitSuspension(u)
 	w.phys.MarkDrownedWreck(u.BodyID)
 }
@@ -637,7 +637,11 @@ func (w *World) breakApartRock(
 	origR := math.Max(1.0, u.Radius)
 	origH := math.Max(1.0, u.Height)
 	kind := u.PartKind
+	wasStatic := u.Static
 	w.removeUnit(id)
+	if wasStatic {
+		w.onStaticObstacleChanged(parentPos, origR)
+	}
 
 	var outward vec.Vec2
 	if cause == BreakExternalBlast && hasBlastPos && parentPos.Dist(blastPos) > 0.1 {

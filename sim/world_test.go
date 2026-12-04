@@ -753,3 +753,92 @@ func TestEntityKindClassification(t *testing.T) {
 		t.Fatalf("expected both EntityWreck and EntityScrap after multi-stage blast, sawWreck=%v sawScrap=%v", sawWreck, sawScrap)
 	}
 }
+
+func TestWorldGroupFormationRoutingHoldStopAndQueue(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	// 1. Determinism of mixed-group ramp routing in -scene orders
+	runOrders := func() (string, int) {
+		w, _, err := sim.BuildSandboxScene("orders", 99, gd, box2d.New)
+		if err != nil {
+			t.Fatalf("BuildSandboxScene(orders): %v", err)
+		}
+		defer w.Destroy()
+
+		var blueIDs []uint32
+		for _, u := range w.Units() {
+			if u.Kind.IsVehicle() && u.Team == 0 {
+				blueIDs = append(blueIDs, u.ID)
+			}
+		}
+		// Order entire mixed squad up the western ramp past blocking wrecks onto the plateau
+		w.Enqueue(sim.Command{
+			Kind:    sim.CmdMove,
+			Player:  0,
+			UnitIDs: blueIDs,
+			Target:  vec.V2(38, 64),
+		})
+		for i := 0; i < 650; i++ {
+			w.Step()
+		}
+		reachedPlateau := 0
+		for _, u := range w.Units() {
+			if u.Kind.IsVehicle() && u.Team == 0 && u.Pos.X < 54 && u.Z > 10.0 {
+				reachedPlateau++
+			}
+		}
+		return w.StateHash(), reachedPlateau
+	}
+
+	h1, n1 := runOrders()
+	h2, n2 := runOrders()
+	if h1 != h2 {
+		t.Fatalf("expected deterministic group routing in orders scene: %s != %s", h1, h2)
+	}
+	if n1 < 5 || n2 != n1 {
+		t.Fatalf("expected >=5 mixed-squad tanks to climb ramp onto plateau, got %d", n1)
+	}
+
+	// 2. Shift-queued multi-waypoint order + Hold Position + Stop
+	w, _, err := sim.BuildSandboxScene("push", 123, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("BuildSandboxScene(push): %v", err)
+	}
+	defer w.Destroy()
+	w.ClearUnits()
+
+	uID := w.SpawnUnit("light_tank", 0, vec.V2(32, 64), 0, false)
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{uID}, Target: vec.V2(56, 64)})
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{uID}, Target: vec.V2(56, 86), Queue: true})
+	for i := 0; i < 240; i++ {
+		w.Step()
+	}
+	var got sim.UnitSnapshot
+	for _, u := range w.Units() {
+		if u.ID == uID {
+			got = u
+		}
+	}
+	if got.Pos.Dist(vec.V2(56, 86)) > 5.0 {
+		t.Fatalf("expected unit to complete queued 2-leg order near (56,86), got (%.1f,%.1f)", got.Pos.X, got.Pos.Y)
+	}
+
+	// Hold position sets OrderHoldPosition; Stop clears to OrderNone
+	w.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 0, UnitIDs: []uint32{uID}})
+	w.Step()
+	for _, u := range w.Units() {
+		if u.ID == uID && u.Order.Kind != sim.OrderHoldPosition {
+			t.Fatalf("expected OrderHoldPosition after CmdHoldPosition, got %v", u.Order.Kind)
+		}
+	}
+	w.Enqueue(sim.Command{Kind: sim.CmdStop, Player: 0, UnitIDs: []uint32{uID}})
+	w.Step()
+	for _, u := range w.Units() {
+		if u.ID == uID && u.Order.Kind != sim.OrderNone {
+			t.Fatalf("expected OrderNone after CmdStop, got %v", u.Order.Kind)
+		}
+	}
+}

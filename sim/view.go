@@ -26,16 +26,35 @@ const (
 	CmdSandboxClear
 )
 
+// OrderKind describes a living unit's current high-level order.
+type OrderKind uint8
+
+const (
+	OrderNone OrderKind = iota
+	OrderMove
+	OrderAttackMove
+	OrderAttackUnit
+	OrderHoldPosition
+)
+
+// Order is a single queued or active unit command.
+type Order struct {
+	Kind         OrderKind
+	Target       vec.Vec2
+	TargetUnitID uint32
+}
+
 // Command is the sole interface for mutating simulation state.
 type Command struct {
-	Tick    int64
-	Player  int
-	Kind    CommandKind
-	UnitIDs []uint32
-	Target  vec.Vec2
-	Arg     string  // unit type key for CmdSandboxSpawn / CmdQueueUnit / CmdBuildDefence
-	Value   float64 // optional scalar (e.g. initial heading or blast scale)
-	Queue   bool
+	Tick         int64
+	Player       int
+	Kind         CommandKind
+	UnitIDs      []uint32
+	Target       vec.Vec2
+	TargetUnitID uint32  // optional enemy/target unit ID for CmdAttack
+	Arg          string  // unit type key for CmdSandboxSpawn / CmdQueueUnit / CmdBuildDefence
+	Value        float64 // optional scalar (e.g. initial heading or blast scale)
+	Queue        bool
 }
 
 // UnitSnapshot is a read-only view of one living vehicle, wreck, detached part, or scrap shard,
@@ -79,6 +98,9 @@ type UnitSnapshot struct {
 	Sinking         bool
 	SinkProgress    float64 // 0..1 while over-depth flooding
 	WaterDepth      float64 // water depth above riverbed at unit position (0 on dry land)
+	Order           Order
+	Waypoints       []vec.Vec2 // remaining active path waypoints (for selected-unit order overlay)
+	OrderQueue      []Order    // Shift-queued follow-up orders
 }
 
 // SuspensionInstability returns a 0..1 measure of current hull pitch/roll/bounce displacement
