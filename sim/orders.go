@@ -650,9 +650,9 @@ func (w *World) steerUnit(u *Unit) {
 			}
 			if u.stuckTicks >= 36 && u.repathCooldown == 0 && !u.pathPending {
 				u.stuckTicks = 0
-				// If wedged on a steep slope / low-clearance rim (pool edge or ramp cheek), step first to
-				// the highest-clearance nearby passable cell WITHOUT immediately overwriting it via repathUnit.
-				if w.ter.SlopeAt(u.Pos.X, u.Pos.Y) > 0.28 {
+				// If wedged on a steep slope / rim OR blocked head-on against a boulder/rock edge,
+				// step first to the highest-clearance nearby passable cell (avoiding overwriting it immediately).
+				if w.ter.SlopeAt(u.Pos.X, u.Pos.Y) > 0.25 || w.hasCloseStaticOrBoulder(u) {
 					if clearPt, ok := w.highestClearanceNeighbor(ci, u.Pos, u.Z, 4); ok && clearPt.Dist(u.Pos) > 1.5 {
 						u.repathCooldown = 45
 						u.waypoints = append([]vec.Vec2{clearPt}, u.waypoints...)
@@ -679,23 +679,27 @@ func (w *World) steerUnit(u *Unit) {
 		}
 	}
 
-	// Emergency self-rescue if a vehicle was shoved near its wading depth limit
-	// or onto an impassable cliff flank: pivot toward the nearest safe cell BEFORE applying
-	// forward throttle (never drive forward deeper into water while turning around!).
+	// Emergency self-rescue if a vehicle was shoved past its safe wading margin into an impassable
+	// water cell: reverse out if shore is behind us, otherwise drive crisply out toward dry land.
 	uDef := w.gd.Units.Units[u.TypeKey]
-	if uDef.WadeDepth > 0 && w.ter.WaterLevel-u.Z > uDef.WadeDepth*0.90 {
+	curCX, curCY := w.nav.WorldToCell(u.Pos)
+	curPass := w.nav.Passable(ci, curCX, curCY)
+	if uDef.WadeDepth > 0 && w.ter.WaterLevel-u.Z > uDef.WadeDepth*0.80 && !curPass {
 		if nx, ny, ok := w.nav.NearestPassable(ci, u.Pos, 12); ok {
 			dry := w.nav.CellCenter(nx, ny)
 			escAng := dry.Sub(u.Pos).Angle()
-			escSpd := uDef.Speed
-			if math.Abs(wrapAngleSim(escAng-u.Angle)) > 1.05 {
-				escSpd = 0.05 // pivot briskly in place toward dry shore instead of driving deeper in
+			angErr := math.Abs(wrapAngleSim(escAng - u.Angle))
+			if angErr > 1.80 {
+				w.phys.SetDrive(u.BodyID, -uDef.Speed*0.85, u.Angle)
+			} else if angErr > 1.15 {
+				w.phys.SetDrive(u.BodyID, uDef.Speed*0.55, escAng)
+			} else {
+				w.phys.SetDrive(u.BodyID, uDef.Speed, escAng)
 			}
-			w.phys.SetDrive(u.BodyID, escSpd, escAng)
 			return
 		}
 	}
-	if curCX, curCY := w.nav.WorldToCell(u.Pos); !w.nav.Passable(ci, curCX, curCY) {
+	if !curPass {
 		if safePt, ok := w.nearestSameLevelPassable(ci, u.Pos, u.Z, 10); ok {
 			escAng := safePt.Sub(u.Pos).Angle()
 			escSpd := uDef.Speed
@@ -817,6 +821,18 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 			if lat > 0.25 {
 				side = -1.0 // already offset to our right -> widen left away from its hull (only bias right when head-on/left)
 			}
+			// Never deflect oncoming traffic off a cliff or into deep water: verify chosen flank is passable
+			probe := u.Pos.Add(rightDir.Scale(side * (u.Radius + 2.6)))
+			pcx, pcy := w.nav.WorldToCell(probe)
+			if !w.nav.Passable(ci, pcx, pcy) {
+				altProbe := u.Pos.Add(rightDir.Scale(-side * (u.Radius + 2.6)))
+				acx, acy := w.nav.WorldToCell(altProbe)
+				if w.nav.Passable(ci, acx, acy) {
+					side = -side
+				} else {
+					side = 0
+				}
+			}
 			strength := (0.65 + 0.85*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
 			deflect += side * strength
 			continue
@@ -857,12 +873,20 @@ func (w *World) guardCliffHeading(u *Unit, ci int, heading float64) float64 {
 	maxSafeDepth := uDef.WadeDepth * 0.85
 	probeDist := u.Radius + 2.0
 	isSafe := func(ang float64) bool {
-		p := u.Pos.Add(vec.FromAngle(ang).Scale(probeDist))
+		dir := vec.FromAngle(ang)
+		p := u.Pos.Add(dir.Scale(probeDist))
 		if w.ter.SlopeAt(p.X, p.Y) > maxSafeSlope {
 			return false
 		}
-		if maxSafeDepth > 0 && w.ter.WaterLevel-w.ter.HeightAt(p.X, p.Y) > maxSafeDepth {
-			return false
+		if maxSafeDepth > 0 {
+			if w.ter.WaterLevel-w.ter.HeightAt(p.X, p.Y) > maxSafeDepth {
+				return false
+			}
+			// Extra early lookahead against deep impassable pools/rivers (does not trigger on shallow fords)
+			pFar := u.Pos.Add(dir.Scale(probeDist + 1.8))
+			if w.ter.WaterLevel-w.ter.HeightAt(pFar.X, pFar.Y) > uDef.WadeDepth*1.15 {
+				return false
+			}
 		}
 		cx, cy := w.nav.WorldToCell(p)
 		return w.nav.Passable(ci, cx, cy)
@@ -895,6 +919,24 @@ func (w *World) advanceOrClearOrder(u *Unit) {
 		return
 	}
 	w.clearUnitOrder(u)
+}
+
+// hasCloseStaticOrBoulder reports whether a static rock/building, wreck, or boulder is pressing
+// right against u's hull (used by stuck recovery to step sideways around a wedged obstacle).
+func (w *World) hasCloseStaticOrBoulder(u *Unit) bool {
+	for _, oid := range w.order {
+		if oid == u.ID {
+			continue
+		}
+		o := w.units[oid]
+		if o.Kind.IsAlive() || o.Kind.IsScrap() {
+			continue
+		}
+		if u.Pos.Dist(o.Pos) <= u.Radius+o.Radius+1.8 {
+			return true
+		}
+	}
+	return false
 }
 
 // highestClearanceNeighbor finds a nearby same-level passable cell with maximum clearance and

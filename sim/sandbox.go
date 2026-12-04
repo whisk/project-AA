@@ -1363,9 +1363,9 @@ func BuildPathCityGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 		cx, cy, rx, ry float64
 	}
 	pools := []waterPool{
-		{256, 256, 26, 26}, // Central Plaza Flooded Basin
-		{416, 408, 30, 22}, // SE Dockside Basin
-		{152, 82, 22, 18},  // NW Park Pond
+		{256, 256, 21, 21}, // Central Plaza Flooded Basin (leaves full 20u ring boulevard all around)
+		{416, 408, 28, 20}, // SE Dockside Basin
+		{152, 82, 20, 17},  // NW Park Pond
 	}
 
 	for y := 0; y < H; y++ {

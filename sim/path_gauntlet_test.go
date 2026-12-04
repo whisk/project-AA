@@ -60,8 +60,8 @@ func TestPathfindingGauntlet(t *testing.T) {
 		}
 	}
 
-	// 12-vehicle expedition travels ~820u total; slow 4.0 u/s heavy tanks take ~220-260 sim sec (~7800 ticks)
-	const maxTicks = 9600
+	// 12-vehicle expedition travels ~820u total; weighty 4.0 u/s heavy tanks (accel=3.1, turnRate=2.0) take ~320-450 sim sec
+	const maxTicks = 15500
 	for tick := 0; tick < maxTicks; tick++ {
 		w.Step()
 		snaps := w.Units()
@@ -142,10 +142,10 @@ func TestPathfindingGauntlet(t *testing.T) {
 				} else if u.TypeKey == "heavy_tank" {
 					ci = 2
 				}
-				t.Errorf("[%s] unit %d (%s) only reached %d/%d waypoints (pos=%.1f,%.1f, z=%.1f, slope=%.2f, clr=%.2f, pass=%v, order=%d, remainingQ=%d, wps=%v)",
+				t.Errorf("[%s] unit %d (%s) only reached %d/%d waypoints (pos=%.1f,%.1f, z=%.1f, slope=%.2f, clr=%.2f, pass=%v, order=%d, remainingQ=%d, wps=%v, prev=%.1f,%.1f, ang=%.2f)",
 					g.Name, id, p.typeKey, p.nextWP, p.totalWPs, u.Pos.X, u.Pos.Y, u.Z,
 					w.Terrain().SlopeAt(u.Pos.X, u.Pos.Y), ng.Clearance[ci][cy*ng.Cols+cx], ng.Passable(ci, cx, cy),
-					u.Order.Kind, len(u.OrderQueue), u.Waypoints)
+					u.Order.Kind, len(u.OrderQueue), u.Waypoints, u.PrevPos.X, u.PrevPos.Y, u.Angle)
 			}
 			finalWP := g.Waypoints[len(g.Waypoints)-1]
 			if d := u.Pos.Dist(finalWP); d > g.AllowRadius+4.0 {
@@ -257,8 +257,8 @@ func TestPathfindingWildGauntlet(t *testing.T) {
 		}
 	}
 
-	// ~1500u zigzag trek across mud, rubble, and climbs; 4.0 u/s heavy tanks take ~450-650 sim sec
-	const maxTicks = 24000
+	// ~1500u zigzag trek across mud, rubble, and climbs; weighty 4.0 u/s heavy tanks take ~450-800 sim sec
+	const maxTicks = 28000
 	for tick := 0; tick < maxTicks; tick++ {
 		w.Step()
 		snaps := w.Units()
@@ -331,10 +331,10 @@ func TestPathfindingWildGauntlet(t *testing.T) {
 				} else if u.TypeKey == "heavy_tank" {
 					ci = 2
 				}
-				t.Errorf("[%s] unit %d (%s) only reached %d/%d waypoints (pos=%.1f,%.1f, z=%.1f, slope=%.2f, clr=%.2f, pass=%v, order=%d, remainingQ=%d, wps=%v)",
+				t.Errorf("[%s] unit %d (%s) only reached %d/%d waypoints (pos=%.1f,%.1f, z=%.1f, slope=%.2f, clr=%.2f, pass=%v, order=%d, remainingQ=%d, wps=%v, prev=%.1f,%.1f, ang=%.2f)",
 					g.Name, id, p.typeKey, p.nextWP, p.totalWPs, u.Pos.X, u.Pos.Y, u.Z,
 					w.Terrain().SlopeAt(u.Pos.X, u.Pos.Y), ng.Clearance[ci][cy*ng.Cols+cx], ng.Passable(ci, cx, cy),
-					u.Order.Kind, len(u.OrderQueue), u.Waypoints)
+					u.Order.Kind, len(u.OrderQueue), u.Waypoints, u.PrevPos.X, u.PrevPos.Y, u.Angle)
 			}
 			finalWP := g.Waypoints[len(g.Waypoints)-1]
 			if d := u.Pos.Dist(finalWP); d > g.AllowRadius+5.0 {
@@ -526,10 +526,10 @@ func TestPathfindingCityGauntlet(t *testing.T) {
 				} else if u.TypeKey == "heavy_tank" {
 					ci = 2
 				}
-				t.Errorf("[%s] unit %d (%s) only reached %d/%d waypoints (pos=%.1f,%.1f, z=%.1f, slope=%.2f, clr=%.2f, pass=%v, order=%d, remainingQ=%d, wps=%v)",
+				t.Errorf("[%s] unit %d (%s) only reached %d/%d waypoints (pos=%.1f,%.1f, z=%.1f, slope=%.2f, clr=%.2f, pass=%v, order=%d, remainingQ=%d, wps=%v, prev=%.1f,%.1f, ang=%.2f)",
 					g.Name, id, p.typeKey, p.nextWP, p.totalWPs, u.Pos.X, u.Pos.Y, u.Z,
 					w.Terrain().SlopeAt(u.Pos.X, u.Pos.Y), ng.Clearance[ci][cy*ng.Cols+cx], ng.Passable(ci, cx, cy),
-					u.Order.Kind, len(u.OrderQueue), u.Waypoints)
+					u.Order.Kind, len(u.OrderQueue), u.Waypoints, u.PrevPos.X, u.PrevPos.Y, u.Angle)
 			}
 			finalWP := g.Waypoints[len(g.Waypoints)-1]
 			if d := u.Pos.Dist(finalWP); d > g.AllowRadius+5.0 {

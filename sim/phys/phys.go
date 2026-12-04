@@ -45,7 +45,8 @@ type BodySpec struct {
 	Restitution float64
 	SizeClass   data.SizeClass
 	MaxSpeed    float64
-	MaxAccel    float64 // max drive acceleration (u/s^2)
+	MaxAccel    float64 // max longitudinal drive acceleration (u/s^2)
+	MaxBrake    float64 // max longitudinal braking deceleration (u/s^2)
 	TurnRate    float64 // max turn rate (rad/s)
 	Wheeled     bool
 	Rolling     bool    // roundish boulders & stone chunks use lower isotropic rolling resistance
@@ -78,6 +79,7 @@ type BodyState struct {
 	SinkTimer  float64
 	Sunk       bool // true once living vehicle flooded >= WaterSinkSeconds
 	DriveSpeed float64
+	CmdSpeed   float64 // governed throttle speed ramped by MaxAccel/MaxBrake (gives weighty takeoff with full low-gear torque)
 	DesiredDir float64
 	HasDrive   bool
 }
@@ -288,6 +290,9 @@ func (w *World) SetDrive(id BodyID, speed, desiredHeading float64) {
 	if !ok || b.Spec.Static {
 		return
 	}
+	if !b.HasDrive {
+		b.CmdSpeed = math.Max(0, b.Vel.Dot(vec.FromAngle(b.Angle)))
+	}
 	b.DriveSpeed = speed
 	b.DesiredDir = desiredHeading
 	b.HasDrive = true
@@ -298,6 +303,7 @@ func (w *World) ClearDrive(id BodyID) {
 	if b, ok := w.bodies[id]; ok {
 		b.HasDrive = false
 		b.DriveSpeed = 0
+		b.CmdSpeed = 0
 	}
 }
 
@@ -632,17 +638,29 @@ func (w *World) stepSub(dt float64) {
 				curLat := b.Vel.Dot(lat)
 				maxAcc := b.Spec.MaxAccel
 				if maxAcc <= 0 {
-					maxAcc = 18.0
+					maxAcc = 8.0
+				}
+				maxBrake := b.Spec.MaxBrake
+				if maxBrake <= 0 {
+					maxBrake = math.Max(12.0, maxAcc*1.8)
+				}
+				// Ramp governed throttle speed by vehicle-appropriate accel/brake while retaining full low-gear torque
+				if b.CmdSpeed < targetSpeed {
+					b.CmdSpeed = math.Min(targetSpeed, b.CmdSpeed+maxAcc*dt)
+				} else if b.CmdSpeed > targetSpeed {
+					b.CmdSpeed = math.Max(targetSpeed, b.CmdSpeed-maxBrake*dt)
 				}
 				uphillComp := 0.0
 				if slope > 0.02 && b.DriveSpeed > 0.1 {
 					denom := math.Sqrt(1.0 + slope*slope)
 					if ug := (grav * 0.50 / denom) * grad.Dot(fwd); ug > 0 {
-						uphillComp = ug * 0.95
+						uphillComp = ug * 1.05
 					}
 				}
-				accCmd := vec.Clamp((targetSpeed-curFwd)*5.2+uphillComp, -maxAcc, maxAcc+uphillComp*0.6) * fric
-				latGrip := vec.Clamp(-curLat*6.5*fric, -maxAcc, maxAcc)
+				drawbarMax := math.Max(18.0, maxAcc*2.0) + uphillComp
+				accCmd := vec.Clamp((b.CmdSpeed-curFwd)*5.5+uphillComp, -maxBrake, drawbarMax) * fric
+				latCap := math.Max(14.0, maxBrake*1.2)
+				latGrip := vec.Clamp(-curLat*6.5*fric, -latCap, latCap)
 				driveForce := fwd.Scale(b.Spec.Mass * accCmd).Add(lat.Scale(b.Spec.Mass * latGrip))
 				w.backend.ApplyForce(id, driveForce)
 
@@ -750,21 +768,32 @@ func (w *World) stepSub(dt float64) {
 
 			maxAcc := b.Spec.MaxAccel
 			if maxAcc <= 0 {
-				maxAcc = 18.0
+				maxAcc = 8.0
 			}
-			// Low-gear grade compensation: tracked/wheeled drive trains apply extra torque to climb
-			// passable slopes (including mud & rubble) without stalling/sliding backward under gravity.
+			maxBrake := b.Spec.MaxBrake
+			if maxBrake <= 0 {
+				maxBrake = math.Max(12.0, maxAcc*1.8)
+			}
+			// Ramp governed throttle speed at vehicle-specific accel/brake rates (Light zips, Heavy rumbles
+			// up over ~1.6s), while low-gear drawbar pull maintains full pushing & climbing torque!
+			if b.CmdSpeed < targetSpeed {
+				b.CmdSpeed = math.Min(targetSpeed, b.CmdSpeed+maxAcc*dt)
+			} else if b.CmdSpeed > targetSpeed {
+				b.CmdSpeed = math.Max(targetSpeed, b.CmdSpeed-maxBrake*dt)
+			}
 			uphillComp := 0.0
 			if slope > 0.02 && b.DriveSpeed > 0.1 {
 				denom := math.Sqrt(1.0 + slope*slope)
 				if ug := (grav / denom) * grad.Dot(fwd); ug > 0 {
-					uphillComp = ug * 0.95
+					uphillComp = ug * 1.05
 				}
 			}
-			// Traction-limited longitudinal force
-			accCmd := vec.Clamp((targetSpeed-curFwd)*5.5+uphillComp, -maxAcc, maxAcc+uphillComp*0.6) * fric
-			// Lateral track/tire grip resists sideways skidding (scaled by surface friction!)
-			latGrip := vec.Clamp(-curLat*7.5*fric, -maxAcc*1.2, maxAcc*1.2)
+			dragComp := math.Max(0, curFwd) * 0.35 * fric
+			drawbarMax := math.Max(18.0, maxAcc*2.0) + uphillComp + dragComp
+			accCmd := vec.Clamp((b.CmdSpeed-curFwd)*5.5+uphillComp+dragComp, -maxBrake, drawbarMax) * fric
+			// Tracked/wheeled lateral grip resists sideways skidding on slopes & turns independently of engine accel
+			latCap := math.Max(14.0, maxBrake*1.25)
+			latGrip := vec.Clamp(-curLat*7.5*fric, -latCap, latCap)
 
 			driveForce := fwd.Scale(b.Spec.Mass * accCmd).Add(lat.Scale(b.Spec.Mass * latGrip))
 			w.backend.ApplyForce(id, driveForce)

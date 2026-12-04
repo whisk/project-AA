@@ -842,3 +842,60 @@ func TestWorldGroupFormationRoutingHoldStopAndQueue(t *testing.T) {
 		}
 	}
 }
+
+// TestVehicleAccelerationByWeightClass verifies that vehicles ramp up at vehicle-appropriate
+// acceleration rates (Light > Medium > Heavy) instead of snapping instantly to top speed,
+// while still reaching their full rated cruise speed cleanly.
+func TestVehicleAccelerationByWeightClass(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	w, _, err := sim.BuildSandboxScene("push", 123, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("build flat world: %v", err)
+	}
+	defer w.Destroy()
+	w.ClearUnits()
+
+	lID := w.SpawnUnit("light_tank", 0, vec.V2(24, 38), 0, false)
+	mID := w.SpawnUnit("medium_tank", 0, vec.V2(24, 64), 0, false)
+	hID := w.SpawnUnit("heavy_tank", 0, vec.V2(24, 90), 0, false)
+	w.SetUnitDrive(lID, gd.Units.Units["light_tank"].Speed, 0)
+	w.SetUnitDrive(mID, gd.Units.Units["medium_tank"].Speed, 0)
+	w.SetUnitDrive(hID, gd.Units.Units["heavy_tank"].Speed, 0)
+
+	speedOf := func(id uint32) float64 {
+		for _, u := range w.Units() {
+			if u.ID == id {
+				return u.Pos.Dist(u.PrevPos) * float64(gd.Physics.TickRate)
+			}
+		}
+		return 0
+	}
+
+	// Step 15 ticks (0.50 s): Light should already be well ahead in speed; Heavy should still be ramping up (< 65% top speed)
+	for i := 0; i < 15; i++ {
+		w.Step()
+	}
+	lHalf, mHalf, hHalf := speedOf(lID), speedOf(mID), speedOf(hID)
+	if !(lHalf > mHalf && mHalf > hHalf) {
+		t.Fatalf("at 0.5s expected Light > Medium > Heavy speed, got L=%.2f M=%.2f H=%.2f", lHalf, mHalf, hHalf)
+	}
+	hMax := gd.Units.Units["heavy_tank"].Speed
+	if hHalf >= hMax*0.65 {
+		t.Fatalf("heavy_tank accelerated too instantaneously: %.2f / %.2f u/s at 0.5s", hHalf, hMax)
+	}
+
+	// Step another 75 ticks (total 3.0 s): all three classes must reach >= 95% of their rated top speed
+	for i := 0; i < 75; i++ {
+		w.Step()
+	}
+	lFull, mFull, hFull := speedOf(lID), speedOf(mID), speedOf(hID)
+	if lFull < gd.Units.Units["light_tank"].Speed*0.95 ||
+		mFull < gd.Units.Units["medium_tank"].Speed*0.95 ||
+		hFull < hMax*0.95 {
+		t.Fatalf("expected >=95%% top speed by 3.0s, got L=%.2f M=%.2f H=%.2f", lFull, mFull, hFull)
+	}
+	t.Logf("0.5s speeds: L=%.2f M=%.2f H=%.2f | 3.0s speeds: L=%.2f M=%.2f H=%.2f", lHalf, mHalf, hHalf, lFull, mFull, hFull)
+}

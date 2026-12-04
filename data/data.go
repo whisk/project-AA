@@ -146,6 +146,9 @@ type UnitDef struct {
 	Mass            float64       `json:"mass"`
 	Radius          float64       `json:"radius"`
 	Speed           float64       `json:"speed"`
+	Accel           float64       `json:"accel"`    // longitudinal drive acceleration (u/s^2)
+	Brake           float64       `json:"brake"`    // longitudinal braking deceleration (u/s^2)
+	TurnRate        float64       `json:"turnRate"` // max hull pivot rate (rad/s)
 	Sight           float64       `json:"sight"`
 	Weapon          string        `json:"weapon"`
 	UnlockSec       float64       `json:"unlockSec"`

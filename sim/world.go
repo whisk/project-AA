@@ -319,6 +319,18 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 	if wreck {
 		wadeDepth = 0
 	}
+	maxAccel := uDef.Accel
+	if maxAccel <= 0 {
+		maxAccel = math.Max(2.5, uDef.Speed*1.1)
+	}
+	maxBrake := uDef.Brake
+	if maxBrake <= 0 {
+		maxBrake = math.Max(9.0, maxAccel*1.8)
+	}
+	turnRate := uDef.TurnRate
+	if turnRate <= 0 {
+		turnRate = 2.6
+	}
 	bodyID := w.phys.AddBody(phys.BodySpec{
 		Static:      uDef.Static && !wreck,
 		Shape:       phys.ShapeBox,
@@ -330,8 +342,9 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		Pos:         pos,
 		Angle:       angle,
 		MaxSpeed:    uDef.Speed,
-		MaxAccel:    math.Max(18.0, uDef.Speed*2.8),
-		TurnRate:    3.0,
+		MaxAccel:    maxAccel,
+		MaxBrake:    maxBrake,
+		TurnRate:    turnRate,
 		Wheeled:     uDef.Wheeled,
 		WadeDepth:   wadeDepth,
 	})
