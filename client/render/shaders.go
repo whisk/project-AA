@@ -1,7 +1,34 @@
 package render
 
-// Shared GLSL #version 330 shaders for the directional shadow pass and lit/shadowed 3D units & props.
-// Terrain shares the exact same lightVP + texture2 (shadowMap) + sunDir convention in terrain.go.
+import (
+	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/vec"
+)
+
+// Shared GLSL #version 330 shaders and uniform helpers for the directional shadow pass
+// and lit/shadowed 3D units & props.
+
+// glslShadowTapBilinear provides bilinear-filtered depth comparison on texture2 (shadowMap)
+// shared across terrainFS, unitLitFS, and waterFS.
+const glslShadowTapBilinear = `
+float shadowTapBilinear(vec2 uv, float cmpZ) {
+    vec2 texPos = uv / shadowTexelSize - vec2(0.5);
+    vec2 f = fract(texPos);
+    vec2 baseUV = (floor(texPos) + vec2(0.5)) * shadowTexelSize;
+
+    float d00 = texture(texture2, baseUV).r;
+    float d10 = texture(texture2, baseUV + vec2(shadowTexelSize, 0.0)).r;
+    float d01 = texture(texture2, baseUV + vec2(0.0, shadowTexelSize)).r;
+    float d11 = texture(texture2, baseUV + vec2(shadowTexelSize, shadowTexelSize)).r;
+
+    float s00 = (cmpZ <= d00) ? 1.0 : 0.0;
+    float s10 = (cmpZ <= d10) ? 1.0 : 0.0;
+    float s01 = (cmpZ <= d01) ? 1.0 : 0.0;
+    float s11 = (cmpZ <= d11) ? 1.0 : 0.0;
+
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+`
 
 const shadowDepthVS = `#version 330
 
@@ -67,26 +94,7 @@ uniform vec2 terrainSize;
 uniform float hasTerrainCue;
 
 out vec4 finalColor;
-
-// Bilinear-filtered shadow comparison removes point-sample staircasing on shadow borders.
-float shadowTapBilinear(vec2 uv, float cmpZ) {
-    vec2 texPos = uv / shadowTexelSize - vec2(0.5);
-    vec2 f = fract(texPos);
-    vec2 baseUV = (floor(texPos) + vec2(0.5)) * shadowTexelSize;
-
-    float d00 = texture(texture2, baseUV).r;
-    float d10 = texture(texture2, baseUV + vec2(shadowTexelSize, 0.0)).r;
-    float d01 = texture(texture2, baseUV + vec2(0.0, shadowTexelSize)).r;
-    float d11 = texture(texture2, baseUV + vec2(shadowTexelSize, shadowTexelSize)).r;
-
-    float s00 = (cmpZ <= d00) ? 1.0 : 0.0;
-    float s10 = (cmpZ <= d10) ? 1.0 : 0.0;
-    float s01 = (cmpZ <= d01) ? 1.0 : 0.0;
-    float s11 = (cmpZ <= d11) ? 1.0 : 0.0;
-
-    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
-}
-
+` + glslShadowTapBilinear + `
 float sampleShadowPCF(vec4 lightPos) {
     if (shadowEnabled < 0.5) return 1.0;
     vec3 proj = lightPos.xyz / max(lightPos.w, 0.0001);
@@ -150,3 +158,69 @@ void main() {
     finalColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 `
+
+// litShader encapsulates a compiled unitLitVS/unitLitFS shader program, its raylib Material,
+// and its uniform locations (shared by UnitRenderer and TerrainRenderer static map markers).
+type litShader struct {
+	shader             rl.Shader
+	material           rl.Material
+	locLightVP         int32
+	locSunDir          int32
+	locTeamColor       int32
+	locTeamAccent      int32
+	locShadowEnabled   int32
+	locShadowTexelSize int32
+	locTerrainSize     int32
+	locHasTerrainCue   int32
+}
+
+func newLitShader(sunDir vec.Vec3) litShader {
+	sh := rl.LoadShaderFromMemory(unitLitVS, unitLitFS)
+	ls := litShader{
+		shader:             sh,
+		material:           rl.LoadMaterialDefault(),
+		locLightVP:         rl.GetShaderLocation(sh, "lightVP"),
+		locSunDir:          rl.GetShaderLocation(sh, "sunDir"),
+		locTeamColor:       rl.GetShaderLocation(sh, "teamColor"),
+		locTeamAccent:      rl.GetShaderLocation(sh, "teamAccent"),
+		locShadowEnabled:   rl.GetShaderLocation(sh, "shadowEnabled"),
+		locShadowTexelSize: rl.GetShaderLocation(sh, "shadowTexelSize"),
+		locTerrainSize:     rl.GetShaderLocation(sh, "terrainSize"),
+		locHasTerrainCue:   rl.GetShaderLocation(sh, "hasTerrainCue"),
+	}
+	ls.material.Shader = sh
+	s := sunDir.Norm()
+	rl.SetShaderValue(sh, ls.locSunDir, []float32{float32(s.X), float32(s.Y), float32(s.Z)}, rl.ShaderUniformVec3)
+	rl.SetShaderValue(sh, ls.locHasTerrainCue, []float32{0.0}, rl.ShaderUniformFloat)
+	return ls
+}
+
+func (ls *litShader) bindTerrainCue(cueTex rl.Texture2D, worldW, worldH float32) {
+	ls.material.GetMap(rl.MapSpecular).Texture = cueTex
+	rl.SetShaderValue(ls.shader, ls.locTerrainSize, []float32{worldW, worldH}, rl.ShaderUniformVec2)
+	rl.SetShaderValue(ls.shader, ls.locHasTerrainCue, []float32{1.0}, rl.ShaderUniformFloat)
+}
+
+func (ls *litShader) bindShadow(sm *ShadowMap) {
+	if sm != nil && sm.Valid() {
+		ls.material.GetMap(rl.MapNormal).Texture = sm.DepthTexture()
+		rl.SetShaderValueMatrix(ls.shader, ls.locLightVP, sm.LightVP())
+		rl.SetShaderValue(ls.shader, ls.locShadowEnabled, []float32{1.0}, rl.ShaderUniformFloat)
+		rl.SetShaderValue(ls.shader, ls.locShadowTexelSize, []float32{1.0 / float32(sm.Size())}, rl.ShaderUniformFloat)
+	} else {
+		ls.material.GetMap(rl.MapNormal).Texture = rl.Texture2D{}
+		rl.SetShaderValue(ls.shader, ls.locShadowEnabled, []float32{0.0}, rl.ShaderUniformFloat)
+	}
+}
+
+func (ls *litShader) setPalette(hull, accent [3]float32) {
+	rl.SetShaderValue(ls.shader, ls.locTeamColor, hull[:], rl.ShaderUniformVec3)
+	rl.SetShaderValue(ls.shader, ls.locTeamAccent, accent[:], rl.ShaderUniformVec3)
+}
+
+func (ls *litShader) unload() {
+	if ls.shader.ID > 0 {
+		rl.UnloadShader(ls.shader)
+		ls.shader = rl.Shader{}
+	}
+}

@@ -42,6 +42,7 @@ type Command struct {
 // carrying both previous-tick and current-tick poses so the client interpolates smoothly at 60+ fps.
 type UnitSnapshot struct {
 	ID              uint32
+	Kind            EntityKind
 	TypeKey         string
 	Team            int // 0 = player 0 (blue), 1 = player 1 (red), -1 = neutral/wreck
 	Wreck           bool
@@ -162,6 +163,7 @@ func (v *StaticView) Units() []UnitSnapshot {
 		ang := float64((obs.ID*37)%360) * 0.0174532925
 		out = append(out, UnitSnapshot{
 			ID:           uint32(obs.ID),
+			Kind:         EntityObstacle,
 			TypeKey:      obs.Type,
 			Team:         -1,
 			Wreck:        true,

@@ -695,3 +695,61 @@ func TestWorldWaterWadingFloodingPlungeAndBlasts(t *testing.T) {
 		t.Fatalf("expected water explosion to damp knockback vs dry land (wetDisp=%.2f, dryDisp=%.2f)", wetDisp, dryDisp)
 	}
 }
+
+func TestEntityKindClassification(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	w, _, err := sim.BuildSandboxScene("push", 505, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("BuildSandboxScene: %v", err)
+	}
+	defer w.Destroy()
+	w.ClearUnits()
+
+	tankID := w.SpawnUnit("light_tank", 0, vec.V2(40, 64), 0, false)
+	turretID := w.SpawnUnit("gun_turret", 0, vec.V2(55, 64), 0, false)
+	wreckID := w.SpawnUnit("medium_tank", -1, vec.V2(70, 64), 0, true)
+	boulderID := w.SpawnBoulder(vec.V2(85, 64), 2.0, 2.2)
+
+	byID := make(map[uint32]sim.UnitSnapshot)
+	for _, u := range w.Units() {
+		byID[u.ID] = u
+	}
+	if got := byID[tankID].Kind; got != sim.EntityVehicle || !got.IsAlive() || !got.IsSelectable() {
+		t.Fatalf("expected living tank Kind=EntityVehicle, got %v", got)
+	}
+	if got := byID[turretID].Kind; got != sim.EntityStructure || !got.IsAlive() || !got.IsSelectable() || got.IsVehicle() {
+		t.Fatalf("expected static turret Kind=EntityStructure, got %v", got)
+	}
+	if got := byID[wreckID].Kind; got != sim.EntityWreck || got.IsAlive() {
+		t.Fatalf("expected pre-placed wreck Kind=EntityWreck, got %v", got)
+	}
+	if got := byID[boulderID].Kind; got != sim.EntityObstacle || !got.IsObstacle() || got.IsAlive() {
+		t.Fatalf("expected boulder Kind=EntityObstacle, got %v", got)
+	}
+
+	// Shatter tank through Tier 1 -> Tier 2 -> Tier 3 and verify EntityWreck vs EntityScrap
+	for i := 0; i < 3; i++ {
+		w.Explode(vec.V2(38, 64), 22.0, 180.0, 0.6, 200.0)
+		w.Step()
+	}
+	sawWreck, sawScrap := false, false
+	for _, u := range w.Units() {
+		if u.BreakTier == 1 || u.BreakTier == 2 {
+			if !u.PartKind.IsRockPart() && u.Kind == sim.EntityWreck {
+				sawWreck = true
+			}
+		}
+		if u.BreakTier == 3 {
+			if u.Kind != sim.EntityScrap || !u.Kind.IsScrap() {
+				t.Fatalf("expected Tier-3 piece Kind=EntityScrap, got %v", u.Kind)
+			}
+			sawScrap = true
+		}
+	}
+	if !sawWreck || !sawScrap {
+		t.Fatalf("expected both EntityWreck and EntityScrap after multi-stage blast, sawWreck=%v sawScrap=%v", sawWreck, sawScrap)
+	}
+}

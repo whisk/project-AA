@@ -31,6 +31,76 @@ type AppConfig struct {
 	ResetWorld func() (*sim.World, error)
 }
 
+// sceneRenderer bundles the GPU renderers and executes the shared 2-pass directional-shadow
+// and lit world rendering pipeline for both interactive windows and headless screenshots.
+type sceneRenderer struct {
+	tr *render.TerrainRenderer
+	sm *render.ShadowMap
+	ur *render.UnitRenderer
+}
+
+func newSceneRenderer(view sim.View) *sceneRenderer {
+	tr := render.NewTerrainRenderer(view)
+	sm := render.NewShadowMap(render.ShadowMapResolution)
+	ur := render.NewUnitRenderer(tr.SunDir())
+	ur.BindTerrainCue(tr)
+	return &sceneRenderer{tr: tr, sm: sm, ur: ur}
+}
+
+func (sr *sceneRenderer) rebuildTerrain(view sim.View) {
+	sr.tr.Unload()
+	sr.tr = render.NewTerrainRenderer(view)
+	sr.ur.BindTerrainCue(sr.tr)
+}
+
+func (sr *sceneRenderer) unload() {
+	sr.ur.Unload()
+	sr.sm.Unload()
+	sr.tr.Unload()
+}
+
+// drawShadowPass renders solid casters into the directional shadow depth FBO.
+// Callers must invoke this BEFORE BeginTextureMode (for offscreen captures) and Begin3D.
+func (sr *sceneRenderer) drawShadowPass(
+	ter *terrain.Terrain,
+	items []render.UnitRenderItem,
+	minX, minY, maxX, maxY, orthoHeight float64,
+) {
+	sMinX, sMinY, sMaxX, sMaxY := sr.sm.BeginPass(sr.tr.SunDir(), minX, minY, maxX, maxY, ter.WaterLevel+6.0)
+	sr.tr.DrawShadowPass(sr.sm, sMinX, sMinY, sMaxX, sMaxY, orthoHeight)
+	if len(items) > 0 {
+		sr.ur.DrawShadowPass(sr.sm, ter, items, sMinX, sMinY, sMaxX, sMaxY)
+	}
+	sr.sm.EndPass()
+}
+
+// drawScene3D renders shaded terrain, units/wrecks/rocks, translucent water, and blast effects
+// inside an active BeginDrawing or BeginTextureMode target.
+func (sr *sceneRenderer) drawScene3D(
+	view sim.View,
+	cam *Camera,
+	items []render.UnitRenderItem,
+	minX, minY, maxX, maxY float64,
+	alpha, waterTime float64,
+	drawWorldOverlays func(),
+) {
+	ter := view.Terrain()
+	rlCam := cam.RaylibCamera()
+	rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
+
+	cam.Begin3D()
+	sr.tr.Draw(view, sr.sm, minX, minY, maxX, maxY, cam.OrthoHeight)
+	if len(items) > 0 {
+		sr.ur.Draw(sr.sm, ter, items, minX, minY, maxX, maxY)
+	}
+	sr.tr.DrawWater(sr.sm, rlCam.Position, minX, minY, maxX, maxY, waterTime)
+	drawBlastRings(view, alpha)
+	if drawWorldOverlays != nil {
+		drawWorldOverlays()
+	}
+	cam.End3D()
+}
+
 // Run launches the raylib window (or hidden offscreen context in screenshot mode)
 // and displays the map + live interpolated units using sim.View.
 func Run(view sim.View, cfg AppConfig) error {
@@ -78,15 +148,8 @@ func Run(view sim.View, cfg AppConfig) error {
 		}
 	}()
 
-	tr := render.NewTerrainRenderer(view)
-	defer tr.Unload()
-
-	sm := render.NewShadowMap(render.ShadowMapResolution)
-	defer sm.Unload()
-
-	ur := render.NewUnitRenderer(tr.SunDir())
-	defer ur.Unload()
-	ur.BindTerrainCue(tr)
+	sr := newSceneRenderer(view)
+	defer sr.unload()
 
 	input := NewInputState(cfg.InputMode)
 	showPerf := true // compact HUD bar; toggleable with F5
@@ -95,7 +158,7 @@ func Run(view sim.View, cfg AppConfig) error {
 	pingTimer := 0.0
 
 	paused := false
-	spawnTeam := 0 // 0 = blue, 1 = red
+	var sandbox sandboxState
 	accum := 0.0
 	tickRate := float64(view.GameData().Physics.TickRate)
 	if tickRate <= 0 {
@@ -134,7 +197,7 @@ func Run(view sim.View, cfg AppConfig) error {
 			pingTimer -= dt
 		}
 
-		// Sandbox controls & simulation stepping
+		// Simulation stepping & optional sandbox controls
 		stepOnce := false
 		if world != nil {
 			if rl.IsKeyPressed(rl.KeySpace) || rl.IsKeyPressed(rl.KeyP) {
@@ -144,91 +207,13 @@ func Run(view sim.View, cfg AppConfig) error {
 				stepOnce = true
 			}
 			if cfg.Sandbox {
-				if rl.IsKeyPressed(rl.KeyT) {
-					spawnTeam = 1 - spawnTeam
-				}
-				if rl.IsKeyPressed(rl.KeyC) {
-					world.Enqueue(sim.Command{Kind: sim.CmdSandboxClear})
-				}
-				if rl.IsKeyPressed(rl.KeyR) && cfg.ResetWorld != nil {
-					if nw, err := cfg.ResetWorld(); err == nil && nw != nil {
-						world.Destroy()
-						world = nw
-						view = world
-						ter = view.Terrain()
-						tr.Unload()
-						tr = render.NewTerrainRenderer(view)
-						ur.BindTerrainCue(tr)
-						accum = 0
-					}
-				}
-				if rl.IsKeyPressed(rl.KeyB) {
-					// Hard brake all living tanks so you can test sudden-stop nose-dive & rebound
-					world.Enqueue(sim.Command{Kind: sim.CmdStop, Player: -1})
-				}
-				if hoverOK {
-					team := spawnTeam
-					if rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift) {
-						team = 1 - team
-					}
-					if act.OrderClick {
-						movePlayer := spawnTeam
-						if rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift) {
-							movePlayer = -1
-						}
-						world.Enqueue(sim.Command{
-							Kind:   sim.CmdMove,
-							Player: movePlayer,
-							Target: hoverPos.XY(),
-						})
-					}
-					heading := 0.0
-					if team == 1 {
-						heading = math.Pi
-					}
-					if rl.IsKeyPressed(rl.KeyOne) {
-						world.Enqueue(sim.Command{
-							Kind:   sim.CmdSandboxSpawn,
-							Player: team,
-							Target: hoverPos.XY(),
-							Arg:    "light_tank",
-							Value:  heading,
-						})
-					}
-					if rl.IsKeyPressed(rl.KeyTwo) {
-						world.Enqueue(sim.Command{
-							Kind:   sim.CmdSandboxSpawn,
-							Player: team,
-							Target: hoverPos.XY(),
-							Arg:    "medium_tank",
-							Value:  heading,
-						})
-					}
-					if rl.IsKeyPressed(rl.KeyThree) {
-						world.Enqueue(sim.Command{
-							Kind:   sim.CmdSandboxSpawn,
-							Player: team,
-							Target: hoverPos.XY(),
-							Arg:    "heavy_tank",
-							Value:  heading,
-						})
-					}
-					if rl.IsKeyPressed(rl.KeyFour) {
-						world.Enqueue(sim.Command{
-							Kind:   sim.CmdSandboxSpawn,
-							Player: -1,
-							Target: hoverPos.XY(),
-							Arg:    "boulder",
-						})
-					}
-					if rl.IsKeyPressed(rl.KeyX) {
-						world.Enqueue(sim.Command{
-							Kind:   sim.CmdSandboxBlast,
-							Player: team,
-							Target: hoverPos.XY(),
-							Value:  1.0,
-						})
-					}
+				if nw := sandbox.handleInput(world, act, hoverPos, hoverOK, cfg); nw != nil {
+					world.Destroy()
+					world = nw
+					view = world
+					ter = view.Terrain()
+					sr.rebuildTerrain(view)
+					accum = 0
 				}
 			}
 
@@ -255,55 +240,18 @@ func Run(view sim.View, cfg AppConfig) error {
 		renderItems := buildRenderItems(snaps, alpha)
 
 		rl.BeginDrawing()
-
-		// Pass 1: Directional shadow depth pass for solid objects (rocks, buildings, interpolated units)
-		sMinX, sMinY, sMaxX, sMaxY := sm.BeginPass(tr.SunDir(), minX, minY, maxX, maxY, ter.WaterLevel+6.0)
-		tr.DrawShadowPass(sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight)
-		if len(renderItems) > 0 {
-			ur.DrawShadowPass(sm, ter, renderItems, sMinX, sMinY, sMaxX, sMaxY)
-		}
-		sm.EndPass()
-
-		// Pass 2: Main shaded & shadowed scene pass
-		rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
-
-		rlCam := cam.RaylibCamera()
-		cam.Begin3D()
-		tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight)
-		if len(renderItems) > 0 {
-			ur.Draw(sm, ter, renderItems, minX, minY, maxX, maxY)
-		}
-		tr.DrawWater(sm, rlCam.Position, minX, minY, maxX, maxY, rl.GetTime())
-		drawBlastRings(view, alpha)
-
-		// Draw hover cursor ring and click ping to verify Retina HiDPI picking
-		if hoverOK {
-			ringY := float32(math.Max(hoverPos.Z, ter.WaterLevel)) + 0.20
-			rl.DrawCylinderWires(
-				rl.NewVector3(float32(hoverPos.X), ringY, float32(hoverPos.Y)),
-				1.6, 1.6, 0.1, 16, rl.NewColor(255, 255, 255, 170),
-			)
-		}
-		if pingTimer > 0 {
-			r := float32(1.5 + (1.5-pingTimer)*4.5)
-			alphaByte := uint8(vec.Clamp(pingTimer/1.5, 0, 1) * 230)
-			pingY := float32(math.Max(pingPos.Z, ter.WaterLevel)) + 0.25
-			rl.DrawCylinderWires(
-				rl.NewVector3(float32(pingPos.X), pingY, float32(pingPos.Y)),
-				r, r, 0.15, 20, rl.NewColor(90, 245, 130, alphaByte),
-			)
-		}
-		cam.End3D()
+		sr.drawShadowPass(ter, renderItems, minX, minY, maxX, maxY, cam.OrthoHeight)
+		sr.drawScene3D(view, cam, renderItems, minX, minY, maxX, maxY, alpha, rl.GetTime(), func() {
+			drawCursorAndPingRings(ter, hoverPos, hoverOK, pingPos, pingTimer)
+		})
 
 		// 2D screen-space HP bars for damaged living units & sinking indicators
 		if len(snaps) > 0 {
-			drawUnitStatusBars(snaps, alpha, rlCam)
+			drawUnitStatusBars(snaps, alpha, cam.RaylibCamera())
 		}
-
 		if showPerf {
-			drawPerfOverlay(view, world, ter, cam, tr, input, hoverPos, hoverOK, cfg, paused, spawnTeam)
+			drawPerfOverlay(view, world, ter, cam, sr.tr, input, hoverPos, hoverOK, cfg, paused, &sandbox)
 		}
-
 		rl.EndDrawing()
 	}
 
@@ -324,15 +272,8 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	rl.InitWindow(cfg.Width, cfg.Height, cfg.Title)
 	defer rl.CloseWindow()
 
-	tr := render.NewTerrainRenderer(view)
-	defer tr.Unload()
-
-	sm := render.NewShadowMap(render.ShadowMapResolution)
-	defer sm.Unload()
-
-	ur := render.NewUnitRenderer(tr.SunDir())
-	defer ur.Unload()
-	ur.BindTerrainCue(tr)
+	sr := newSceneRenderer(view)
+	defer sr.unload()
 
 	rt := rl.LoadRenderTexture(cfg.Width, cfg.Height)
 	defer rl.UnloadRenderTexture(rt)
@@ -344,25 +285,11 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	renderItems := buildRenderItems(snaps, 1.0)
 
 	// Pass 1: Shadow depth pass BEFORE binding offscreen color target rt
-	sMinX, sMinY, sMaxX, sMaxY := sm.BeginPass(tr.SunDir(), minX, minY, maxX, maxY, ter.WaterLevel+6.0)
-	tr.DrawShadowPass(sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight)
-	if len(renderItems) > 0 {
-		ur.DrawShadowPass(sm, ter, renderItems, sMinX, sMinY, sMaxX, sMaxY)
-	}
-	sm.EndPass()
+	sr.drawShadowPass(ter, renderItems, minX, minY, maxX, maxY, cam.OrthoHeight)
 
 	// Pass 2: Main shaded & shadowed scene pass into rt
-	rlCam := cam.RaylibCamera()
 	rl.BeginTextureMode(rt)
-	rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
-	cam.Begin3D()
-	tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight)
-	if len(renderItems) > 0 {
-		ur.Draw(sm, ter, renderItems, minX, minY, maxX, maxY)
-	}
-	tr.DrawWater(sm, rlCam.Position, minX, minY, maxX, maxY, float64(cfg.ScreenshotTicks)/30.0+1.2)
-	drawBlastRings(view, 1.0)
-	cam.End3D()
+	sr.drawScene3D(view, cam, renderItems, minX, minY, maxX, maxY, 1.0, float64(cfg.ScreenshotTicks)/30.0+1.2, nil)
 	rl.EndTextureMode()
 
 	img := rl.LoadImageFromTexture(rt.Texture)
@@ -372,6 +299,25 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 		return fmt.Errorf("failed to export screenshot to %s", cfg.ScreenshotPath)
 	}
 	return nil
+}
+
+func drawCursorAndPingRings(ter *terrain.Terrain, hoverPos vec.Vec3, hoverOK bool, pingPos vec.Vec3, pingTimer float64) {
+	if hoverOK {
+		ringY := float32(math.Max(hoverPos.Z, ter.WaterLevel)) + 0.20
+		rl.DrawCylinderWires(
+			rl.NewVector3(float32(hoverPos.X), ringY, float32(hoverPos.Y)),
+			1.6, 1.6, 0.1, 16, rl.NewColor(255, 255, 255, 170),
+		)
+	}
+	if pingTimer > 0 {
+		r := float32(1.5 + (1.5-pingTimer)*4.5)
+		alphaByte := uint8(vec.Clamp(pingTimer/1.5, 0, 1) * 230)
+		pingY := float32(math.Max(pingPos.Z, ter.WaterLevel)) + 0.25
+		rl.DrawCylinderWires(
+			rl.NewVector3(float32(pingPos.X), pingY, float32(pingPos.Y)),
+			r, r, 0.15, 20, rl.NewColor(90, 245, 130, alphaByte),
+		)
+	}
 }
 
 func buildRenderItems(snaps []sim.UnitSnapshot, alpha float64) []render.UnitRenderItem {
@@ -389,18 +335,18 @@ func buildRenderItems(snaps []sim.UnitSnapshot, alpha float64) []render.UnitRend
 			ShapeVariant: u.ShapeVariant,
 			Height:       u.Height,
 			Pos:          u.PrevPos.Lerp(u.Pos, alpha),
-			Z:           vec.Lerp(u.PrevZ, u.Z, alpha),
-			Angle:       lerpAngle(u.PrevAngle, u.Angle, alpha),
-			TurretAngle: lerpAngle(u.PrevTurretAngle, u.TurretAngle, alpha),
-			Pitch:       vec.Lerp(u.PrevPitch, u.Pitch, alpha),
-			Roll:        vec.Lerp(u.PrevRoll, u.Roll, alpha),
-			SuspZ:       vec.Lerp(u.PrevSuspZ, u.SuspZ, alpha),
-			SuspPitch:   vec.Lerp(u.PrevSuspPitch, u.SuspPitch, alpha),
-			SuspRoll:    vec.Lerp(u.PrevSuspRoll, u.SuspRoll, alpha),
-			Scale:       vec.Lerp(u.PrevScale, u.Scale, alpha),
-			Radius:      u.Radius,
-			VZ:          u.VZ,
-			Airborne:    u.Airborne,
+			Z:            vec.Lerp(u.PrevZ, u.Z, alpha),
+			Angle:        lerpAngle(u.PrevAngle, u.Angle, alpha),
+			TurretAngle:  lerpAngle(u.PrevTurretAngle, u.TurretAngle, alpha),
+			Pitch:        vec.Lerp(u.PrevPitch, u.Pitch, alpha),
+			Roll:         vec.Lerp(u.PrevRoll, u.Roll, alpha),
+			SuspZ:        vec.Lerp(u.PrevSuspZ, u.SuspZ, alpha),
+			SuspPitch:    vec.Lerp(u.PrevSuspPitch, u.SuspPitch, alpha),
+			SuspRoll:     vec.Lerp(u.PrevSuspRoll, u.SuspRoll, alpha),
+			Scale:        vec.Lerp(u.PrevScale, u.Scale, alpha),
+			Radius:       u.Radius,
+			VZ:           u.VZ,
+			Airborne:     u.Airborne,
 		}
 	}
 	return items
@@ -507,7 +453,7 @@ func drawBlastRings(view sim.View, alpha float64) {
 func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam rl.Camera3D) {
 	for i := range snaps {
 		u := &snaps[i]
-		if u.Wreck {
+		if !u.Kind.IsAlive() {
 			continue
 		}
 		if u.HP >= u.MaxHP-0.5 && !u.Sinking {
@@ -545,7 +491,19 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam rl.Camera3D
 	}
 }
 
-func drawPerfOverlay(view sim.View, world *sim.World, ter *terrain.Terrain, cam *Camera, tr *render.TerrainRenderer, in *InputState, hover vec.Vec3, hoverOK bool, cfg AppConfig, paused bool, spawnTeam int) {
+func drawPerfOverlay(
+	view sim.View,
+	world *sim.World,
+	ter *terrain.Terrain,
+	cam *Camera,
+	tr *render.TerrainRenderer,
+	in *InputState,
+	hover vec.Vec3,
+	hoverOK bool,
+	cfg AppConfig,
+	paused bool,
+	sandbox *sandboxState,
+) {
 	boxW := int32(460)
 	boxH := int32(84)
 	if cfg.Sandbox {
@@ -586,13 +544,8 @@ func drawPerfOverlay(view sim.View, world *sim.World, ter *terrain.Terrain, cam 
 	}
 	rl.DrawText(line3, 18, 62, 14, rl.NewColor(150, 228, 170, 255))
 
-	if cfg.Sandbox {
-		teamName := "BLUE"
-		if spawnTeam == 1 {
-			teamName = "RED"
-		}
-		line4 := fmt.Sprintf("Sandbox [%s]: 1-3=Tank 4=Boulder | RClick=drive B=brake | X=blast | T=team | Space/P=pause .=step | C=clear R=reset", teamName)
-		rl.DrawText(line4, 18, 86, 12, rl.NewColor(250, 215, 130, 255))
+	if cfg.Sandbox && sandbox != nil {
+		rl.DrawText(sandbox.overlayLine(), 18, 86, 12, rl.NewColor(250, 215, 130, 255))
 	}
 }
 

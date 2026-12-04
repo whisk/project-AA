@@ -51,25 +51,7 @@ uniform float shadowEnabled;
 uniform float shadowTexelSize;
 
 out vec4 finalColor;
-
-float shadowTapBilinear(vec2 uv, float cmpZ) {
-    vec2 texPos = uv / shadowTexelSize - vec2(0.5);
-    vec2 f = fract(texPos);
-    vec2 baseUV = (floor(texPos) + vec2(0.5)) * shadowTexelSize;
-
-    float d00 = texture(texture2, baseUV).r;
-    float d10 = texture(texture2, baseUV + vec2(shadowTexelSize, 0.0)).r;
-    float d01 = texture(texture2, baseUV + vec2(0.0, shadowTexelSize)).r;
-    float d11 = texture(texture2, baseUV + vec2(shadowTexelSize, shadowTexelSize)).r;
-
-    float s00 = (cmpZ <= d00) ? 1.0 : 0.0;
-    float s10 = (cmpZ <= d10) ? 1.0 : 0.0;
-    float s01 = (cmpZ <= d01) ? 1.0 : 0.0;
-    float s11 = (cmpZ <= d11) ? 1.0 : 0.0;
-
-    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
-}
-
+` + glslShadowTapBilinear + `
 float sampleWaterShadow(vec4 lightPos) {
     if (shadowEnabled < 0.5) return 1.0;
     vec3 proj = lightPos.xyz / max(lightPos.w, 0.0001);

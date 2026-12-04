@@ -85,38 +85,15 @@ type UnitRenderer struct {
 	rockShapes [3]rl.Mesh // 3 irregular fractured stone shapes (crag, slab, weathered boulder)
 	rockShard  rl.Mesh    // Tier-3 small angular stone/gravel shard
 
-	shader             rl.Shader
-	material           rl.Material
-	locLightVP         int32
-	locSunDir          int32
-	locTeamColor       int32
-	locTeamAccent      int32
-	locShadowEnabled   int32
-	locShadowTexelSize int32
-	locTerrainSize     int32
-	locHasTerrainCue   int32
+	lit litShader
 }
 
 // NewUnitRenderer compiles the unified unit/prop lit+shadowed shader and uploads all modular GPU meshes.
 // sunDir points TOWARD the sun in raylib Y-up coordinates (e.g. (-0.65, 0.52, -0.55)).
 func NewUnitRenderer(sunDir vec.Vec3) *UnitRenderer {
-	ur := &UnitRenderer{}
-	ur.shader = rl.LoadShaderFromMemory(unitLitVS, unitLitFS)
-	ur.locLightVP = rl.GetShaderLocation(ur.shader, "lightVP")
-	ur.locSunDir = rl.GetShaderLocation(ur.shader, "sunDir")
-	ur.locTeamColor = rl.GetShaderLocation(ur.shader, "teamColor")
-	ur.locTeamAccent = rl.GetShaderLocation(ur.shader, "teamAccent")
-	ur.locShadowEnabled = rl.GetShaderLocation(ur.shader, "shadowEnabled")
-	ur.locShadowTexelSize = rl.GetShaderLocation(ur.shader, "shadowTexelSize")
-	ur.locTerrainSize = rl.GetShaderLocation(ur.shader, "terrainSize")
-	ur.locHasTerrainCue = rl.GetShaderLocation(ur.shader, "hasTerrainCue")
-
-	s := sunDir.Norm()
-	rl.SetShaderValue(ur.shader, ur.locSunDir, []float32{float32(s.X), float32(s.Y), float32(s.Z)}, rl.ShaderUniformVec3)
-	rl.SetShaderValue(ur.shader, ur.locHasTerrainCue, []float32{0.0}, rl.ShaderUniformFloat)
-
-	ur.material = rl.LoadMaterialDefault()
-	ur.material.Shader = ur.shader
+	ur := &UnitRenderer{
+		lit: newLitShader(sunDir),
+	}
 
 	for c := chassisClass(0); c < chassisCount; c++ {
 		ur.classes[c] = buildChassisPartMeshes(c)
@@ -138,9 +115,7 @@ func (ur *UnitRenderer) BindTerrainCue(tr *TerrainRenderer) {
 		return
 	}
 	w, h := tr.WorldSize()
-	ur.material.GetMap(rl.MapSpecular).Texture = tr.CueTexture()
-	rl.SetShaderValue(ur.shader, ur.locTerrainSize, []float32{w, h}, rl.ShaderUniformVec2)
-	rl.SetShaderValue(ur.shader, ur.locHasTerrainCue, []float32{1.0}, rl.ShaderUniformFloat)
+	ur.lit.bindTerrainCue(tr.CueTexture(), w, h)
 }
 
 // Unload frees all cached GPU meshes and the unit shader.
@@ -172,10 +147,7 @@ func (ur *UnitRenderer) Unload() {
 		unloadIfValid(&ur.rockShapes[i])
 	}
 	unloadIfValid(&ur.rockShard)
-	if ur.shader.ID > 0 {
-		rl.UnloadShader(ur.shader)
-		ur.shader = rl.Shader{}
-	}
+	ur.lit.unload()
 }
 
 // DrawShadowPass renders all visible vehicles, detached parts, chunks, and scrap into the shadow depth FBO.
@@ -200,7 +172,7 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 	if ur == nil {
 		return
 	}
-	ur.bindShadowUniforms(sm)
+	ur.lit.bindShadow(sm)
 
 	lastMode := -1 // 0 = vehicle/wreck, 1 = stone/rock
 	lastTeam := -999
@@ -215,8 +187,7 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 			variant := it.ShapeVariant % 3
 			if lastMode != 1 || variant != lastRockVariant {
 				baseRGB, accentRGB := rockPalette(variant)
-				rl.SetShaderValue(ur.shader, ur.locTeamColor, baseRGB[:], rl.ShaderUniformVec3)
-				rl.SetShaderValue(ur.shader, ur.locTeamAccent, accentRGB[:], rl.ShaderUniformVec3)
+				ur.lit.setPalette(baseRGB, accentRGB)
 				lastMode = 1
 				lastRockVariant = variant
 			}
@@ -224,14 +195,13 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 			scorched := isItemScorched(it)
 			if lastMode != 0 || it.Team != lastTeam || scorched != lastScorched {
 				hullRGB, accentRGB := unitPalette(it.Team, scorched)
-				rl.SetShaderValue(ur.shader, ur.locTeamColor, hullRGB[:], rl.ShaderUniformVec3)
-				rl.SetShaderValue(ur.shader, ur.locTeamAccent, accentRGB[:], rl.ShaderUniformVec3)
+				ur.lit.setPalette(hullRGB, accentRGB)
 				lastMode = 0
 				lastTeam = it.Team
 				lastScorched = scorched
 			}
 		}
-		ur.drawItemMeshes(ter, it, ur.material)
+		ur.drawItemMeshes(ter, it, ur.lit.material)
 	}
 }
 
@@ -417,18 +387,6 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 		cY := 0.28 * h
 		drawOrigin := origin.Add(vec.V3(0, cY, 0)).Sub(up.Scale(cY))
 		rl.DrawMesh(ur.rockShard, mat, BasisMatrixScaled3(drawOrigin, fwd, up, right, r, h, r))
-	}
-}
-
-func (ur *UnitRenderer) bindShadowUniforms(sm *ShadowMap) {
-	if sm != nil && sm.Valid() {
-		ur.material.GetMap(rl.MapNormal).Texture = sm.DepthTexture()
-		rl.SetShaderValueMatrix(ur.shader, ur.locLightVP, sm.LightVP())
-		rl.SetShaderValue(ur.shader, ur.locShadowEnabled, []float32{1.0}, rl.ShaderUniformFloat)
-		rl.SetShaderValue(ur.shader, ur.locShadowTexelSize, []float32{1.0 / float32(sm.Size())}, rl.ShaderUniformFloat)
-	} else {
-		ur.material.GetMap(rl.MapNormal).Texture = rl.Texture2D{}
-		rl.SetShaderValue(ur.shader, ur.locShadowEnabled, []float32{0.0}, rl.ShaderUniformFloat)
 	}
 }
 

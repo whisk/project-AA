@@ -1,5 +1,54 @@
 package sim
 
+// EntityKind classifies an entity inside sim.World so selection, movement, targeting,
+// and UI code can distinguish living vehicles, structures, wreckage, rocks, and fading scrap
+// without ad-hoc Wreck/PartKind combinations.
+type EntityKind uint8
+
+const (
+	EntityVehicle   EntityKind = iota // Living mobile vehicle (selectable, commandable, targetable)
+	EntityStructure                   // Living static structure (HQ, factory, defence)
+	EntityWreck                       // Persistent Tier-1/Tier-2 vehicle wreck hull or detached part
+	EntityObstacle                    // Static rock outcrop or dynamic boulder / medium stone chunk
+	EntityScrap                       // Tier-3 small non-blocking fading scrap or gravel shard
+)
+
+// IsAlive reports whether k is an active living vehicle or structure.
+func (k EntityKind) IsAlive() bool {
+	return k == EntityVehicle || k == EntityStructure
+}
+
+// IsSelectable reports whether k can be selected by a player.
+func (k EntityKind) IsSelectable() bool {
+	return k == EntityVehicle || k == EntityStructure
+}
+
+// IsVehicle reports whether k is a living mobile vehicle.
+func (k EntityKind) IsVehicle() bool {
+	return k == EntityVehicle
+}
+
+// IsObstacle reports whether k is a map rock outcrop, loose boulder, or persistent stone chunk.
+func (k EntityKind) IsObstacle() bool {
+	return k == EntityObstacle
+}
+
+// IsScrap reports whether k is a small non-blocking Tier-3 fading shard.
+func (k EntityKind) IsScrap() bool {
+	return k == EntityScrap
+}
+
+// BreakCause distinguishes external blast splashes (directional away from epicenter) from
+// internal ammo cook-offs (radial 360° burst from the vehicle itself, hooked for Milestone 4)
+// and non-explosive impact/crushing destruction.
+type BreakCause uint8
+
+const (
+	BreakImpact BreakCause = iota
+	BreakExternalBlast
+	BreakInternalCookOff
+)
+
 // PartKind identifies either an assembled vehicle or an individual detached vehicle part /
 // progressive wreckage chunk / small scrap shard.
 type PartKind uint8

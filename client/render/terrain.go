@@ -66,26 +66,7 @@ uniform float shadowEnabled;
 uniform float shadowTexelSize;
 
 out vec4 finalColor;
-
-// Bilinear-filtered shadow comparison removes nearest-neighbor staircase artifacts on shadow edges.
-float shadowTapBilinear(vec2 uv, float cmpZ) {
-    vec2 texPos = uv / shadowTexelSize - vec2(0.5);
-    vec2 f = fract(texPos);
-    vec2 baseUV = (floor(texPos) + vec2(0.5)) * shadowTexelSize;
-
-    float d00 = texture(texture2, baseUV).r;
-    float d10 = texture(texture2, baseUV + vec2(shadowTexelSize, 0.0)).r;
-    float d01 = texture(texture2, baseUV + vec2(0.0, shadowTexelSize)).r;
-    float d11 = texture(texture2, baseUV + vec2(shadowTexelSize, shadowTexelSize)).r;
-
-    float s00 = (cmpZ <= d00) ? 1.0 : 0.0;
-    float s10 = (cmpZ <= d10) ? 1.0 : 0.0;
-    float s01 = (cmpZ <= d01) ? 1.0 : 0.0;
-    float s11 = (cmpZ <= d11) ? 1.0 : 0.0;
-
-    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
-}
-
+` + glslShadowTapBilinear + `
 float sampleShadowPCF(vec4 lightPos) {
     if (shadowEnabled < 0.5) return 1.0;
     vec3 proj = lightPos.xyz / max(lightPos.w, 0.0001);
@@ -221,17 +202,8 @@ type TerrainRenderer struct {
 	locShadowEnabled   int32
 	locShadowTexelSize int32
 
-	// Lit + shadowed shader for static props (rocks, HQs, factories, flags)
-	propShader             rl.Shader
-	propMat                rl.Material
-	propLocLightVP         int32
-	propLocSunDir          int32
-	propLocTeamColor       int32
-	propLocTeamAccent      int32
-	propLocShadowOn        int32
-	propLocShadowTexel     int32
-	propLocTerrainSize     int32
-	propLocHasTerrainCue   int32
+	// Lit + shadowed shader for static map markers (HQs, factories, flags)
+	propLit litShader
 
 	VisibleChunks int
 	TotalChunks   int
@@ -288,21 +260,8 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	rl.SetShaderValue(tr.shader, tr.locHighTint, rgbToFloat3(biome.HighTint), rl.ShaderUniformVec3)
 	rl.SetShaderValue(tr.shader, tr.locCliffEdgeCol, rgbToFloat3(biome.CliffEdge), rl.ShaderUniformVec3)
 
-	// 1b. Load unified lit/shadowed prop shader for rocks, HQs, factories, flags
-	tr.propShader = rl.LoadShaderFromMemory(unitLitVS, unitLitFS)
-	tr.propLocLightVP = rl.GetShaderLocation(tr.propShader, "lightVP")
-	tr.propLocSunDir = rl.GetShaderLocation(tr.propShader, "sunDir")
-	tr.propLocTeamColor = rl.GetShaderLocation(tr.propShader, "teamColor")
-	tr.propLocTeamAccent = rl.GetShaderLocation(tr.propShader, "teamAccent")
-	tr.propLocShadowOn = rl.GetShaderLocation(tr.propShader, "shadowEnabled")
-	tr.propLocShadowTexel = rl.GetShaderLocation(tr.propShader, "shadowTexelSize")
-	tr.propLocTerrainSize = rl.GetShaderLocation(tr.propShader, "terrainSize")
-	tr.propLocHasTerrainCue = rl.GetShaderLocation(tr.propShader, "hasTerrainCue")
-	rl.SetShaderValue(tr.propShader, tr.propLocSunDir, []float32{float32(sunVec.X), float32(sunVec.Y), float32(sunVec.Z)}, rl.ShaderUniformVec3)
-	rl.SetShaderValue(tr.propShader, tr.propLocTerrainSize, []float32{float32(ter.Width - 1), float32(ter.Height - 1)}, rl.ShaderUniformVec2)
-	rl.SetShaderValue(tr.propShader, tr.propLocHasTerrainCue, []float32{1.0}, rl.ShaderUniformFloat)
-	tr.propMat = rl.LoadMaterialDefault()
-	tr.propMat.Shader = tr.propShader
+	// 1b. Load unified lit/shadowed prop shader for HQs, factories, flags
+	tr.propLit = newLitShader(sunVec)
 
 	// 2. Build albedo/sector texture and shadow/cliff-AO/water cue texture
 	albedoImg := buildAlbedoImage(view)
@@ -315,7 +274,7 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	rl.SetTextureFilter(tr.cueTex, rl.FilterBilinear)
 	rl.SetTextureWrap(tr.cueTex, rl.WrapClamp)
 
-	tr.propMat.GetMap(rl.MapSpecular).Texture = tr.cueTex
+	tr.propLit.bindTerrainCue(tr.cueTex, float32(ter.Width-1), float32(ter.Height-1))
 
 	tr.material = rl.LoadMaterialDefault()
 	tr.material.Shader = tr.shader
@@ -382,9 +341,7 @@ func (tr *TerrainRenderer) Unload() {
 	rl.UnloadTexture(tr.albedoTex)
 	rl.UnloadTexture(tr.cueTex)
 	rl.UnloadShader(tr.shader)
-	if tr.propShader.ID > 0 {
-		rl.UnloadShader(tr.propShader)
-	}
+	tr.propLit.unload()
 }
 
 // DrawShadowPass renders solid 3D map props (rocks, HQs, factories, flags) into the active shadow FBO.
@@ -439,18 +396,11 @@ func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, 
 		rl.SetShaderValueMatrix(tr.shader, tr.locLightVP, sm.LightVP())
 		rl.SetShaderValue(tr.shader, tr.locShadowEnabled, []float32{1.0}, rl.ShaderUniformFloat)
 		rl.SetShaderValue(tr.shader, tr.locShadowTexelSize, []float32{texel}, rl.ShaderUniformFloat)
-
-		tr.propMat.GetMap(rl.MapNormal).Texture = sm.DepthTexture()
-		rl.SetShaderValueMatrix(tr.propShader, tr.propLocLightVP, sm.LightVP())
-		rl.SetShaderValue(tr.propShader, tr.propLocShadowOn, []float32{1.0}, rl.ShaderUniformFloat)
-		rl.SetShaderValue(tr.propShader, tr.propLocShadowTexel, []float32{texel}, rl.ShaderUniformFloat)
 	} else {
 		tr.material.GetMap(rl.MapNormal).Texture = rl.Texture2D{}
 		rl.SetShaderValue(tr.shader, tr.locShadowEnabled, []float32{0.0}, rl.ShaderUniformFloat)
-
-		tr.propMat.GetMap(rl.MapNormal).Texture = rl.Texture2D{}
-		rl.SetShaderValue(tr.propShader, tr.propLocShadowOn, []float32{0.0}, rl.ShaderUniformFloat)
 	}
+	tr.propLit.bindShadow(sm)
 
 	lod := 0
 	if orthoHeight > 720.0 {
@@ -847,8 +797,7 @@ func (tr *TerrainRenderer) drawMapMarkers(view sim.View, minX, minY, maxX, maxY 
 	ter := view.Terrain()
 	setTeam := func(owner int) {
 		hull, accent := markerPalette(owner)
-		rl.SetShaderValue(tr.propShader, tr.propLocTeamColor, hull[:], rl.ShaderUniformVec3)
-		rl.SetShaderValue(tr.propShader, tr.propLocTeamAccent, accent[:], rl.ShaderUniformVec3)
+		tr.propLit.setPalette(hull, accent)
 	}
 
 	for _, hq := range ter.Meta.HQs {
@@ -857,7 +806,7 @@ func (tr *TerrainRenderer) drawMapMarkers(view sim.View, minX, minY, maxX, maxY 
 		}
 		y := float32(ter.HeightAt(hq.Pos.X, hq.Pos.Y))
 		setTeam(hq.Player)
-		rl.DrawMesh(tr.hqMesh, tr.propMat, rl.MatrixTranslate(float32(hq.Pos.X), y, float32(hq.Pos.Y)))
+		rl.DrawMesh(tr.hqMesh, tr.propLit.material, rl.MatrixTranslate(float32(hq.Pos.X), y, float32(hq.Pos.Y)))
 	}
 
 	for _, fac := range ter.Meta.Factories {
@@ -866,7 +815,7 @@ func (tr *TerrainRenderer) drawMapMarkers(view sim.View, minX, minY, maxX, maxY 
 		}
 		y := float32(ter.HeightAt(fac.Pos.X, fac.Pos.Y))
 		setTeam(view.SectorOwner(fac.SectorID))
-		rl.DrawMesh(tr.factoryMesh, tr.propMat, rl.MatrixTranslate(float32(fac.Pos.X), y, float32(fac.Pos.Y)))
+		rl.DrawMesh(tr.factoryMesh, tr.propLit.material, rl.MatrixTranslate(float32(fac.Pos.X), y, float32(fac.Pos.Y)))
 	}
 
 	for _, sec := range ter.Meta.Sectors {
@@ -880,7 +829,7 @@ func (tr *TerrainRenderer) drawMapMarkers(view sim.View, minX, minY, maxX, maxY 
 		owner := view.SectorOwner(sec.ID)
 		setTeam(owner)
 		fx, fz := float32(sec.FlagPos.X), float32(sec.FlagPos.Y)
-		rl.DrawMesh(tr.flagMesh, tr.propMat, rl.MatrixTranslate(fx, y, fz))
+		rl.DrawMesh(tr.flagMesh, tr.propLit.material, rl.MatrixTranslate(fx, y, fz))
 		// Crisp capture radius ring (4 units)
 		rl.DrawCylinderWires(rl.NewVector3(fx, y+0.15, fz), 4.0, 4.0, 0.08, 24, teamColor(owner))
 	}
