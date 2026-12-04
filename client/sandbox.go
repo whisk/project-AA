@@ -103,6 +103,15 @@ func (sb *sandboxState) handleInput(
 			Arg:    "boulder",
 		})
 	}
+	if rl.IsKeyPressed(rl.KeyFive) {
+		world.Enqueue(sim.Command{
+			Kind:   sim.CmdSandboxSpawn,
+			Player: team,
+			Target: target,
+			Arg:    "artillery",
+			Value:  heading,
+		})
+	}
 	if rl.IsKeyPressed(rl.KeyX) {
 		world.Enqueue(sim.Command{
 			Kind:   sim.CmdSandboxBlast,

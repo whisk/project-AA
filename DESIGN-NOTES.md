@@ -141,3 +141,37 @@ Both adapters run with `CGO_ENABLED=0` inside `sim/...` and expose zero backend 
 ### Simplifications & Notes Going Into Milestone 4
 - **Group speed matching:** Deferred to Phase 2 per `PLAN.md` (fast tanks currently overtake slower cohorts cleanly on open ground while matching speed gently only when tailgating in a column).
 - **Wrecks, debris & suspension hooks already ready:** Milestone 4 weapons can build directly on Milestone 2/3's 3-tier `breakApart` + `BreakInternalCookOff`, `UnitSnapshot.SuspensionInstability()`, `OrderAttackUnit`/`OrderAttackMove`, and `NavGrid` + `SolidOccluder` raycasting.
+
+---
+
+## Phase 1 — Milestone 4: Weapons, Long-Range Ballistics, Recoil & Zeroing-In
+
+### Implemented
+- **Isolated `sim/combat` Subsystem (`sim/combat/combat.go`, `sim/combat/combat_test.go`):**
+  - Pure headless package importing only `vec` and `data` (enforced by `sim/arch_test.go` with zero sibling `sim/*` cross-imports).
+  - `EffectiveRange`: data-driven high-ground bonus (`+1.5%` per unit above target, capped at `+30%` in `weapons.json`).
+  - `SolveBallistic`: 3D parabolic trajectory solver (low-arc direct fire and high-arc artillery) with 3-pass iterative moving-target lead.
+  - `CheckLineOfFire`: samples predicted arcs at `<= 0.5u` steps against terrain heightmap, static obstacles/buildings, and Tier-1/2 wrecks.
+  - `ApplyBallisticSpread` & `ZeroInMultiplier`: speed-preserving azimuth/elevation dispersion and static bracketing curve.
+  - `StepProjectile`: 60 Hz substep flight with `<= 0.45u` swept collision intervals (zero tunneling even at `155 u/s`) against terrain, water, bounds, and entity hit volumes.
+- **Long-Range High-Velocity Combat, Dispersion & Static Zeroing-In (`data/files/weapons.json`, `data/files/units.json`, `sim/combat.go`, `sim/orders.go`, `sim/world.go`):**
+  - Scaled weapon ranges ~2.7–3× (`light_cannon: 60`, `medium_cannon: 76`, `heavy_cannon_tank: 92`, `super_heavy_twin: 108`, `turret_gun: 88`, `static_heavy_cannon: 118`, `howitzer: 165`) and sight radii proportionally, with high-velocity tank shells (`130–155 u/s`) suited to `1024–2048` battlefields.
+  - Peak-centered triangular dispersion (`spreadRad` per weapon in `weapons.json`) with moving/suspension-instability penalty (`+65%` at full speed, up to `~1.98×` while bouncing on rough terrain).
+  - **Bracketing / Zeroing-In:** When both shooter and target stay within `zeroInMoveTolerance` (`4.0u`) of where the firing streak started, consecutive shots tighten dispersion by `0.62×` per shot down to `0.14×` (`100% → 62% → 38% → 24% → 15% → 14%`), resetting when either relocates `> 4.0u` or switches targets.
+  - **Turret Aiming & Stability:** Independent class-scaled turret rotation (`TurretAngle`) with ballistic solve computed along the target bearing (breaking the muzzle-offset feedback oscillation at close range) and a `1.6 s` `turretHoldTimer` before smoothly recentering to hull angle.
+  - **Dual-Cannon Modes (`salvo` + `salvoDelaySec`):** Supports both simultaneous strictly-parallel twin salvos (`salvoDelaySec == 0` sharing one rolled spread, e.g. `super_heavy_twin`) and staggered alternating barrels (`salvoDelaySec: 0.45s` on `heavy_cannon_tank`, independent left/right barrel aiming + independent `Recoil`/`Recoil2` animations).
+  - **3-Layer Recoil & Exact Barrel-Tip Alignment:** Firing applies a physical backward Box2D impulse (`phys.World.ApplyBodyImpulse`, safe-guarded near cliff edges/deep water), boosted suspension rock (`kickRecoilSuspension`), and hydraulic gun-barrel stroke (`0.62u`/`0.95u`/`1.35u`). Muzzle flashes, gun smoke, and shells spawn at the exact rendered gun barrel tips (`2.60u` Light, `3.71u` Medium, `5.46u` Heavy, `±0.38u` twin offset).
+  - **Artillery (`artillery` / `howitzer`, pulled forward into M4):** Distinct self-propelled howitzer 3D mesh (long narrow hull, front cab, rear recoil spade, open-top rear casemate, `36°`-elevated barrel with cradle-axis recoil), variable-charge `~50°` high-arc ballistic solver (soaring cleanly over hills/cliffs without hitting the camera clip plane), `FireWhenStopped`, `MinRange = 35u` with reverse-gear backoff when enemies close in, sandbox key `5`, starter squads, and `TestArtilleryHighArcOverHillMinRangeAndFireWhenStopped`.
+  - **Orders & Impacts:** Nearest-enemy Phase 1 auto-targeting, `CmdAttack` (repositions if out of range or LOF-blocked), `CmdAttackMove` (pauses to engage, then resumes), and **`CmdAttackGround`** (`G` + click force-fire ground ignoring LOF). Direct hits trigger full damage + `BreakInternalCookOff` on kill, plus radial blast knockback & friendly-fire splash; destroyed `PartBuilding` obstacles shatter into rubble and update `NavGrid`/`HPAStar`.
+- **Combat Visuals (`client/render/effects.go`, `client/render/units.go`, `client/selection.go`, `client/app.go`):**
+  - Interpolated 3D glowing shells with velocity-scaled tracer streaks clamped to traveled distance from `StartPos` (never poking behind turrets) plus ground-projection altitude shadow dots.
+  - Crisp short muzzle flashes + drifting gun smoke (`RecentShots()`), land explosion fireballs/shockwaves/rising dark smoke, independent left/right Heavy gun barrel recoil, amber-orange `G` Attack-Ground reticle/order traces, and a single-selected-unit weapon range ring of translucent red dots (terrain-draped with live high-ground `EffectiveRange` extension, plus an inner amber-red `minRange` ring for Artillery; hidden when 2+ units are selected).
+- **`-scene ballistics` & Two-Layer Combat Test Suite (`sim/sandbox_gauntlets.go`, `sim/combat_test.go`, `data/data_test.go`):**
+  - 3-lane `320×256` proving ground (zero scripted `onTickHook`s — North hill occlusion uses genuine `CmdAttackGround`, Center `+14u` plateau vs valley tank at `84u`, South live 7v7 mixed firefight with Artillery).
+  - **Layer 1 (synthetic fixtures, immune to JSON balance edits):** `TestCombatMechanicsTurretAimRecoilFriendlyFireAndDeterminism`, `TestCombatMechanicsHillOcclusionHighGroundAndAttackGround`, `TestCombatMechanicsAccuracyMovingPenaltyAndZeroIn`, `TestCombatMechanicsDualCannonParallelAndStaggered`, `TestCombatMechanicsHighArcMinRangeAndFireWhenStopped`, and `TestCombatMechanicsAttackMoveEngagesAndResumes`.
+  - **Layer 2 (universal live-roster sweeps):** `TestRosterBallisticReachabilityAndWeaponContracts` (dynamically verifies ballistic reachability and live firing/salvo/minRange/FireWhenStopped contracts for every armed unit & weapon in `units.json`/`weapons.json`) and `TestRosterAllCombatUnitsBrawlAndBallisticsSceneDeterminism`.
+  - `BenchmarkWorldStep_50Units` with live 25v25 combat: `~0.43 ms/tick` on Apple M1 Pro.
+
+### Simplifications (Phase 1 Scope)
+- Per `PLAN.md`, Phase 1 uses nearest-enemy targeting with clear LOF (no overkill avoidance, target scoring, stances, or facing-armor multipliers yet — deferred to Phase 2).
+- Pure Milestone 2 physics proving grounds (`push`, `blast`, `cliff`, `wrecks`, `water`, `suspension`) set `WorldConfig.DisableCombat = true` so their Blue/Red visual-contrast units remain isolated physics tests.

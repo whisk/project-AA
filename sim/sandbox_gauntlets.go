@@ -721,3 +721,161 @@ func BuildPathHugeGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 	}
 	return w, SandboxCamHint{X: 1024, Y: 1024, Zoom: 1850}, groups, nil
 }
+
+// BallisticsSceneIDs exposes the key actor unit IDs inside BuildBallisticsScene for automated testing.
+type BallisticsSceneIDs struct {
+	HillShooterBlue uint32
+	HillCoveredRed  uint32
+	HighGroundBlue  uint32
+	LowGroundRed    uint32
+}
+
+// BuildBallisticsScene creates the Milestone 4 long-range weapons & ballistics proving ground
+// (-scene ballistics) on a 320x256 battlefield with 3 clear side-by-side lanes:
+//   - North lane (y~48): tall hill ridge between two medium tanks 60u apart (direct high-velocity shots hit the hillside; covered tank stays safe)
+//   - Center lane (y~128): Blue medium tank on +14u cliff plateau (91.9u range) outranging an identical Red medium tank 84u away in the valley (76u range), bracketing and zeroing in across consecutive shots
+//   - South lane (y~204): live 6v6 mixed-squad long-range firefight across rocky cover
+func BuildBallisticsScene(seed int64, gd *data.GameData, factory phys.Factory) (*World, SandboxCamHint, BallisticsSceneIDs, error) {
+	const W, H = 320, 256
+	surfCols := (W + mapfmt.SurfaceCellSize - 1) / mapfmt.SurfaceCellSize
+	surfRows := (H + mapfmt.SurfaceCellSize - 1) / mapfmt.SurfaceCellSize
+	waterLevel := gd.Physics.WaterLevel
+	if waterLevel <= 0 {
+		waterLevel = 2.0
+	}
+	baseH := waterLevel + 2.5
+
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "sandbox_ballistics",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: waterLevel,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, surfCols*surfRows),
+	}
+
+	rockIDSurf, _ := gd.Surfaces.SurfaceID("rock")
+	rubbleID, _ := gd.Surfaces.SurfaceID("rubble")
+	roadID, _ := gd.Surfaces.SurfaceID("road")
+
+	rectMask := func(x, y, x0, y0, x1, y1, edge float64) float64 {
+		mx := vec.Smoothstep(x0-edge, x0+edge, x) * (1.0 - vec.Smoothstep(x1-edge, x1+edge, x))
+		my := vec.Smoothstep(y0-edge, y0+edge, y) * (1.0 - vec.Smoothstep(y1-edge, y1+edge, y))
+		return mx * my
+	}
+
+	for y := 0; y < H; y++ {
+		fy := float64(y)
+		for x := 0; x < W; x++ {
+			fx := float64(x)
+			h := baseH
+
+			// Lane 1 (North): steep rounded hill ridge at (160, 48) blocking direct high-velocity LOF
+			hillD := math.Hypot((fx-160.0)/10.5, (fy-48.0)/18.0)
+			if hillD < 1.25 {
+				h = math.Max(h, baseH+10.5*(1.0-vec.Smoothstep(0.22, 1.20, hillD)))
+			}
+
+			// Lane 2 (Center): flat-topped +14u high-ground cliff plateau on the west side (x=24..88, y=100..156)
+			plat := rectMask(fx, fy, 26, 102, 88, 154, 2.4)
+			h = math.Max(h, vec.Lerp(baseH, baseH+14.0, plat))
+
+			// Gentle natural undulation in the South long-range firefight valley
+			if fy > 168 {
+				h += 0.45 * math.Sin(fx*0.045) * math.Cos(fy*0.055)
+			}
+
+			pkg.Heights[y*W+x] = float32(h)
+		}
+	}
+
+	for cy := 0; cy < surfRows; cy++ {
+		wy := clampF64(float64(cy*mapfmt.SurfaceCellSize)+1.0, 0, float64(H-1))
+		for cx := 0; cx < surfCols; cx++ {
+			wx := clampF64(float64(cx*mapfmt.SurfaceCellSize)+1.0, 0, float64(W-1))
+			hv := float64(pkg.Heights[int(wy)*W+int(wx)])
+			idx := cy*surfCols + cx
+			if hv > baseH+2.6 && hv < baseH+13.2 {
+				pkg.Surfaces[idx] = rockIDSurf
+			} else if math.Abs(wy-128.0) < 6.0 && wx > 96 && wx < 200 {
+				pkg.Surfaces[idx] = roadID
+			} else if wy > 180 && wy < 230 && math.Abs(wx-160.0) < 38.0 {
+				pkg.Surfaces[idx] = rubbleID
+			}
+		}
+	}
+
+	// Cover rocks flanking the South long-range firefight valley
+	coverRocks := []struct {
+		pos vec.Vec2
+		r   float64
+	}{
+		{vec.V2(160, 184), 4.0},
+		{vec.V2(160, 224), 4.2},
+		{vec.V2(138, 204), 3.4},
+		{vec.V2(182, 204), 3.4},
+	}
+	for i, cr := range coverRocks {
+		const sides = 7
+		poly := make([]vec.Vec2, sides)
+		for k := 0; k < sides; k++ {
+			ang := float64(k) * (2.0 * math.Pi / float64(sides))
+			rad := cr.r * (0.85 + 0.20*math.Sin(float64(k*3+i)))
+			poly[k] = cr.pos.Add(vec.FromAngle(ang).Scale(rad))
+		}
+		pkg.Meta.Obstacles = append(pkg.Meta.Obstacles, mapfmt.ObstacleSpec{
+			ID:      i + 1,
+			Type:    "rock",
+			Pos:     cr.pos,
+			Scale:   cr.r,
+			Height:  cr.r * 1.25,
+			Polygon: poly,
+		})
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := NewWorld(ter, gd, WorldConfig{Seed: seed, PhysFactory: factory})
+
+	var ids BallisticsSceneIDs
+
+	// Lane 1 (North): Blue & Red Medium Tanks 60u apart (inside 76u range) with a 10.5u hill directly between them.
+	// Blue receives a genuine CmdAttackGround order toward the Red tank's position (zero scripted hooks!):
+	// shells slam harmlessly into the hill, and giving Blue any player order immediately replaces it.
+	ids.HillShooterBlue = w.SpawnUnit("medium_tank", 0, vec.V2(130, 48), 0, false)
+	ids.HillCoveredRed = w.SpawnUnit("medium_tank", 1, vec.V2(190, 48), math.Pi, false)
+	w.Enqueue(Command{Kind: CmdAttackGround, Player: 0, UnitIDs: []uint32{ids.HillShooterBlue}, Target: vec.V2(190, 48)})
+	w.Enqueue(Command{Kind: CmdHoldPosition, Player: 1, UnitIDs: []uint32{ids.HillCoveredRed}})
+
+	// Lane 2 (Center): Elevated Blue Medium Tank (+14u -> 91.96u range) vs Valley Red Medium Tank (76u range) at 84.0u distance
+	ids.HighGroundBlue = w.SpawnUnit("medium_tank", 0, vec.V2(84, 128), 0, false)
+	ids.LowGroundRed = w.SpawnUnit("medium_tank", 1, vec.V2(168, 128), math.Pi, false)
+	w.Enqueue(Command{Kind: CmdHoldPosition, Player: 0, UnitIDs: []uint32{ids.HighGroundBlue}})
+	w.Enqueue(Command{Kind: CmdHoldPosition, Player: 1, UnitIDs: []uint32{ids.LowGroundRed}})
+
+	// Lane 3 (South): Live combined-arms firefight (tanks + long-range high-arc artillery) across cover rocks
+	blueSquad := []uint32{
+		w.SpawnUnit("heavy_tank", 0, vec.V2(82, 204), 0, false),
+		w.SpawnUnit("medium_tank", 0, vec.V2(72, 192), 0, false),
+		w.SpawnUnit("medium_tank", 0, vec.V2(72, 216), 0, false),
+		w.SpawnUnit("light_tank", 0, vec.V2(62, 186), 0, false),
+		w.SpawnUnit("light_tank", 0, vec.V2(62, 204), 0, false),
+		w.SpawnUnit("light_tank", 0, vec.V2(62, 222), 0, false),
+		w.SpawnUnit("artillery", 0, vec.V2(46, 204), 0, false),
+	}
+	redSquad := []uint32{
+		w.SpawnUnit("heavy_tank", 1, vec.V2(238, 204), math.Pi, false),
+		w.SpawnUnit("medium_tank", 1, vec.V2(248, 192), math.Pi, false),
+		w.SpawnUnit("medium_tank", 1, vec.V2(248, 216), math.Pi, false),
+		w.SpawnUnit("light_tank", 1, vec.V2(258, 186), math.Pi, false),
+		w.SpawnUnit("light_tank", 1, vec.V2(258, 204), math.Pi, false),
+		w.SpawnUnit("light_tank", 1, vec.V2(258, 222), math.Pi, false),
+		w.SpawnUnit("artillery", 1, vec.V2(274, 204), math.Pi, false),
+	}
+	w.Enqueue(Command{Kind: CmdAttackMove, Player: 0, UnitIDs: blueSquad, Target: vec.V2(205, 204)})
+	w.Enqueue(Command{Kind: CmdAttackMove, Player: 1, UnitIDs: redSquad, Target: vec.V2(115, 204)})
+
+	return w, SandboxCamHint{X: 160, Y: 130, Zoom: 196}, ids, nil
+}

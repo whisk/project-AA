@@ -6,7 +6,9 @@ import (
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/client/ui"
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim"
+	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
@@ -114,5 +116,65 @@ func TestResolveLeftButtonActionsTrackpadTapAndDrag(t *testing.T) {
 	sel, down, _ = resolveLeftButtonActions(false, false, false, false, evAlt, true, false)
 	if sel || down {
 		t.Fatalf("option-click must not trigger selection, got sel=%v down=%v", sel, down)
+	}
+}
+
+func TestSingleSelectedUnitAndEffectiveRangeAlongDir(t *testing.T) {
+	snaps := []sim.UnitSnapshot{
+		{ID: 1, Kind: sim.EntityVehicle, TypeKey: "medium_tank", Team: 0},
+		{ID: 2, Kind: sim.EntityVehicle, TypeKey: "artillery", Team: 0},
+		{ID: 3, Kind: sim.EntityWreck, TypeKey: "medium_tank", Team: -1},
+	}
+
+	s := newSelectionState()
+	// 0 selected -> nil
+	if got := s.singleSelectedUnit(snaps); got != nil {
+		t.Fatalf("expected nil with 0 selected, got %v", got)
+	}
+	// 1 living unit selected -> returns that unit
+	s.selected[2] = true
+	if got := s.singleSelectedUnit(snaps); got == nil || got.ID != 2 {
+		t.Fatalf("expected unit ID 2 with 1 selected, got %v", got)
+	}
+	// 2 units selected -> nil (avoid overlapping range circles)
+	s.selected[1] = true
+	if got := s.singleSelectedUnit(snaps); got != nil {
+		t.Fatalf("expected nil with 2 selected, got %v", got)
+	}
+	// 1 wreck selected -> nil
+	s.clear()
+	s.selected[3] = true
+	if got := s.singleSelectedUnit(snaps); got != nil {
+		t.Fatalf("expected nil for non-living wreck, got %v", got)
+	}
+
+	// Build a 256x256 terrain with a +14u western plateau (x <= 100) overlooking a z=0 eastern valley (x > 100)
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("data.LoadEmbedded: %v", err)
+	}
+	const w, h = 256, 256
+	heights := make([]float32, w*h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x <= 100 {
+				heights[y*w+x] = 14.0
+			}
+		}
+	}
+	ter := &terrain.Terrain{Width: w, Height: h, Heights: heights}
+
+	wDef := gd.Weapons.Weapons["medium_cannon"]
+	origin := vec.V2(90, 128)
+	// Looking west (still on +14u plateau): exact base range
+	rWest := effectiveRangeAlongDir(origin, 14.0, vec.V2(-1, 0), wDef, gd.Weapons, ter)
+	if math.Abs(rWest-wDef.Range) > 0.1 {
+		t.Fatalf("flat plateau range: want %.2f, got %.2f", wDef.Range, rWest)
+	}
+	// Looking east (into z=0 valley, dh=+14u -> +21% bonus): extends to ~91.96u
+	wantEast := wDef.Range * (1.0 + 14.0*gd.Weapons.HighGroundRangeBonusPerUnit)
+	rEast := effectiveRangeAlongDir(origin, 14.0, vec.V2(1, 0), wDef, gd.Weapons, ter)
+	if math.Abs(rEast-wantEast) > 0.5 {
+		t.Fatalf("high-ground valley range: want %.2f, got %.2f", wantEast, rEast)
 	}
 }

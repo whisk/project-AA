@@ -128,7 +128,9 @@ func (sr *sceneRenderer) drawScene3D(
 		sr.ur.Draw(sr.sm, ter, items, minX, minY, maxX, maxY)
 	}
 	sr.tr.DrawWater(sr.sm, rlCam.Position, minX, minY, maxX, maxY, waterTime)
-	drawBlastRings(view, alpha)
+	render.DrawProjectiles(view, ter, alpha, minX, minY, maxX, maxY)
+	render.DrawShots(view, alpha, minX, minY, maxX, maxY)
+	render.DrawBlasts(view, alpha)
 	cam.End3D()
 }
 
@@ -300,10 +302,12 @@ func Run(view sim.View, cfg AppConfig) error {
 		sr.drawShadowPass(ter, renderItems, minX, minY, maxX, maxY, cam.OrthoHeight)
 		sr.drawScene3D(view, cam, renderItems, minX, minY, maxX, maxY, alpha, rl.GetTime())
 
-		// Always-on-top 2D screen-space tactical overlays: path traces, queued legs, corner brackets, click pings
-		sel.drawOverlays2D(ter, snaps, alpha, cam)
+		// Always-on-top 2D screen-space tactical overlays: single-unit range ring, path traces, corner brackets, click pings
+		sel.drawOverlays2D(ter, view.GameData(), snaps, alpha, cam)
 		if sel.attackMoveArmed {
-			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY)
+			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(248, 86, 78, 240))
+		} else if sel.attackGroundArmed {
+			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(255, 166, 56, 245))
 		}
 
 		// 2D screen-space HP bars (damaged or selected units; Alt shows all living units)
@@ -372,8 +376,10 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 				sel.selected[snaps[i].ID] = true
 			}
 		}
-		sel.drawOverlays2D(ter, snaps, 1.0, cam)
+		sel.drawOverlays2D(ter, view.GameData(), snaps, 1.0, cam)
 		drawUnitStatusBars(snaps, 1.0, cam, sel, false)
+	} else if len(snaps) > 0 {
+		drawUnitStatusBars(snaps, 1.0, cam, nil, false)
 	}
 	rl.EndTextureMode()
 
@@ -386,17 +392,16 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	return nil
 }
 
-func drawAttackMoveReticle2D(mx, my float32) {
+func drawAttackMoveReticle2D(mx, my float32, col rl.Color) {
 	c := rl.NewVector2(mx, my)
 	shadow := rl.NewColor(10, 14, 18, 180)
-	red := rl.NewColor(248, 86, 78, 240)
 	rl.DrawRing(c, 8.5, 11.5, 0, 360, 24, shadow)
-	rl.DrawRing(c, 9.2, 10.8, 0, 360, 24, red)
+	rl.DrawRing(c, 9.2, 10.8, 0, 360, 24, col)
 	const gap, outer float32 = 5.0, 14.0
-	rl.DrawLineEx(rl.NewVector2(mx-outer, my), rl.NewVector2(mx-gap, my), 1.8, red)
-	rl.DrawLineEx(rl.NewVector2(mx+gap, my), rl.NewVector2(mx+outer, my), 1.8, red)
-	rl.DrawLineEx(rl.NewVector2(mx, my-outer), rl.NewVector2(mx, my-gap), 1.8, red)
-	rl.DrawLineEx(rl.NewVector2(mx, my+gap), rl.NewVector2(mx, my+outer), 1.8, red)
+	rl.DrawLineEx(rl.NewVector2(mx-outer, my), rl.NewVector2(mx-gap, my), 1.8, col)
+	rl.DrawLineEx(rl.NewVector2(mx+gap, my), rl.NewVector2(mx+outer, my), 1.8, col)
+	rl.DrawLineEx(rl.NewVector2(mx, my-outer), rl.NewVector2(mx, my-gap), 1.8, col)
+	rl.DrawLineEx(rl.NewVector2(mx, my+gap), rl.NewVector2(mx, my+outer), 1.8, col)
 }
 
 func buildRenderItems(snaps []sim.UnitSnapshot, alpha float64) []render.UnitRenderItem {
@@ -424,6 +429,8 @@ func buildRenderItems(snaps []sim.UnitSnapshot, alpha float64) []render.UnitRend
 			SuspPitch:    vec.Lerp(u.PrevSuspPitch, u.SuspPitch, alpha),
 			SuspRoll:     vec.Lerp(u.PrevSuspRoll, u.SuspRoll, alpha),
 			Scale:        vec.Lerp(u.PrevScale, u.Scale, alpha),
+			Recoil:       vec.Lerp(u.PrevRecoil, u.Recoil, alpha),
+			Recoil2:      vec.Lerp(u.PrevRecoil2, u.Recoil2, alpha),
 			Radius:       u.Radius,
 			VZ:           u.VZ,
 			Airborne:     u.Airborne,
@@ -439,7 +446,12 @@ func unitKindFor(typeKey string, wreck bool) render.UnitKind {
 			return render.UnitWreckHeavy
 		}
 		return render.UnitHeavyTank
-	case "medium_tank", "artillery":
+	case "artillery":
+		if wreck {
+			return render.UnitWreckArtillery
+		}
+		return render.UnitArtillery
+	case "medium_tank":
 		if wreck {
 			return render.UnitWreckMedium
 		}
@@ -461,73 +473,6 @@ func lerpAngle(a, b, t float64) float64 {
 		diff += 2 * math.Pi
 	}
 	return a + diff*t
-}
-
-func drawBlastRings(view sim.View, alpha float64) {
-	blasts := view.RecentBlasts()
-	if len(blasts) == 0 {
-		return
-	}
-	curTick := float64(view.Tick()) + alpha
-	maxAge := float64(view.GameData().Physics.TickRate) * 0.55
-	if maxAge <= 1 {
-		maxAge = 16
-	}
-	for _, b := range blasts {
-		age := curTick - float64(b.Tick)
-		dur := maxAge
-		if b.InWater {
-			dur = maxAge * 1.45
-		}
-		if age < 0 || age > dur {
-			continue
-		}
-		t := age / dur
-		if b.InWater {
-			// Water explosion plume or cliff-plunge entry splash: expanding white/cyan surface wave rings + spray column
-			surfY := float32(b.Z) + 0.08
-			ring1R := float32(0.9 + b.Radius*0.72*t)
-			a1 := uint8(vec.Clamp(1.0-t, 0, 1) * 235)
-			pos := rl.NewVector3(float32(b.Pos.X), surfY, float32(b.Pos.Y))
-			rl.DrawCylinderWires(pos, ring1R, ring1R, 0.08, 28, rl.NewColor(225, 246, 255, a1))
-			if t > 0.14 {
-				t2 := (t - 0.14) / 0.86
-				ring2R := float32(0.7 + b.Radius*0.50*t2)
-				a2 := uint8(vec.Clamp(1.0-t2, 0, 1) * 185)
-				rl.DrawCylinderWires(pos, ring2R, ring2R, 0.06, 24, rl.NewColor(168, 224, 248, a2))
-			}
-			// Parabolic rising & collapsing water plume column
-			plumeEnd := 0.62
-			peakH := 5.8
-			baseR := 2.4
-			if b.SplashOnly {
-				plumeEnd = 0.48
-				peakH = vec.Clamp(b.Radius*0.55, 1.8, 4.2)
-				baseR = vec.Clamp(b.Radius*0.26, 0.9, 1.8)
-			}
-			if t < plumeEnd {
-				u := t / plumeEnd
-				arc := 4.0 * u * (1.0 - u) // smooth 0 -> 1 -> 0 vertical fountain arc
-				colH := float32(math.Max(0.25, peakH*arc))
-				colRBot := float32(baseR * (0.65 + 0.55*u))
-				colRTop := float32(baseR * (0.28 + 0.45*u))
-				pa := uint8(vec.Clamp((1.0-u*0.85)*195, 0, 210))
-				rl.DrawCylinder(pos, colRTop, colRBot, colH, 14, rl.NewColor(224, 245, 255, pa))
-				capPos := rl.NewVector3(float32(b.Pos.X), surfY+colH, float32(b.Pos.Y))
-				rl.DrawSphere(capPos, colRTop*1.25, rl.NewColor(242, 252, 255, uint8(float64(pa)*0.9)))
-			}
-			continue
-		}
-
-		r := float32(1.5 + b.Radius*t)
-		a := uint8(vec.Clamp(1.0-t, 0, 1) * 235)
-		pos := rl.NewVector3(float32(b.Pos.X), float32(b.Z)+0.35, float32(b.Pos.Y))
-		rl.DrawCylinderWires(pos, r, r, 0.25, 28, rl.NewColor(255, 195, 75, a))
-		if t < 0.35 {
-			fa := uint8((1.0 - t/0.35) * 180)
-			rl.DrawSphere(pos, float32(2.2+t*6.0), rl.NewColor(255, 155, 50, fa))
-		}
-	}
 }
 
 func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, sel *selectionState, showAll bool) {
@@ -695,7 +640,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 		{"Left-Click / Drag", "Select unit or box-select squad (Shift adds/toggles)"},
 		{"Double-Click Unit", "Select all on-screen units of same type"},
 		{"Right-Click", "Move to ground or attack enemy (Shift queues)"},
-		{"A / S / H", "Attack-Move / Stop / Hold Position"},
+		{"A / G / S / H", "Attack-Move / Attack-Ground / Stop / Hold"},
 		{"Ctrl+0..9 / 0..9", "Assign / recall control group (double-tap centers)"},
 		{"Alt (hold) / Esc", "Show all HP bars / Cancel or clear selection"},
 	})
@@ -710,7 +655,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 
 	if sandbox {
 		drawSection(y, "SANDBOX TOOLS", []helpRow{
-			{"1 / 2 / 3 / 4", "Spawn Light / Medium / Heavy tank / Boulder"},
+			{"1 / 2 / 3 / 4 / 5", "Light / Med / Heavy / Boulder / Artillery"},
 			{"T / X / B", "Toggle team (Blue/Red) / Detonate blast / Brake all"},
 			{"C / R", "Clear all units / Reset current scene"},
 		})

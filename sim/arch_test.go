@@ -59,6 +59,15 @@ func TestArchitectureImports(t *testing.T) {
 				}
 			}
 
+			// sim/combat subsystem isolation: must not import sibling sim/* subsystems
+			if strings.HasPrefix(rel, "sim/combat/") {
+				if strings.Contains(path, "/sim/phys") ||
+					strings.Contains(path, "/sim/terrain") ||
+					strings.Contains(path, "/sim/path") {
+					t.Errorf("subsystem cross-import in %s: %q", rel, path)
+				}
+			}
+
 			// ai / ai/* rules
 			if strings.HasPrefix(rel, "ai/") {
 				if strings.Contains(path, "raylib") || strings.Contains(path, "/client") {

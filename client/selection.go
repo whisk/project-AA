@@ -6,7 +6,9 @@ import (
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/client/ui"
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim"
+	"github.com/whisk/project-aa/sim/combat"
 	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
@@ -35,7 +37,8 @@ type selectionState struct {
 	boxStartHover vec.Vec3
 	boxStartOK    bool
 
-	attackMoveArmed bool
+	attackMoveArmed   bool
+	attackGroundArmed bool
 
 	lastClickUnit uint32
 	lastClickTime float64
@@ -58,6 +61,7 @@ func (s *selectionState) clear() {
 		delete(s.selected, id)
 	}
 	s.attackMoveArmed = false
+	s.attackGroundArmed = false
 	s.boxDragging = false
 }
 
@@ -165,22 +169,29 @@ func (s *selectionState) handleInput(
 	altDown := rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt)
 	rlCam := cam.RaylibCamera()
 
-	// 1. Escape cancels attack-move first, then clears selection (unless Help panel already consumed Esc)
+	// 1. Escape cancels armed attack modes first, then clears selection (unless Help panel already consumed Esc)
 	if !escConsumed && rl.IsKeyPressed(rl.KeyEscape) {
-		if s.attackMoveArmed {
+		if s.attackMoveArmed || s.attackGroundArmed {
 			s.attackMoveArmed = false
+			s.attackGroundArmed = false
 		} else {
 			s.clear()
 		}
 	}
 
-	// 2. Unit order hotkeys: A (attack-move), S (stop), H (hold position)
+	// 2. Unit order hotkeys: A (attack-move), G (attack-ground / force-fire), S (stop), H (hold position)
 	if len(s.selected) > 0 {
 		if rl.IsKeyPressed(rl.KeyA) {
 			s.attackMoveArmed = !s.attackMoveArmed
+			s.attackGroundArmed = false
+		}
+		if rl.IsKeyPressed(rl.KeyG) {
+			s.attackGroundArmed = !s.attackGroundArmed
+			s.attackMoveArmed = false
 		}
 		if rl.IsKeyPressed(rl.KeyS) {
 			s.attackMoveArmed = false
+			s.attackGroundArmed = false
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdStop,
 				Player:  -1,
@@ -189,6 +200,7 @@ func (s *selectionState) handleInput(
 		}
 		if rl.IsKeyPressed(rl.KeyH) {
 			s.attackMoveArmed = false
+			s.attackGroundArmed = false
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdHoldPosition,
 				Player:  -1,
@@ -213,8 +225,8 @@ func (s *selectionState) handleInput(
 			}
 			continue
 		}
-		// In sandbox mode, bare 1-4 spawn tanks/boulders; Alt+0-9 (or bare 5-9/0) recall control groups
-		if sandboxMode && !altDown && g >= 1 && g <= 4 {
+		// In sandbox mode, bare 1-5 spawn tanks/boulders/artillery; Alt+0-9 (or bare 6-9/0) recall control groups
+		if sandboxMode && !altDown && g >= 1 && g <= 5 {
 			continue
 		}
 		if len(s.groups[g]) == 0 {
@@ -240,23 +252,31 @@ func (s *selectionState) handleInput(
 		}
 	}
 
-	// 4. Armed Attack-Move left-click
-	if s.attackMoveArmed {
+	// 4. Armed Attack-Move or Attack-Ground left-click
+	if s.attackMoveArmed || s.attackGroundArmed {
 		if act.OrderClick {
 			s.attackMoveArmed = false
+			s.attackGroundArmed = false
 			return
 		}
 		if act.SelectClick && hoverOK && len(s.selected) > 0 {
+			cmdKind := sim.CmdAttackMove
+			pingCol := rl.NewColor(246, 86, 78, 255)
+			if s.attackGroundArmed {
+				cmdKind = sim.CmdAttackGround
+				pingCol = rl.NewColor(255, 162, 54, 255)
+			}
 			world.Enqueue(sim.Command{
-				Kind:    sim.CmdAttackMove,
+				Kind:    cmdKind,
 				Player:  -1,
 				UnitIDs: s.selectedIDs(),
 				Target:  hoverPos.XY(),
 				Queue:   shiftDown,
 			})
-			s.setPing(hoverPos, rl.NewColor(246, 86, 78, 255))
+			s.setPing(hoverPos, pingCol)
 			if !shiftDown {
 				s.attackMoveArmed = false
+				s.attackGroundArmed = false
 			}
 			return
 		}
@@ -523,16 +543,191 @@ func groupCentroid(snaps []sim.UnitSnapshot, ids []uint32) (vec.Vec2, bool) {
 	return sum.Scale(1.0 / float64(cnt)), true
 }
 
-// drawOverlays2D renders always-on-top 2D screen-space order path traces, queued legs, waypoint
-// markers, tactical corner-bracket selection frames, and click-order pings AFTER EndMode3D so
-// terrain ridges, cliffs, water, and tank hulls never occlude or clip them.
-func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, snaps []sim.UnitSnapshot, alpha float64, cam *Camera) {
+// singleSelectedUnit returns the sole selected living unit when exactly 1 unit is selected,
+// or nil when 0 or multiple units are selected.
+func (s *selectionState) singleSelectedUnit(snaps []sim.UnitSnapshot) *sim.UnitSnapshot {
+	if len(s.selected) != 1 {
+		return nil
+	}
+	for i := range snaps {
+		if s.selected[snaps[i].ID] && snaps[i].Kind.IsAlive() {
+			return &snaps[i]
+		}
+	}
+	return nil
+}
+
+// effectiveRangeAlongDir computes the furthest ground distance along unit vector dir from origin
+// (at shooterZ) that lies within wDef's data-driven high-ground EffectiveRange. On flat or uphill
+// ground this equals wDef.Range; when looking down from high ground it extends smoothly to the cap.
+func effectiveRangeAlongDir(
+	origin vec.Vec2,
+	shooterZ float64,
+	dir vec.Vec2,
+	wDef data.WeaponDef,
+	cfg data.WeaponsConfig,
+	ter *terrain.Terrain,
+) float64 {
+	baseR := wDef.Range
+	if baseR <= 0 || ter == nil || cfg.HighGroundRangeBonusPerUnit <= 0 {
+		return baseR
+	}
+	maxCap := cfg.HighGroundRangeBonusCap
+	if maxCap <= 0 {
+		maxCap = 0.30
+	}
+	maxR := baseR * (1.0 + maxCap)
+
+	pBase := origin.Add(dir.Scale(baseR))
+	rAtBase := combat.EffectiveRange(wDef, shooterZ, ter.HeightAt(pBase.X, pBase.Y), cfg)
+	pMax := origin.Add(dir.Scale(maxR))
+	rAtMax := combat.EffectiveRange(wDef, shooterZ, ter.HeightAt(pMax.X, pMax.Y), cfg)
+	if rAtBase <= baseR+1e-3 && rAtMax <= baseR+1e-3 {
+		return baseR
+	}
+	if rAtMax >= maxR-1e-3 {
+		return maxR
+	}
+
+	// Exact flat-valley fast path: if the range predicted at rAtMax (or rAtBase) matches itself.
+	if rAtMax > baseR+1e-3 {
+		pEst := origin.Add(dir.Scale(rAtMax))
+		rAtEst := combat.EffectiveRange(wDef, shooterZ, ter.HeightAt(pEst.X, pEst.Y), cfg)
+		if math.Abs(rAtEst-rAtMax) <= 0.25 {
+			return rAtMax
+		}
+	}
+	if rAtBase > baseR+1e-3 {
+		pEst := origin.Add(dir.Scale(rAtBase))
+		rAtEst := combat.EffectiveRange(wDef, shooterZ, ter.HeightAt(pEst.X, pEst.Y), cfg)
+		if math.Abs(rAtEst-rAtBase) <= 0.25 {
+			return rAtBase
+		}
+	}
+
+	// General sloped/stepped terrain: scan inward from maxR to baseR and refine.
+	const steps = 6
+	lo := baseR
+	hi := maxR
+	for i := 1; i <= steps; i++ {
+		d := maxR - (maxR-baseR)*float64(i)/float64(steps)
+		p := origin.Add(dir.Scale(d))
+		if d <= combat.EffectiveRange(wDef, shooterZ, ter.HeightAt(p.X, p.Y), cfg) {
+			lo = d
+			hi = math.Min(maxR, d+(maxR-baseR)/float64(steps))
+			break
+		}
+	}
+	for iter := 0; iter < 3; iter++ {
+		mid := 0.5 * (lo + hi)
+		p := origin.Add(dir.Scale(mid))
+		if mid <= combat.EffectiveRange(wDef, shooterZ, ter.HeightAt(p.X, p.Y), cfg) {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// drawWeaponRange2D draws a translucent dotted range ring around a single selected unit (plus an
+// inner dead-zone ring when the weapon has minRange > 0, such as artillery).
+func drawWeaponRange2D(
+	ter *terrain.Terrain,
+	gd *data.GameData,
+	u *sim.UnitSnapshot,
+	alpha float64,
+	cam *Camera,
+	rlCam rl.Camera3D,
+) {
+	if ter == nil || gd == nil || u == nil {
+		return
+	}
+	uDef, ok := gd.Units.Units[u.TypeKey]
+	if !ok || uDef.Weapon == "" {
+		return
+	}
+	wDef, ok := gd.Weapons.Weapons[uDef.Weapon]
+	if !ok || wDef.Range <= 0 {
+		return
+	}
+
+	origin := u.PrevPos.Lerp(u.Pos, alpha)
+	shooterZ := vec.Lerp(u.PrevZ, u.Z, alpha)
+	screenW := float32(rl.GetScreenWidth())
+	screenH := float32(rl.GetScreenHeight())
+	if screenW <= 0 {
+		screenW = 1280
+	}
+	if screenH <= 0 {
+		screenH = 720
+	}
+	pxPerWorld := float64(screenH) / math.Max(1.0, cam.OrthoHeight)
+	dotR := float32(vec.Clamp(pxPerWorld*0.20, 1.35, 2.2))
+
+	mapW := float64(ter.Width)
+	mapH := float64(ter.Height)
+	drawRing := func(baseRadius float64, useHighGround bool, r float32, fillCol rl.Color) {
+		stepWorld := vec.Clamp(baseRadius*0.042, 2.2, 4.2)
+		count := int(math.Round((2.0 * math.Pi * baseRadius) / stepWorld))
+		if count < 36 {
+			count = 36
+		}
+		dAng := (2.0 * math.Pi) / float64(count)
+		for i := 0; i < count; i++ {
+			ang := float64(i) * dAng
+			dir := vec.V2(math.Cos(ang), math.Sin(ang))
+			dist := baseRadius
+			if useHighGround {
+				dist = effectiveRangeAlongDir(origin, shooterZ, dir, wDef, gd.Weapons, ter)
+			}
+			wx := origin.X + dir.X*dist
+			wy := origin.Y + dir.Y*dist
+			if wx < 0 || wx > mapW || wy < 0 || wy > mapH {
+				continue
+			}
+			wz := math.Max(ter.HeightAt(wx, wy), ter.WaterLevel) + 0.30
+			sp := rl.GetWorldToScreen(rl.NewVector3(float32(wx), float32(wz), float32(wy)), rlCam)
+			if sp.X < -8 || sp.X > screenW+8 || sp.Y < -8 || sp.Y > screenH+8 {
+				continue
+			}
+			rl.DrawCircleV(sp, r, fillCol)
+		}
+	}
+
+	// Outer maximum weapon range: clean translucent red dots
+	drawRing(
+		wDef.Range,
+		true,
+		dotR,
+		rl.NewColor(246, 72, 66, 178),
+	)
+	// Inner minimum firing range (dead zone for artillery)
+	if wDef.MinRange > 0 {
+		drawRing(
+			wDef.MinRange,
+			false,
+			dotR*0.85,
+			rl.NewColor(255, 148, 72, 148),
+		)
+	}
+}
+
+// drawOverlays2D renders always-on-top 2D screen-space weapon range ring (single unit), order path
+// traces, queued legs, waypoint markers, tactical corner-bracket selection frames, and click-order
+// pings AFTER EndMode3D so terrain ridges, cliffs, water, and tank hulls never occlude or clip them.
+func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, gd *data.GameData, snaps []sim.UnitSnapshot, alpha float64, cam *Camera) {
 	if len(s.selected) == 0 && s.ping.timer <= 0 {
 		return
 	}
 	rlCam := cam.RaylibCamera()
 	project := func(wx, wy, wz float64) rl.Vector2 {
 		return rl.GetWorldToScreen(rl.NewVector3(float32(wx), float32(wz), float32(wy)), rlCam)
+	}
+
+	// Pass 0: Single-selected unit weapon range ring (transparent red dots; skipped when 2+ units selected)
+	if sole := s.singleSelectedUnit(snaps); sole != nil {
+		drawWeaponRange2D(ter, gd, sole, alpha, cam, rlCam)
 	}
 
 	// Pass 1: Subtle semi-translucent dashed path & queued order traces starting at each unit's outer bracket border
@@ -552,6 +747,8 @@ func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, snaps []sim.UnitSn
 		lineCol := rl.NewColor(92, 245, 146, 140)
 		if u.Order.Kind == sim.OrderAttackMove || u.Order.Kind == sim.OrderAttackUnit {
 			lineCol = rl.NewColor(250, 96, 86, 155)
+		} else if u.Order.Kind == sim.OrderAttackGround {
+			lineCol = rl.NewColor(255, 168, 62, 165)
 		}
 
 		// Build active leg screen polyline
@@ -581,6 +778,8 @@ func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, snaps []sim.UnitSn
 			qCol := rl.NewColor(126, 232, 172, 102)
 			if q.Kind == sim.OrderAttackMove || q.Kind == sim.OrderAttackUnit {
 				qCol = rl.NewColor(248, 134, 126, 115)
+			} else if q.Kind == sim.OrderAttackGround {
+				qCol = rl.NewColor(255, 184, 96, 120)
 			}
 			wy := math.Max(ter.HeightAt(q.Target.X, q.Target.Y), ter.WaterLevel) + 0.35
 			cur := project(q.Target.X, q.Target.Y, wy)

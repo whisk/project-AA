@@ -47,12 +47,27 @@ func TestDataSchemaInvariants(t *testing.T) {
 	if gd.Weapons.FacingArmor.Front <= 0 || gd.Weapons.FacingArmor.Side < gd.Weapons.FacingArmor.Front || gd.Weapons.FacingArmor.Rear < gd.Weapons.FacingArmor.Side {
 		t.Fatalf("expected directional armor Front <= Side <= Rear, got %+v", gd.Weapons.FacingArmor)
 	}
+	if gd.Weapons.HighGroundRangeBonusPerUnit < 0 || gd.Weapons.HighGroundRangeBonusCap < 0 {
+		t.Fatalf("invalid high-ground range bonus config: perUnit=%.4f cap=%.4f",
+			gd.Weapons.HighGroundRangeBonusPerUnit, gd.Weapons.HighGroundRangeBonusCap)
+	}
+	acc := gd.Weapons.Accuracy
+	if acc.ZeroInFactorPerShot <= 0 || acc.ZeroInFactorPerShot >= 1.0 || acc.ZeroInMinMult <= 0 || acc.ZeroInMinMult > 1.0 {
+		t.Fatalf("invalid accuracy zero-in config: %+v", acc)
+	}
 	for key, w := range gd.Weapons.Weapons {
-		if w.Range <= 0 || w.Range <= w.MinRange {
+		if w.Range <= 0 || w.MinRange < 0 || w.Range <= w.MinRange {
 			t.Errorf("weapon %q invalid range=%.2f minRange=%.2f", key, w.Range, w.MinRange)
 		}
 		if w.Damage <= 0 || w.ReloadSec <= 0 || w.ShellSpeed <= 0 {
 			t.Errorf("weapon %q requires positive damage/reloadSec/shellSpeed, got %+v", key, w)
+		}
+		if w.SpreadRad < 0 || w.BlastRadius < 0 || w.BlastImpulse < 0 || w.SalvoDelaySec < 0 {
+			t.Errorf("weapon %q has negative spread/blast/salvoDelay: %+v", key, w)
+		}
+		if w.Salvo > 1 && w.SalvoDelaySec > 0 && float64(w.Salvo-1)*w.SalvoDelaySec >= w.ReloadSec {
+			t.Errorf("weapon %q staggered salvo duration (%.2fs) must be < reloadSec (%.2fs)",
+				key, float64(w.Salvo-1)*w.SalvoDelaySec, w.ReloadSec)
 		}
 	}
 

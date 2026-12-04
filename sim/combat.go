@@ -1,0 +1,756 @@
+package sim
+
+import (
+	"math"
+
+	"github.com/whisk/project-aa/data"
+	"github.com/whisk/project-aa/sim/combat"
+	"github.com/whisk/project-aa/vec"
+)
+
+// unitWeaponDef returns a unit's weapon definition and true if it is an armed living entity.
+func (w *World) unitWeaponDef(u *Unit) (data.WeaponDef, string, bool) {
+	if u == nil || !u.Kind.IsAlive() || u.HP <= 0 || u.Sinking {
+		return data.WeaponDef{}, "", false
+	}
+	uDef, ok := w.gd.Units.Units[u.TypeKey]
+	if !ok || uDef.Weapon == "" {
+		return data.WeaponDef{}, "", false
+	}
+	wDef, ok := w.gd.Weapons.Weapons[uDef.Weapon]
+	if !ok || wDef.Range <= 0 {
+		return data.WeaponDef{}, "", false
+	}
+	return wDef, uDef.Weapon, true
+}
+
+func unitTurretTurnRate(uDef data.UnitDef) float64 {
+	switch uDef.Class {
+	case data.SizeS:
+		return 5.2
+	case data.SizeM:
+		return 3.6
+	case data.SizeL:
+		return 2.3
+	case data.SizeXL:
+		return 1.6
+	default:
+		return 3.4
+	}
+}
+
+func (w *World) unitMuzzleDims(u *Unit) (tipDist, muzzleH float64) {
+	// Matches exact rendered barrel tip geometry in client/render/units.go
+	switch u.TypeKey {
+	case "heavy_tank":
+		return 5.46, 2.12
+	case "super_heavy_tank":
+		return 7.60, 2.85
+	case "artillery":
+		return 2.60, 3.68 // rear-mounted 36 deg elevated howitzer muzzle brake tip
+	case "medium_tank", "gun_turret":
+		return 3.71, 1.60
+	case "scout_buggy":
+		return 2.10, 1.05
+	default: // light_tank
+		return 2.60, 1.26
+	}
+}
+
+// unitMuzzleForAim returns the exact gun barrel tip position along aimAngle (clamped inside
+// targetDist*0.55 at point-blank range so shells never spawn behind a touching enemy's center).
+// Using the target's aim bearing (and nominal non-bouncing Z) during ballistic solve / LOF breaks
+// the turret-angle feedback loop that otherwise causes close-range left/right turret oscillation.
+func (w *World) unitMuzzleForAim(u *Unit, aimAngle, targetDist float64, includeSusp bool) (vec.Vec2, float64) {
+	dir := vec.FromAngle(aimAngle)
+	off, mh := w.unitMuzzleDims(u)
+	if targetDist > 0 && off > targetDist*0.55 {
+		off = math.Max(0.8, targetDist*0.55)
+	}
+	z := u.Z + mh
+	if includeSusp {
+		z += u.SuspZ
+	}
+	return u.Pos.Add(dir.Scale(off)), z
+}
+
+func (w *World) unitMuzzleOrigin(u *Unit) (vec.Vec2, float64) {
+	return w.unitMuzzleForAim(u, u.TurretAngle, 0, true)
+}
+
+func (w *World) entityHitHeight(u *Unit) float64 {
+	if u.Height > 0 {
+		return u.Height
+	}
+	if u.Wreck {
+		return math.Max(0.85, u.Radius*0.65)
+	}
+	switch u.TypeKey {
+	case "super_heavy_tank":
+		return 3.4
+	case "heavy_tank", "heavy_cannon":
+		return 2.4
+	case "medium_tank", "artillery", "gun_turret":
+		return 1.85
+	case "hq":
+		return 5.5
+	default:
+		return 1.45
+	}
+}
+
+func (w *World) entityPointHit(u *Unit, pos vec.Vec2, z float64) bool {
+	h := w.entityHitHeight(u)
+	if z < u.Z-0.35 || z > u.Z+h {
+		return false
+	}
+	if u.PartKind == PartBuilding && u.HalfExtents.X > 0 && u.HalfExtents.Y > 0 {
+		rel := pos.Sub(u.Pos)
+		c, s := math.Cos(-u.Angle), math.Sin(-u.Angle)
+		lx := rel.X*c - rel.Y*s
+		ly := rel.X*s + rel.Y*c
+		return math.Abs(lx) <= u.HalfExtents.X && math.Abs(ly) <= u.HalfExtents.Y
+	}
+	return pos.DistSq(u.Pos) <= u.Radius*u.Radius
+}
+
+// effectiveWeaponRange computes a unit's effective firing range against target, including the
+// high-ground range bonus from weapons.json.
+func (w *World) effectiveWeaponRange(shooter, target *Unit) float64 {
+	if target == nil {
+		return 0
+	}
+	return w.effectiveGroundWeaponRange(shooter, target.Z)
+}
+
+func (w *World) effectiveGroundWeaponRange(shooter *Unit, targetZ float64) float64 {
+	wDef, _, ok := w.unitWeaponDef(shooter)
+	if !ok {
+		return 0
+	}
+	return combat.EffectiveRange(wDef, shooter.Z, targetZ, w.gd.Weapons)
+}
+
+// solveShotToTarget computes a ballistic solution from shooter's aimed muzzle to target's center
+// mass and checks whether the trajectory is unobstructed by terrain, rocks, buildings, and wrecks.
+// Uses the bearing toward target (independent of current TurretAngle and suspension bounce) so
+// aiming converges monotonically without feedback oscillation.
+func (w *World) solveShotToTarget(shooter, target *Unit, wDef data.WeaponDef) (combat.BallisticSolution, bool) {
+	toT := target.Pos.Sub(shooter.Pos)
+	dist := toT.Len()
+	aimAngle := shooter.TurretAngle
+	if dist > 1e-4 {
+		aimAngle = toT.Angle()
+	}
+	muzzlePos, muzzleZ := w.unitMuzzleForAim(shooter, aimAngle, dist, false)
+	aimZ := target.Z + w.entityHitHeight(target)*0.48
+	g := combat.WeaponGravity(wDef, w.gd.Physics.Gravity, w.gd.Weapons)
+	sol, ok := combat.SolveBallistic(muzzlePos, muzzleZ, target.Pos, aimZ, target.Vel, wDef.ShellSpeed, g, wDef.HighArc)
+	if !ok {
+		return combat.BallisticSolution{}, false
+	}
+	blockedAt := func(p vec.Vec2, z float64) bool {
+		if z <= w.ter.HeightAt(p.X, p.Y)+0.08 {
+			return true
+		}
+		for _, oid := range w.order {
+			if oid == shooter.ID || oid == target.ID {
+				continue
+			}
+			o := w.units[oid]
+			if o.Kind.IsScrap() || o.Kind.IsAlive() {
+				continue
+			}
+			if w.entityPointHit(o, p, z) {
+				return true
+			}
+		}
+		return false
+	}
+	// Ensure barrel tip itself isn't poked into a rock/wall right against the hull
+	if blockedAt(muzzlePos, muzzleZ) {
+		return sol, false
+	}
+	clearLOF := combat.CheckLineOfFire(muzzlePos, muzzleZ, sol, g, 0.5, blockedAt)
+	return sol, clearLOF
+}
+
+// hasClearLineOfFireToUnit reports whether shooter can trace an unobstructed ballistic shot to target.
+func (w *World) hasClearLineOfFireToUnit(shooter, target *Unit) bool {
+	wDef, _, ok := w.unitWeaponDef(shooter)
+	if !ok || target == nil {
+		return false
+	}
+	_, clear := w.solveShotToTarget(shooter, target, wDef)
+	return clear
+}
+
+func (u *Unit) suspensionInstability() float64 {
+	mag := u.SuspZ*u.SuspZ*6.0 + u.SuspPitch*u.SuspPitch*18.0 + u.SuspRoll*u.SuspRoll*18.0
+	if mag <= 0 {
+		return 0
+	}
+	if mag > 1.0 {
+		return 1.0
+	}
+	return mag
+}
+
+const zeroGroundSentinel uint32 = ^uint32(0)
+
+func (w *World) spawnProjectile(
+	shooter *Unit,
+	wKey string,
+	wDef data.WeaponDef,
+	muzzlePos vec.Vec2,
+	muzzleZ float64,
+	vel vec.Vec2,
+	vz float64,
+	barrelIdx int,
+	recoilScale float64,
+) uint32 {
+	pid := w.nextProjID
+	w.nextProjID++
+	p := &combat.Projectile{
+		ID:           pid,
+		Kind:         wDef.Kind,
+		WeaponKey:    wKey,
+		ShooterID:    shooter.ID,
+		Team:         shooter.Team,
+		StartPos:     muzzlePos,
+		Pos:          muzzlePos,
+		PrevPos:      muzzlePos,
+		Z:            muzzleZ,
+		PrevZ:        muzzleZ,
+		Vel:          vel,
+		VZ:           vz,
+		Gravity:      combat.WeaponGravity(wDef, w.gd.Physics.Gravity, w.gd.Weapons),
+		Damage:       wDef.Damage,
+		BlastRadius:  wDef.BlastRadius,
+		BlastImpulse: wDef.BlastImpulse,
+		MaxAge:       8.0,
+	}
+	w.projectiles = append(w.projectiles, p)
+
+	aimAngle := vel.Angle()
+	switch barrelIdx {
+	case 0:
+		shooter.Recoil = 1.0
+	case 1:
+		shooter.Recoil2 = 1.0
+	default:
+		shooter.Recoil = 1.0
+		shooter.Recoil2 = 1.0
+	}
+	if recoilScale <= 0 {
+		recoilScale = 1.0
+	}
+	w.kickRecoilSuspension(shooter, aimAngle, wDef.BlastImpulse*recoilScale)
+	// Physical backward chassis recoil kick into Box2D (safe-guarded near cliff brinks/deep water)
+	if shooter.Kind.IsVehicle() && !shooter.Static && !shooter.Airborne && shooter.Mass > 0 {
+		recoilDir := vec.FromAngle(aimAngle + math.Pi)
+		backPt := shooter.Pos.Add(recoilDir.Scale(shooter.Radius + 1.8))
+		backSlope := w.ter.SlopeAt(backPt.X, backPt.Y)
+		backDepth := w.ter.WaterLevel - w.ter.HeightAt(backPt.X, backPt.Y)
+		if backSlope < w.gd.Physics.MaxSlope*0.92 && backDepth < 0.8 {
+			impMag := math.Max(30.0, wDef.BlastImpulse*2.85)
+			maxImp := shooter.Mass * 3.40 * recoilScale
+			if impMag > maxImp {
+				impMag = maxImp
+			}
+			w.phys.ApplyBodyImpulse(shooter.BodyID, recoilDir.Scale(impMag))
+		}
+	}
+	w.shots = append(w.shots, ShotEvent{
+		Tick:        w.tick,
+		ShooterID:   shooter.ID,
+		Team:        shooter.Team,
+		WeaponKey:   wKey,
+		Pos:         muzzlePos,
+		Z:           muzzleZ,
+		Angle:       aimAngle,
+		BlastRadius: wDef.BlastRadius,
+	})
+	return pid
+}
+
+// stepCombat updates weapon cooldowns, turret aiming, Phase 1 nearest-target auto-targeting,
+// ballistic firing, and 60 Hz substep projectile flight + impact explosions.
+func (w *World) stepCombat(dt float64) {
+	if w.disableCombat {
+		return
+	}
+	// 1. Turret aiming, auto-targeting, and firing across all armed living units in stable ID order
+	for _, id := range w.order {
+		u := w.units[id]
+		if u.Recoil > 0 {
+			u.Recoil *= math.Max(0, 1.0-5.0*dt)
+			if u.Recoil < 0.01 {
+				u.Recoil = 0
+			}
+		}
+		if u.Recoil2 > 0 {
+			u.Recoil2 *= math.Max(0, 1.0-5.0*dt)
+			if u.Recoil2 < 0.01 {
+				u.Recoil2 = 0
+			}
+		}
+		if u.reloadTimer > 0 {
+			u.reloadTimer -= dt
+			if u.reloadTimer < 0 {
+				u.reloadTimer = 0
+			}
+		}
+		if u.salvoTimer > 0 {
+			u.salvoTimer -= dt
+			if u.salvoTimer < 0 {
+				u.salvoTimer = 0
+			}
+		}
+		if u.reloadTimer <= 0 && u.salvoLeft > 0 {
+			// New reload cycle resets any leftover staggered barrels cleanly
+			u.salvoLeft = 0
+		}
+		if u.targetScanCD > 0 {
+			u.targetScanCD--
+		}
+
+		wDef, wKey, armed := w.unitWeaponDef(u)
+		if !armed || u.Airborne {
+			if u.Kind.IsVehicle() && !armed {
+				u.TurretAngle = u.Angle
+			}
+			continue
+		}
+		uDef := w.gd.Units.Units[u.TypeKey]
+		turnRate := unitTurretTurnRate(uDef)
+
+		var target *Unit
+		var sol combat.BallisticSolution
+		canShoot := false
+		hasGroundAim := false
+		var groundAimPos vec.Vec2
+
+		// Priority 1a: explicit OrderAttackGround (force-fire at ground coordinates regardless of LOF)
+		if u.order.Kind == OrderAttackGround {
+			hasGroundAim = true
+			groundAimPos = u.order.Target
+			gZ := w.ter.HeightAt(groundAimPos.X, groundAimPos.Y)
+			dist := u.Pos.Dist(groundAimPos)
+			effR := combat.EffectiveRange(wDef, u.Z, gZ, w.gd.Weapons)
+			if dist <= effR && dist >= wDef.MinRange {
+				aimAngle := u.TurretAngle
+				if dist > 1e-4 {
+					aimAngle = groundAimPos.Sub(u.Pos).Angle()
+				}
+				muzzlePos, muzzleZ := w.unitMuzzleForAim(u, aimAngle, dist, false)
+				g := combat.WeaponGravity(wDef, w.gd.Physics.Gravity, w.gd.Weapons)
+				if s, ok := combat.SolveBallistic(muzzlePos, muzzleZ, groundAimPos, gZ+0.6, vec.Vec2{}, wDef.ShellSpeed, g, wDef.HighArc); ok {
+					sol = s
+					canShoot = true
+				}
+			}
+		}
+
+		// Priority 1b: explicit OrderAttackUnit target
+		if !hasGroundAim && u.order.Kind == OrderAttackUnit && u.order.TargetUnitID != 0 {
+			if tu, ok := w.units[u.order.TargetUnitID]; ok && tu.Kind.IsAlive() && tu.HP > 0 {
+				target = tu
+				dist := u.Pos.Dist(tu.Pos)
+				effR := combat.EffectiveRange(wDef, u.Z, tu.Z, w.gd.Weapons)
+				if dist <= effR && dist >= wDef.MinRange {
+					if s, clear := w.solveShotToTarget(u, tu, wDef); clear {
+						sol = s
+						canShoot = true
+					}
+				}
+			}
+		}
+
+		// Priority 2 (Phase 1 rule): nearest living enemy in effective range with clear LOF
+		if !canShoot && !hasGroundAim {
+			if u.targetID != 0 {
+				if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team >= 0 && tu.Team != u.Team {
+					dist := u.Pos.Dist(tu.Pos)
+					effR := combat.EffectiveRange(wDef, u.Z, tu.Z, w.gd.Weapons)
+					if dist <= effR && dist >= wDef.MinRange {
+						if s, clear := w.solveShotToTarget(u, tu, wDef); clear {
+							target = tu
+							sol = s
+							canShoot = true
+						}
+					}
+				}
+				if !canShoot {
+					u.targetID = 0
+				}
+			}
+
+			if !canShoot && u.targetScanCD == 0 {
+				u.targetScanCD = 5
+				bestDistSq := 1e18
+				var bestUnit *Unit
+				var bestSol combat.BallisticSolution
+				for _, oid := range w.order {
+					if oid == u.ID {
+						continue
+					}
+					o := w.units[oid]
+					if !o.Kind.IsAlive() || o.HP <= 0 || o.Team < 0 || o.Team == u.Team {
+						continue
+					}
+					dSq := u.Pos.DistSq(o.Pos)
+					if dSq >= bestDistSq {
+						continue
+					}
+					effR := combat.EffectiveRange(wDef, u.Z, o.Z, w.gd.Weapons)
+					if dSq > effR*effR || (wDef.MinRange > 0 && dSq < wDef.MinRange*wDef.MinRange) {
+						continue
+					}
+					if s, clear := w.solveShotToTarget(u, o, wDef); clear {
+						bestDistSq = dSq
+						bestUnit = o
+						bestSol = s
+					}
+				}
+				if bestUnit != nil {
+					u.targetID = bestUnit.ID
+					target = bestUnit
+					sol = bestSol
+					canShoot = true
+				}
+			}
+		} else if target != nil {
+			u.targetID = target.ID
+		}
+
+		// Rotate turret smoothly toward aim point. When no target is active, hold the last turret
+		// bearing calmly for ~1.6 s before lazily recentering toward hull heading so turrets never
+		// whip back and forth on brief rescans or momentary cover occlusion.
+		if target != nil || hasGroundAim {
+			u.turretHoldTimer = 1.6
+			desiredTurret := u.TurretAngle
+			if canShoot {
+				desiredTurret = sol.Vel.Angle()
+			} else if target != nil {
+				toT := target.Pos.Sub(u.Pos)
+				if toT.LenSq() > 1e-4 {
+					desiredTurret = toT.Angle()
+				}
+			} else {
+				toG := groundAimPos.Sub(u.Pos)
+				if toG.LenSq() > 1e-4 {
+					desiredTurret = toG.Angle()
+				}
+			}
+			maxStep := turnRate * dt
+			diff := wrapAngleSim(desiredTurret - u.TurretAngle)
+			if math.Abs(diff) <= maxStep {
+				u.TurretAngle = wrapAngleSim(desiredTurret)
+			} else if diff > 0 {
+				u.TurretAngle = wrapAngleSim(u.TurretAngle + maxStep)
+			} else {
+				u.TurretAngle = wrapAngleSim(u.TurretAngle - maxStep)
+			}
+		} else if u.turretHoldTimer > 0 {
+			u.turretHoldTimer -= dt
+			if u.turretHoldTimer < 0 {
+				u.turretHoldTimer = 0
+			}
+		} else {
+			desiredTurret := wrapAngleSim(u.Angle)
+			maxStep := turnRate * 0.55 * dt
+			diff := wrapAngleSim(desiredTurret - u.TurretAngle)
+			if math.Abs(diff) <= maxStep {
+				u.TurretAngle = desiredTurret
+			} else if diff > 0 {
+				u.TurretAngle = wrapAngleSim(u.TurretAngle + maxStep)
+			} else {
+				u.TurretAngle = wrapAngleSim(u.TurretAngle - maxStep)
+			}
+		}
+
+		// Fire when reloaded (or next staggered twin barrel is ready), aimed, and clear LOF
+		staggerReady := u.salvoLeft > 0 && u.salvoTimer <= 0
+		freshReady := u.reloadTimer <= 0
+		if canShoot && (staggerReady || freshReady) && math.Abs(wrapAngleSim(sol.Vel.Angle()-u.TurretAngle)) <= 0.14 {
+			if uDef.FireWhenStopped && u.Vel.LenSq() > 0.25 {
+				continue
+			}
+			tDist := 0.0
+			var zeroID uint32
+			var zeroTPos vec.Vec2
+			if target != nil {
+				tDist = u.Pos.Dist(target.Pos)
+				zeroID = target.ID
+				zeroTPos = target.Pos
+			} else if hasGroundAim {
+				tDist = u.Pos.Dist(groundAimPos)
+				zeroID = zeroGroundSentinel
+				zeroTPos = groundAimPos
+			}
+			muzzlePos, muzzleZ := w.unitMuzzleForAim(u, u.TurretAngle, tDist, true)
+
+			// Static zeroing-in (bracketing): if both shooter and target stay within ZeroInMoveTolerance
+			// of where the streak began, each consecutive shot tightens angular dispersion.
+			accCfg := w.gd.Weapons.Accuracy
+			moveTol := accCfg.ZeroInMoveTolerance
+			if moveTol <= 0 {
+				moveTol = 4.0
+			}
+			if zeroID != 0 &&
+				u.zeroTargetID == zeroID &&
+				u.Pos.Dist(u.zeroShooterPos) <= moveTol &&
+				zeroTPos.Dist(u.zeroTargetPos) <= moveTol {
+				// Stay locked on current bracketing streak
+			} else if zeroID != 0 {
+				u.zeroTargetID = zeroID
+				u.zeroShooterPos = u.Pos
+				u.zeroTargetPos = zeroTPos
+				u.zeroShots = 0
+			} else {
+				u.zeroTargetID = 0
+				u.zeroShots = 0
+			}
+
+			baseSpread := wDef.SpreadRad
+			if baseSpread <= 0 {
+				baseSpread = 0.045
+			}
+			effSpread := baseSpread * combat.ZeroInMultiplier(u.zeroShots, accCfg)
+			moveBonus := accCfg.MovingSpreadBonus
+			if moveBonus <= 0 {
+				moveBonus = 0.65
+			}
+			moveFrac := 0.0
+			if uDef.Speed > 0.1 {
+				moveFrac = u.Vel.Len() / uDef.Speed
+			}
+			instab := u.suspensionInstability()
+			if moveFrac > 0.08 || instab > 0.04 {
+				effSpread *= 1.0 + moveBonus*vec.Clamp(moveFrac+instab*0.80, 0, 1.5)
+			}
+			elevRatio := accCfg.ElevationSpreadRatio
+			if elevRatio <= 0 {
+				elevRatio = 0.45
+			}
+
+			salvo := wDef.Salvo
+			if salvo < 1 {
+				salvo = 1
+			}
+			barrelSpacing := 0.76 // matches ±0.38u twin-barrel spacing in client/render/units.go
+			if u.TypeKey == "super_heavy_tank" {
+				barrelSpacing = 1.20
+			}
+			perp := vec.FromAngle(u.TurretAngle).Perp()
+
+			if staggerReady {
+				// Staggered alternating follow-up barrel: fresh independent aim & dispersion
+				bIdx := u.salvoBarrel
+				off := (float64(bIdx) - float64(salvo-1)*0.5) * barrelSpacing
+				spawnPos := muzzlePos.Add(perp.Scale(off))
+				yawNoise := (w.randSigned() + w.randSigned()) * 0.5
+				pitchNoise := (w.randSigned() + w.randSigned()) * 0.5
+				launchVel, launchVZ := combat.ApplyBallisticSpread(
+					sol.Vel, sol.VZ,
+					yawNoise*effSpread,
+					pitchNoise*effSpread*elevRatio,
+				)
+				w.spawnProjectile(u, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, bIdx%2, 1.0)
+				u.salvoLeft--
+				u.salvoBarrel = (bIdx + 1) % salvo
+				if u.salvoLeft > 0 {
+					u.salvoTimer = wDef.SalvoDelaySec
+				}
+				if zeroID != 0 {
+					u.zeroShots++
+				}
+			} else if salvo > 1 && wDef.SalvoDelaySec > 0 {
+				// Start a staggered alternating twin-barrel burst (barrel 0 now, remaining after SalvoDelaySec)
+				off := -float64(salvo-1) * 0.5 * barrelSpacing
+				spawnPos := muzzlePos.Add(perp.Scale(off))
+				yawNoise := (w.randSigned() + w.randSigned()) * 0.5
+				pitchNoise := (w.randSigned() + w.randSigned()) * 0.5
+				launchVel, launchVZ := combat.ApplyBallisticSpread(
+					sol.Vel, sol.VZ,
+					yawNoise*effSpread,
+					pitchNoise*effSpread*elevRatio,
+				)
+				w.spawnProjectile(u, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, 0, 1.0)
+				u.salvoLeft = salvo - 1
+				u.salvoBarrel = 1 % salvo
+				u.salvoTimer = wDef.SalvoDelaySec
+				u.reloadTimer = wDef.ReloadSec
+				if zeroID != 0 {
+					u.zeroShots++
+				}
+			} else {
+				// Single barrel OR simultaneous multi-barrel salvo (salvoDelaySec == 0):
+				// share ONE rolled dispersion so simultaneous shells fly strictly parallel!
+				yawNoise := (w.randSigned() + w.randSigned()) * 0.5
+				pitchNoise := (w.randSigned() + w.randSigned()) * 0.5
+				launchVel, launchVZ := combat.ApplyBallisticSpread(
+					sol.Vel, sol.VZ,
+					yawNoise*effSpread,
+					pitchNoise*effSpread*elevRatio,
+				)
+				recoilScale := 1.0 / float64(salvo)
+				for sIdx := 0; sIdx < salvo; sIdx++ {
+					spawnPos := muzzlePos
+					if salvo > 1 {
+						off := (float64(sIdx) - float64(salvo-1)*0.5) * barrelSpacing
+						spawnPos = muzzlePos.Add(perp.Scale(off))
+					}
+					w.spawnProjectile(u, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, -1, recoilScale)
+				}
+				u.reloadTimer = wDef.ReloadSec
+				if zeroID != 0 {
+					u.zeroShots++
+				}
+			}
+		}
+	}
+
+	// 2. Step all in-flight projectiles at physics substep rate (60 Hz)
+	if len(w.projectiles) > 0 {
+		substeps := w.gd.Physics.Substeps
+		if substeps < 1 {
+			substeps = 2
+		}
+		subDt := dt / float64(substeps)
+		g := w.gd.Physics.Gravity
+		if g <= 0 {
+			g = 30.0
+		}
+		mapW := float64(w.ter.Width - 1)
+		mapH := float64(w.ter.Height - 1)
+		waterLevel := w.ter.WaterLevel
+
+		entityHitAt := func(pos vec.Vec2, z float64, shooterID uint32, age float64) uint32 {
+			for _, oid := range w.order {
+				if oid == shooterID {
+					continue
+				}
+				o := w.units[oid]
+				if o.Kind.IsScrap() {
+					continue
+				}
+				if w.entityPointHit(o, pos, z) {
+					return oid
+				}
+			}
+			return 0
+		}
+
+		active := w.projectiles[:0]
+		for _, p := range w.projectiles {
+			pg := p.Gravity
+			if pg <= 0 {
+				pg = g
+			}
+			var hit combat.HitResult
+			for s := 0; s < substeps && hit.Kind == combat.HitNone; s++ {
+				hit = combat.StepProjectile(p, subDt, pg, mapW, mapH, waterLevel, w.ter.HeightAt, entityHitAt)
+			}
+			switch hit.Kind {
+			case combat.HitNone:
+				active = append(active, p)
+			case combat.HitEntity, combat.HitTerrain, combat.HitWater:
+				w.applyProjectileImpact(p, hit)
+			case combat.HitOutOfBounds:
+				// Discard silently
+			}
+		}
+		w.projectiles = active
+	}
+
+	// 3. Expire short-lived muzzle shot events (> 0.25 s old)
+	if len(w.shots) > 0 {
+		keep := w.shots[:0]
+		maxTicks := int64(w.gd.Physics.TickRate / 4)
+		if maxTicks < 4 {
+			maxTicks = 4
+		}
+		for _, sh := range w.shots {
+			if w.tick-sh.Tick <= maxTicks {
+				keep = append(keep, sh)
+			}
+		}
+		w.shots = keep
+	}
+}
+
+func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult) {
+	// 1. Direct entity hit takes full shell damage (no double-counting with blast splash)
+	var directID uint32
+	if hit.Kind == combat.HitEntity && hit.EntityID != 0 {
+		directID = hit.EntityID
+		if u, ok := w.units[directID]; ok {
+			u.HP -= p.Damage
+			u.lastBlastPos = hit.Pos
+			u.hasBlastPos = true
+			u.lastBreakCause = BreakInternalCookOff
+			if p.Vel.LenSq() > 1e-4 {
+				u.lastHitDir = p.Vel.Norm()
+			} else {
+				u.lastHitDir = w.randDir()
+			}
+			u.lastHitStrength = vec.Clamp(p.BlastImpulse/180.0, 0.35, 1.0)
+			u.blastKickTick = w.tick
+			w.kickBlastSuspension(u, u.lastHitStrength*0.85)
+		}
+	}
+
+	// 2. Radial blast knockback + splash damage (including friendly fire, water damping, terrain occlusion)
+	bedZ := w.ter.HeightAt(hit.Pos.X, hit.Pos.Y)
+	inWater := hit.Kind == combat.HitWater || bedZ < w.ter.WaterLevel-0.05
+	blastZ := hit.Z + 0.35
+	radius := math.Max(1.0, p.BlastRadius)
+	impulse := p.BlastImpulse
+	splashMaxDmg := p.Damage * 0.85
+	upwardRatio := 0.58
+	if inWater {
+		blastZ = w.ter.WaterLevel + 0.15
+		impulse *= 0.65
+		splashMaxDmg *= 0.72
+		upwardRatio *= 1.15
+	}
+
+	seed := w.nextRand()
+	hits := w.phys.Explode(hit.Pos, blastZ, radius, impulse, upwardRatio, splashMaxDmg, seed)
+	w.blasts = append(w.blasts, BlastEvent{
+		Tick:    w.tick,
+		Pos:     hit.Pos,
+		Z:       blastZ,
+		Radius:  math.Max(1.6, radius*1.35),
+		InWater: inWater,
+	})
+
+	for _, h := range hits {
+		uid, ok := w.bodyToUnit[h.ID]
+		if !ok {
+			continue
+		}
+		u, exists := w.units[uid]
+		if !exists {
+			continue
+		}
+		if uid != directID {
+			u.HP -= h.Damage
+			u.lastBlastPos = hit.Pos
+			u.hasBlastPos = true
+			u.lastBreakCause = BreakExternalBlast
+			dir := u.Pos.Sub(hit.Pos)
+			if dir.LenSq() > 1e-6 {
+				u.lastHitDir = dir.Norm()
+			} else {
+				u.lastHitDir = w.randDir()
+			}
+			strength := vec.Clamp(1.0-h.Distance/math.Max(1, radius), 0.15, 1.0)
+			u.lastHitStrength = strength
+			u.blastKickTick = w.tick
+			w.kickBlastSuspension(u, strength*0.75)
+		}
+	}
+}

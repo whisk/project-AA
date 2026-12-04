@@ -143,6 +143,21 @@ func (w *World) issueOrderCommand(cmd Command) {
 		}
 		return
 
+	case CmdAttackGround:
+		ord := Order{
+			Kind:   OrderAttackGround,
+			Target: cmd.Target,
+		}
+		for _, u := range targets {
+			if cmd.Queue && u.order.Kind != OrderNone {
+				u.orderQueue = append(u.orderQueue, ord)
+				continue
+			}
+			u.orderQueue = u.orderQueue[:0]
+			w.startUnitOrder(u, ord, ord.Target, false)
+		}
+		return
+
 	case CmdMove, CmdAttackMove:
 		ordKind := OrderMove
 		if cmd.Kind == CmdAttackMove {
@@ -538,6 +553,10 @@ func (w *World) steerUnit(u *Unit) {
 
 	switch u.order.Kind {
 	case OrderNone:
+		// Artillery (weapons with MinRange > 0) automatically backs away when an enemy closes inside minimum range
+		if wDef, _, armed := w.unitWeaponDef(u); armed && wDef.MinRange > 0 {
+			w.retreatFromCloseEnemy(u, wDef.MinRange)
+		}
 		return
 
 	case OrderHoldPosition:
@@ -546,24 +565,29 @@ func (w *World) steerUnit(u *Unit) {
 
 	case OrderAttackUnit:
 		tu, ok := w.units[u.order.TargetUnitID]
-		if !ok || !tu.Kind.IsAlive() {
+		if !ok || !tu.Kind.IsAlive() || tu.HP <= 0 {
 			w.advanceOrClearOrder(u)
 			return
 		}
 		u.order.Target = tu.Pos
-		// Hold when within standoff/weapon range (Milestone 4 weapons will aim & fire here)
-		standoff := u.Radius + tu.Radius + 4.5
-		if uDef, ok := w.gd.Units.Units[u.TypeKey]; ok && uDef.Weapon != "" {
-			if wDef, ok := w.gd.Weapons.Weapons[uDef.Weapon]; ok && wDef.Range > standoff {
-				standoff = wDef.Range * 0.85
-			}
+		wDef, _, _ := w.unitWeaponDef(u)
+		distToTarget := u.Pos.Dist(tu.Pos)
+		if wDef.MinRange > 0 && distToTarget < wDef.MinRange {
+			// Target is inside artillery minimum range: back away to restore firing distance
+			w.retreatFromPoint(u, tu.Pos)
+			return
 		}
-		if u.Pos.Dist(tu.Pos) <= standoff {
+		// Hold and fire when inside effective weapon range (including high-ground bonus) with a clear ballistic LOF
+		standoff := u.Radius + tu.Radius + 4.5
+		if effR := w.effectiveWeaponRange(u, tu); effR > standoff {
+			standoff = effR * 0.90
+		}
+		if distToTarget <= standoff && w.hasClearLineOfFireToUnit(u, tu) {
 			u.waypoints = u.waypoints[:0]
 			w.phys.ClearDrive(u.BodyID)
 			return
 		}
-		// Repath if moving target drifted away from our last waypoint
+		// Repath if moving target drifted away from our last waypoint (or we need to reposition around cover)
 		if !u.pathPending && u.repathCooldown == 0 {
 			needRepath := len(u.waypoints) == 0
 			if !needRepath && u.waypoints[len(u.waypoints)-1].Dist(tu.Pos) > 8.0 {
@@ -572,6 +596,49 @@ func (w *World) steerUnit(u *Unit) {
 			if needRepath {
 				u.repathCooldown = 45
 				w.repathUnit(u, tu.Pos, true)
+			}
+		}
+
+	case OrderAttackGround:
+		// Move into effective weapon range of the ground point, then hold steady and bombard it
+		// (ignoring line-of-fire occlusion for intentional force-fire / suppression / demolition).
+		if wDef, _, armed := w.unitWeaponDef(u); armed {
+			tz := w.ter.HeightAt(u.order.Target.X, u.order.Target.Y)
+			effR := w.effectiveGroundWeaponRange(u, tz)
+			standoff := math.Max(u.Radius+4.0, effR*0.92)
+			dist := u.Pos.Dist(u.order.Target)
+			if dist <= standoff && dist >= wDef.MinRange {
+				u.waypoints = u.waypoints[:0]
+				w.phys.ClearDrive(u.BodyID)
+				return
+			}
+		} else {
+			w.advanceOrClearOrder(u)
+			return
+		}
+		if !u.pathPending && u.repathCooldown == 0 && len(u.waypoints) == 0 {
+			u.repathCooldown = 45
+			w.repathUnit(u, u.order.Target, true)
+		}
+
+	case OrderAttackMove:
+		// Artillery backs off if an enemy closes inside minimum range
+		if wDef, _, armed := w.unitWeaponDef(u); armed && wDef.MinRange > 0 {
+			if w.retreatFromCloseEnemy(u, wDef.MinRange) {
+				return
+			}
+		}
+		// Pause march briefly to engage enemies that enter effective weapon range with clear LOF,
+		// then resume moving toward the destination automatically once threats are cleared.
+		if u.targetID != 0 {
+			if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team != u.Team {
+				effR := w.effectiveWeaponRange(u, tu)
+				wDef, _, _ := w.unitWeaponDef(u)
+				dist := u.Pos.Dist(tu.Pos)
+				if effR > 0 && dist <= effR*0.85 && dist >= wDef.MinRange && w.hasClearLineOfFireToUnit(u, tu) {
+					w.phys.ClearDrive(u.BodyID)
+					return
+				}
 			}
 		}
 	}
@@ -979,6 +1046,58 @@ func (w *World) guardCliffHeading(u *Unit, ci int, heading float64) float64 {
 	return heading
 }
 
+func (w *World) retreatFromCloseEnemy(u *Unit, minRange float64) bool {
+	if minRange <= 0 || u.Airborne || u.Sinking {
+		return false
+	}
+	bestDistSq := minRange * minRange * 0.92 * 0.92
+	var closest *Unit
+	for _, oid := range w.order {
+		if oid == u.ID {
+			continue
+		}
+		o := w.units[oid]
+		if !o.Kind.IsAlive() || o.HP <= 0 || o.Team < 0 || o.Team == u.Team {
+			continue
+		}
+		if dSq := u.Pos.DistSq(o.Pos); dSq < bestDistSq {
+			bestDistSq = dSq
+			closest = o
+		}
+	}
+	if closest == nil {
+		if u.order.Kind == OrderNone {
+			w.phys.ClearDrive(u.BodyID)
+		}
+		return false
+	}
+	w.retreatFromPoint(u, closest.Pos)
+	return true
+}
+
+func (w *World) retreatFromPoint(u *Unit, threat vec.Vec2) {
+	uDef := w.gd.Units.Units[u.TypeKey]
+	ci := terrain.ClassIndex(w.unitClass(u))
+	away := u.Pos.Sub(threat)
+	if away.LenSq() < 1e-4 {
+		away = vec.FromAngle(u.Angle + math.Pi)
+	} else {
+		away = away.Norm()
+	}
+	desiredHeading := w.guardCliffHeading(u, ci, away.Angle())
+	angErr := math.Abs(wrapAngleSim(desiredHeading - u.Angle))
+	if angErr > 2.0 {
+		// Threat is straight ahead: reverse briskly away instead of swinging nose-first into a slow 180° U-turn
+		w.phys.SetDrive(u.BodyID, -uDef.Speed*0.85, u.Angle)
+		return
+	}
+	spd := uDef.Speed
+	if angErr > 1.0 {
+		spd *= 0.45
+	}
+	w.phys.SetDrive(u.BodyID, spd, desiredHeading)
+}
+
 func (w *World) advanceOrClearOrder(u *Unit) {
 	if len(u.orderQueue) > 0 {
 		next := u.orderQueue[0]
@@ -1196,6 +1315,7 @@ func (w *World) SpawnStarterSquads() {
 			{"light_tank", 10.5, -10.0},
 			{"light_tank", 10.5, 0.0},
 			{"light_tank", 10.5, +10.0},
+			{"artillery", 5.5, 0.0},
 		}
 		for _, s := range layout {
 			p := anchor.Add(dir.Scale(s.along)).Add(perp.Scale(s.side))

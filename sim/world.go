@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/whisk/project-aa/data"
+	"github.com/whisk/project-aa/sim/combat"
 	"github.com/whisk/project-aa/sim/path"
 	"github.com/whisk/project-aa/sim/phys"
 	"github.com/whisk/project-aa/sim/phys/box2d"
@@ -17,8 +18,9 @@ import (
 
 // WorldConfig holds deterministic creation parameters for a simulation World.
 type WorldConfig struct {
-	Seed        int64
-	PhysFactory phys.Factory // nil defaults to box2d.New
+	Seed          int64
+	PhysFactory   phys.Factory // nil defaults to box2d.New
+	DisableCombat bool         // true in pure Milestone 2 physics proving grounds (push/blast/cliff/water)
 }
 
 // Unit represents an entity inside sim.World: a living vehicle/structure, a persistent
@@ -69,6 +71,10 @@ type Unit struct {
 	SuspRollVel     float64
 	Scale           float64
 	PrevScale       float64
+	Recoil          float64
+	PrevRecoil      float64
+	Recoil2         float64
+	PrevRecoil2     float64
 	Vel             vec.Vec2
 	VZ              float64
 	Airborne        bool
@@ -103,6 +109,19 @@ type Unit struct {
 	repathCooldown int
 	progressPos    vec.Vec2
 	lastPathTick   int64
+
+	// Combat weapon cooldown, staggered-salvo, targeting, and static bracketing/zeroing-in state
+	reloadTimer     float64
+	salvoLeft       int     // remaining staggered barrels queued in current burst
+	salvoTimer      float64 // seconds until next staggered barrel fires
+	salvoBarrel     int     // next barrel index (0 = left, 1 = right)
+	targetID        uint32
+	targetScanCD    int
+	turretHoldTimer float64 // seconds to hold last aim bearing after losing target before lazily recentering
+	zeroTargetID    uint32
+	zeroShooterPos  vec.Vec2
+	zeroTargetPos   vec.Vec2
+	zeroShots       int
 }
 
 // World owns the authoritative headless simulation state, running deterministically at TickRate (30 Hz).
@@ -124,9 +143,13 @@ type World struct {
 	pendingGroups  map[uint32]*pendingGroupPath
 	nextGroupReqID uint32
 
-	pendingCmds []Command
-	blasts      []BlastEvent
-	onTickHook  func(w *World) // optional deterministic scene script hook (used by sandbox scenes)
+	pendingCmds   []Command
+	projectiles   []*combat.Projectile
+	nextProjID    uint32
+	blasts        []BlastEvent
+	shots         []ShotEvent
+	disableCombat bool
+	onTickHook    func(w *World) // optional deterministic scene script hook (used by sandbox scenes)
 }
 
 // NewWorld creates a deterministic simulation World over ter using cfg.
@@ -150,8 +173,10 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 		phys:       phys.NewWorldWithOptions(factory(), ter, gd, false),
 		owners:     owners,
 		units:      make(map[uint32]*Unit, 128),
-		bodyToUnit: make(map[phys.BodyID]uint32, 128),
-		nextUnitID: 1,
+		bodyToUnit:    make(map[phys.BodyID]uint32, 128),
+		nextUnitID:    1,
+		nextProjID:    1,
+		disableCombat: cfg.DisableCombat,
 	}
 	w.spawnMapObstacles()
 	w.initNavigation()
@@ -236,6 +261,10 @@ func (w *World) Units() []UnitSnapshot {
 			PrevSuspRoll:    u.PrevSuspRoll,
 			Scale:           u.Scale,
 			PrevScale:       u.PrevScale,
+			Recoil:          u.Recoil,
+			PrevRecoil:      u.PrevRecoil,
+			Recoil2:         u.Recoil2,
+			PrevRecoil2:     u.PrevRecoil2,
 			VZ:              u.VZ,
 			Airborne:        u.Airborne,
 			Sinking:         u.Sinking,
@@ -249,10 +278,42 @@ func (w *World) Units() []UnitSnapshot {
 	return out
 }
 
+// Projectiles returns deterministic read-only snapshots of all in-flight ballistic shells.
+func (w *World) Projectiles() []ProjectileSnapshot {
+	if len(w.projectiles) == 0 {
+		return nil
+	}
+	out := make([]ProjectileSnapshot, len(w.projectiles))
+	for i, p := range w.projectiles {
+		out[i] = ProjectileSnapshot{
+			ID:          p.ID,
+			Kind:        p.Kind,
+			WeaponKey:   p.WeaponKey,
+			Team:        p.Team,
+			StartPos:    p.StartPos,
+			Pos:         p.Pos,
+			PrevPos:     p.PrevPos,
+			Z:           p.Z,
+			PrevZ:       p.PrevZ,
+			Vel:         p.Vel,
+			VZ:          p.VZ,
+			BlastRadius: p.BlastRadius,
+		}
+	}
+	return out
+}
+
 // RecentBlasts returns recent blast events (kept for ~0.55 s for visual shockwave rings).
 func (w *World) RecentBlasts() []BlastEvent {
 	out := make([]BlastEvent, len(w.blasts))
 	copy(out, w.blasts)
+	return out
+}
+
+// RecentShots returns recent weapon firing events (kept for ~0.25 s for muzzle flashes & smoke).
+func (w *World) RecentShots() []ShotEvent {
+	out := make([]ShotEvent, len(w.shots))
+	copy(out, w.shots)
 	return out
 }
 
@@ -454,6 +515,8 @@ func (w *World) ClearUnits() {
 		w.removeUnit(id)
 	}
 	w.blasts = w.blasts[:0]
+	w.shots = w.shots[:0]
+	w.projectiles = w.projectiles[:0]
 }
 
 // Step advances the simulation by exactly one fixed tick (1 / TickRate seconds).
@@ -473,6 +536,12 @@ func (w *World) Step() {
 		u.PrevSuspPitch = u.SuspPitch
 		u.PrevSuspRoll = u.SuspRoll
 		u.PrevScale = u.Scale
+		u.PrevRecoil = u.Recoil
+		u.PrevRecoil2 = u.Recoil2
+	}
+	for _, p := range w.projectiles {
+		p.PrevPos = p.Pos
+		p.PrevZ = p.Z
 	}
 
 	// 2. Apply queued commands deterministically at tick start
@@ -507,7 +576,9 @@ func (w *World) Step() {
 		u.Pos = st.Pos
 		u.Z = st.Z
 		u.Angle = st.Angle
-		u.TurretAngle = st.Angle
+		if !u.Kind.IsAlive() {
+			u.TurretAngle = st.Angle
+		}
 		u.Vel = st.Vel
 		u.VZ = st.VZ
 		u.Airborne = st.Airborne
@@ -567,6 +638,9 @@ func (w *World) Step() {
 
 	// 7. Ramming / overrun contact damage (high mass ratio or violent collision)
 	w.applyContactDamage()
+
+	// 7b. Turret aiming, nearest-target auto-targeting, ballistic firing & projectile impacts
+	w.stepCombat(dt)
 
 	// 8. Progressive multi-stage breakup on HP <= 0
 	var toBreak []uint32
@@ -714,7 +788,7 @@ func (w *World) applyCommands() {
 			w.Explode(cmd.Target, 18.0*scale, 220.0*scale, 0.74, 125.0*scale)
 		case CmdSandboxClear:
 			w.ClearUnits()
-		case CmdMove, CmdAttackMove, CmdAttack, CmdStop, CmdHoldPosition:
+		case CmdMove, CmdAttackMove, CmdAttack, CmdAttackGround, CmdStop, CmdHoldPosition:
 			w.issueOrderCommand(cmd)
 		}
 	}
@@ -803,9 +877,23 @@ func (w *World) StateHash() string {
 		writeF64(u.Pos.Y)
 		writeF64(u.Z)
 		writeF64(u.Angle)
+		writeF64(u.TurretAngle)
+		writeF64(u.reloadTimer)
+		writeU64(uint64(u.salvoLeft))
+		writeU64(uint64(u.zeroShots))
 		writeF64(u.Pitch)
 		writeF64(u.Roll)
 		writeF64(u.VZ)
+	}
+	writeU64(uint64(len(w.projectiles)))
+	for _, p := range w.projectiles {
+		writeU64(uint64(p.ID))
+		writeF64(p.Pos.X)
+		writeF64(p.Pos.Y)
+		writeF64(p.Z)
+		writeF64(p.Vel.X)
+		writeF64(p.Vel.Y)
+		writeF64(p.VZ)
 	}
 	h.Write([]byte(w.phys.StateHash()))
 	return hex.EncodeToString(h.Sum(nil))

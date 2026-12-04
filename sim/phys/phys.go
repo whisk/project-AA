@@ -340,6 +340,19 @@ func (w *World) SetBodyMotion(id BodyID, vel vec.Vec2, angVel, vz float64, airbo
 	})
 }
 
+// ApplyBodyImpulse applies an instantaneous 2D linear impulse at the body's center of mass
+// (used for cannon firing recoil) and immediately syncs the cached velocity.
+func (w *World) ApplyBodyImpulse(id BodyID, imp2D vec.Vec2) {
+	b, ok := w.bodies[id]
+	if !ok || b.Spec.Static || imp2D.LenSq() < 1e-8 {
+		return
+	}
+	w.backend.ApplyImpulse(id, imp2D, b.Pos)
+	s2 := w.backend.GetState2D(id)
+	b.Vel = s2.Vel
+	b.AngVel = s2.AngVel
+}
+
 // Body returns a read-only copy of a body's state.
 func (w *World) Body(id BodyID) (BodyState, bool) {
 	b, ok := w.bodies[id]

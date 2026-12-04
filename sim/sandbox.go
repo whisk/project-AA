@@ -154,7 +154,7 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		if err != nil {
 			return nil, SandboxCamHint{}, err
 		}
-		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 11, PhysFactory: factory})
+		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 11, PhysFactory: factory, DisableCombat: true})
 		h1 := w.SpawnUnit("heavy_tank", 0, vec.V2(32, 60.5), 0, false)
 		h2 := w.SpawnUnit("heavy_tank", 0, vec.V2(32, 67.5), 0, false)
 		w.SetUnitDrive(h1, 6.5, 0)
@@ -174,7 +174,7 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		if err != nil {
 			return nil, SandboxCamHint{}, err
 		}
-		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 22, PhysFactory: factory})
+		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 22, PhysFactory: factory, DisableCombat: true})
 		center := vec.V2(64, 64)
 		for i := 0; i < 8; i++ {
 			ang := float64(i) * (2 * math.Pi / 8.0)
@@ -206,7 +206,7 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		if err != nil {
 			return nil, SandboxCamHint{}, err
 		}
-		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 33, PhysFactory: factory})
+		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 33, PhysFactory: factory, DisableCombat: true})
 		shover := w.SpawnUnit("heavy_tank", 0, vec.V2(42, 46), 0, false)
 		w.SetUnitDrive(shover, 7.5, 0)
 		for i := 0; i < 3; i++ {
@@ -227,7 +227,7 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		if err != nil {
 			return nil, SandboxCamHint{}, err
 		}
-		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 44, PhysFactory: factory})
+		w := NewWorld(ter, gd, WorldConfig{Seed: seed + 44, PhysFactory: factory, DisableCombat: true})
 		wreckCoords := [][3]float64{
 			{48, 59, 0.4}, {52, 62, 1.2}, {49, 65, -0.7},
 			{53, 68, 0.9}, {45, 63, 2.1}, {56, 64, -1.1},
@@ -258,6 +258,10 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 	case "orders":
 		return buildOrdersScene(seed+77, gd, factory)
 
+	case "ballistics":
+		w, hint, _, err := BuildBallisticsScene(seed+82, gd, factory)
+		return w, hint, err
+
 	case "path":
 		w, hint, _, err := BuildPathGauntlet(seed+88, gd, factory)
 		return w, hint, err
@@ -279,7 +283,7 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		return w, hint, err
 
 	default:
-		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, path, path_wild, path_city, path_maze, path_huge)", sceneName)
+		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, ballistics, path, path_wild, path_city, path_maze, path_huge)", sceneName)
 	}
 }
 
@@ -350,7 +354,7 @@ func buildSuspensionScene(seed int64, gd *data.GameData, factory phys.Factory) (
 	}
 
 	ter := terrain.New(pkg, gd)
-	w := NewWorld(ter, gd, WorldConfig{Seed: seed, PhysFactory: factory})
+	w := NewWorld(ter, gd, WorldConfig{Seed: seed, PhysFactory: factory, DisableCombat: true})
 
 	lightID := w.SpawnUnit("light_tank", 0, vec.V2(18, laneYs[0]), 0, false)
 	medID := w.SpawnUnit("medium_tank", 0, vec.V2(18, laneYs[1]), 0, false)
@@ -449,7 +453,7 @@ func buildWaterScene(seed int64, gd *data.GameData, factory phys.Factory) (*Worl
 	}
 
 	ter := terrain.New(pkg, gd)
-	w := NewWorld(ter, gd, WorldConfig{Seed: seed, PhysFactory: factory})
+	w := NewWorld(ter, gd, WorldConfig{Seed: seed, PhysFactory: factory, DisableCombat: true})
 
 	// North shallow ford (depth ~0.95u): heavy & medium wade cleanly across via pathfinding; light drives straight in to demonstrate flooding!
 	fordHeavy := w.SpawnUnit("heavy_tank", 0, vec.V2(46, 25), 0, false)

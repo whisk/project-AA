@@ -16,9 +16,11 @@ const (
 	UnitLightTank UnitKind = iota
 	UnitMediumTank
 	UnitHeavyTank
+	UnitArtillery
 	UnitWreckLight
 	UnitWreckMedium
 	UnitWreckHeavy
+	UnitWreckArtillery
 	unitKindCount
 )
 
@@ -28,6 +30,7 @@ const (
 	chassisLight chassisClass = iota
 	chassisMedium
 	chassisHeavy
+	chassisArtillery
 	chassisCount
 )
 
@@ -51,6 +54,8 @@ type UnitRenderItem struct {
 	SuspPitch   float64 // pitch rock of sprung hull+turret on suspension springs
 	SuspRoll    float64 // roll rock of sprung hull+turret on suspension springs
 	Scale       float64 // visual scale (<=0 treated as 1.0; fades 1.0 -> 0.0 for Tier-3 scrap)
+	Recoil      float64 // 0..1 primary/left gun barrel recoil kickback after firing
+	Recoil2     float64 // 0..1 secondary/right gun barrel recoil kickback (twin cannons)
 	Radius      float64
 	VZ          float64 // vertical velocity (used for smooth airborne pitch tilt)
 	Airborne    bool
@@ -63,7 +68,8 @@ type tankPartMeshes struct {
 	hullWreck  rl.Mesh
 	track      rl.Mesh // centered at local (0, trackH/2, 0); offset ±trackOff when attached
 	turret     rl.Mesh // centered at local Y=[0..turH]
-	gun        rl.Mesh // centered at local (0, barrelW/2, 0); offset forward+up when attached to turret
+	gun        rl.Mesh // primary (or left twin) gun barrel centered at local (0, 0, 0) along X
+	gunRight   rl.Mesh // optional right twin gun barrel (for chassisHeavy independent per-barrel recoil)
 
 	// Tier-2 shattered medium wreckage chunks
 	hullFront    rl.Mesh
@@ -73,9 +79,11 @@ type tankPartMeshes struct {
 
 	// Mounting offsets for assembled vehicles
 	trackOffZ  float64
+	turretOffX float64
 	turretOffY float64
 	gunOffX    float64
 	gunOffY    float64
+	gunPitch   float64 // upward barrel elevation angle (radians; 0 for flat tank guns, ~0.63 rad for artillery)
 }
 
 // UnitRenderer caches modular GPU-resident low-poly meshes for all tank parts and breakup debris
@@ -138,6 +146,7 @@ func (ur *UnitRenderer) Unload() {
 		unloadIfValid(&pm.track)
 		unloadIfValid(&pm.turret)
 		unloadIfValid(&pm.gun)
+		unloadIfValid(&pm.gunRight)
 		unloadIfValid(&pm.hullFront)
 		unloadIfValid(&pm.hullRear)
 		unloadIfValid(&pm.turretChunk)
@@ -229,7 +238,7 @@ func isItemScorched(it *UnitRenderItem) bool {
 	if it.PartKind != sim.PartAssembled {
 		return true
 	}
-	return it.Kind == UnitWreckLight || it.Kind == UnitWreckMedium || it.Kind == UnitWreckHeavy
+	return it.Kind == UnitWreckLight || it.Kind == UnitWreckMedium || it.Kind == UnitWreckHeavy || it.Kind == UnitWreckArtillery
 }
 
 func chassisForKind(kind UnitKind) chassisClass {
@@ -238,6 +247,8 @@ func chassisForKind(kind UnitKind) chassisClass {
 		return chassisLight
 	case UnitMediumTank, UnitWreckMedium:
 		return chassisMedium
+	case UnitArtillery, UnitWreckArtillery:
+		return chassisArtillery
 	default:
 		return chassisHeavy
 	}
@@ -256,7 +267,7 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 	partKind := it.PartKind
 	parts := it.Parts
 	if partKind == sim.PartAssembled && parts == 0 {
-		if it.Kind == UnitWreckLight || it.Kind == UnitWreckMedium || it.Kind == UnitWreckHeavy {
+		if it.Kind == UnitWreckLight || it.Kind == UnitWreckMedium || it.Kind == UnitWreckHeavy || it.Kind == UnitWreckArtillery {
 			partKind = sim.PartWreckHull
 			parts = sim.MaskHull | sim.MaskTrackLeft | sim.MaskTrackRight
 		} else {
@@ -299,11 +310,42 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			cosT, sinT := math.Cos(relTur), math.Sin(relTur)
 			tFwd := sFwd.Scale(cosT).Add(sRight.Scale(sinT)).Norm()
 			tRight := sRight.Scale(cosT).Sub(sFwd.Scale(sinT)).Norm()
-			turOrig := sOrig.Add(sUp.Scale(pm.turretOffY))
+			turOrig := sOrig.Add(sFwd.Scale(pm.turretOffX)).Add(sUp.Scale(pm.turretOffY))
 			rl.DrawMesh(pm.turret, mat, BasisMatrix(turOrig, tFwd, sUp, tRight))
 			if parts.Has(sim.MaskGun) {
-				gunOrig := turOrig.Add(tFwd.Scale(pm.gunOffX)).Add(sUp.Scale(pm.gunOffY))
-				rl.DrawMesh(pm.gun, mat, BasisMatrix(gunOrig, tFwd, sUp, tRight))
+				var stroke float64
+				switch cls {
+				case chassisLight:
+					stroke = 0.62
+				case chassisMedium:
+					stroke = 0.95
+				case chassisArtillery:
+					stroke = 1.15
+				default:
+					stroke = 1.35
+				}
+				gFwd, gUp := tFwd, sUp
+				if pm.gunPitch != 0 {
+					cp, sp := math.Cos(pm.gunPitch), math.Sin(pm.gunPitch)
+					gFwd = tFwd.Scale(cp).Add(sUp.Scale(sp)).Norm()
+					gUp = sUp.Scale(cp).Sub(tFwd.Scale(sp)).Norm()
+				}
+				recoilLeft := it.Recoil * stroke
+				gunPivot := turOrig.Add(tFwd.Scale(pm.gunOffX)).Add(sUp.Scale(pm.gunOffY))
+				var gunOrig vec.Vec3
+				if pm.gunPitch != 0 {
+					// Elevated howitzer barrel slides along its pitched cradle axis
+					_, _, _, _, _, bLen, _ := chassisDims(cls)
+					gunOrig = gunPivot.Add(gFwd.Scale(bLen*0.5 - recoilLeft))
+				} else {
+					gunOrig = turOrig.Add(tFwd.Scale(pm.gunOffX - recoilLeft)).Add(sUp.Scale(pm.gunOffY))
+				}
+				rl.DrawMesh(pm.gun, mat, BasisMatrix(gunOrig, gFwd, gUp, tRight))
+				if pm.gunRight.VertexCount > 0 {
+					recoilRight := it.Recoil2 * stroke
+					gunRightOrig := turOrig.Add(tFwd.Scale(pm.gunOffX - recoilRight)).Add(sUp.Scale(pm.gunOffY))
+					rl.DrawMesh(pm.gunRight, mat, BasisMatrix(gunRightOrig, gFwd, gUp, tRight))
+				}
 			}
 		}
 
@@ -471,6 +513,8 @@ func chassisDims(cls chassisClass) (hullLen, hullW, hullH, trackW, turR, barrelL
 		return 2.7, 1.9, 0.88, 0.42, 0.68, 1.85, 0.19
 	case chassisMedium:
 		return 3.7, 2.6, 1.12, 0.56, 0.96, 2.65, 0.25
+	case chassisArtillery:
+		return 4.35, 2.35, 0.96, 0.50, 0.92, 3.65, 0.31
 	default:
 		return 5.5, 4.1, 1.48, 0.85, 1.46, 3.85, 0.35
 	}
@@ -493,7 +537,7 @@ func buildChassisPartMeshes(cls chassisClass) tankPartMeshes {
 	var pm tankPartMeshes
 	pm.trackOffZ = hullW*0.5 + trackW*0.50
 
-	// 1. Intact Hull (main armored body + raised engine deck)
+	// 1. Intact Hull (main armored body + raised engine deck; SPG artillery has front cab + rear recoil spade)
 	hullBot := hullH * 0.16
 	hullTop := hullH * 0.96
 	deckH := hullH * 0.18
@@ -502,7 +546,13 @@ func buildChassisPartMeshes(cls chassisClass) tankPartMeshes {
 
 	var hb MeshBuilder
 	hb.AddBox(0, (hullBot+hullTop)*0.5, 0, hullLen, hullTop-hullBot, hullW, hullCol)
-	hb.AddBox(-hullLen*0.10, hullTop+deckH*0.5, 0, hullLen*0.64, deckH, hullW*0.74, deckCol)
+	if cls == chassisArtillery {
+		// Forward armored driver/engine cab + recessed rear gun deck + heavy rear recoil spade
+		hb.AddBox(hullLen*0.24, hullTop+deckH*0.95, 0, hullLen*0.38, deckH*1.9, hullW*0.86, deckCol)
+		hb.AddBox(-hullLen*0.54, hullBot+hullH*0.28, 0, 0.34, hullH*0.52, hullW*0.94, trackCol)
+	} else {
+		hb.AddBox(-hullLen*0.10, hullTop+deckH*0.5, 0, hullLen*0.64, deckH, hullW*0.74, deckCol)
+	}
 	pm.hullIntact = hb.Upload()
 
 	// 1b. Scorched Wreck Hull (hull + darkened burnt turret-ring crater)
@@ -526,8 +576,21 @@ func buildChassisPartMeshes(cls chassisClass) tankPartMeshes {
 	turW := turR * 1.54
 	mantLen := turR * 0.24
 	var tub MeshBuilder
-	tub.AddBox(0, turH*0.5, 0, turLen, turH, turW, turretCol)
-	tub.AddBox(turLen*0.5+mantLen*0.5, turH*0.50, 0, mantLen, turH*0.64, turW*0.62, mantletCol)
+	if cls == chassisArtillery {
+		// Rear-mounted open-top artillery casemate/shield + dark breech block
+		pm.turretOffX = -0.65
+		pm.turretOffY = hullTop + deckH*0.4
+		turH = hullH * 0.78
+		tub.AddBox(0, turH*0.20, 0, turLen*0.92, turH*0.40, turW*1.02, turretCol)
+		// Armored side cheek shields leaving open breech top
+		tub.AddBox(0.05, turH*0.62, -turW*0.44, turLen*0.78, turH*0.62, 0.22, turretCol)
+		tub.AddBox(0.05, turH*0.62, +turW*0.44, turLen*0.78, turH*0.62, 0.22, turretCol)
+		// Front trunnion collar & breech block
+		tub.AddBox(turLen*0.26, turH*0.55, 0, 0.56, turH*0.58, turW*0.58, charredCol)
+	} else {
+		tub.AddBox(0, turH*0.5, 0, turLen, turH, turW, turretCol)
+		tub.AddBox(turLen*0.5+mantLen*0.5, turH*0.50, 0, mantLen, turH*0.64, turW*0.62, mantletCol)
+	}
 	pm.turret = tub.Upload()
 
 	// 4. Gun Barrel(s) (centered at local (0, 0, 0) along X so standalone PartGun tumbles around its CoM!)
@@ -535,15 +598,29 @@ func buildChassisPartMeshes(cls chassisClass) tankPartMeshes {
 	pm.gunOffY = turH * 0.52
 	var gb MeshBuilder
 	if cls == chassisHeavy {
+		// Left barrel (recoils with Recoil) and separate Right barrel (recoils independently with Recoil2)
 		gb.AddBox(0, 0, -0.38, barrelLen, barrelW, barrelW, barrelCol)
-		gb.AddBox(0, 0, +0.38, barrelLen, barrelW, barrelW, barrelCol)
-		// Twin-gun collar block at breech
-		gb.AddBox(-barrelLen*0.42, 0, 0, barrelLen*0.18, barrelW*1.2, 0.96, charredCol)
+		gb.AddBox(barrelLen*0.44, 0, -0.38, barrelLen*0.12, barrelW*1.28, barrelW*1.28, charredCol)
+		pm.gun = gb.Upload()
+
+		var gbr MeshBuilder
+		gbr.AddBox(0, 0, +0.38, barrelLen, barrelW, barrelW, barrelCol)
+		gbr.AddBox(barrelLen*0.44, 0, +0.38, barrelLen*0.12, barrelW*1.28, barrelW*1.28, charredCol)
+		pm.gunRight = gbr.Upload()
+	} else if cls == chassisArtillery {
+		// Elevated 36 deg heavy howitzer barrel with breech cylinder, recuperator sleeve, and heavy muzzle brake
+		pm.gunPitch = 36.0 * math.Pi / 180.0
+		pm.gunOffX = 0.30
+		pm.gunOffY = turH * 0.62
+		gb.AddBox(-barrelLen*0.30, 0, 0, barrelLen*0.36, barrelW*1.45, barrelW*1.45, charredCol) // thick breech/recuperator
+		gb.AddBox(0.10, 0, 0, barrelLen*0.92, barrelW, barrelW, barrelCol)
+		gb.AddBox(barrelLen*0.45, 0, 0, barrelLen*0.15, barrelW*1.62, barrelW*1.62, charredCol) // wide slotted muzzle brake
+		pm.gun = gb.Upload()
 	} else {
 		gb.AddBox(0, 0, 0, barrelLen, barrelW, barrelW, barrelCol)
 		gb.AddBox(barrelLen*0.44, 0, 0, barrelLen*0.14, barrelW*1.35, barrelW*1.35, charredCol) // muzzle brake
+		pm.gun = gb.Upload()
 	}
-	pm.gun = gb.Upload()
 
 	// 5. Tier-2 Medium Breakup Chunks
 	var hf MeshBuilder

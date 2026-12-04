@@ -14,6 +14,7 @@ const (
 	CmdMove
 	CmdAttack
 	CmdAttackMove
+	CmdAttackGround
 	CmdStop
 	CmdHoldPosition
 	CmdQueueUnit
@@ -34,6 +35,7 @@ const (
 	OrderMove
 	OrderAttackMove
 	OrderAttackUnit
+	OrderAttackGround
 	OrderHoldPosition
 )
 
@@ -94,6 +96,10 @@ type UnitSnapshot struct {
 	PrevSuspRoll    float64
 	Scale           float64 // 1.0 normally; fades 1.0 -> 0.0 for Tier-3 scrap before removal
 	PrevScale       float64
+	Recoil          float64 // 0..1 primary/left gun barrel recoil kickback (decays after firing)
+	PrevRecoil      float64
+	Recoil2         float64 // 0..1 secondary/right gun barrel recoil kickback (twin cannons)
+	PrevRecoil2     float64
 	VZ              float64
 	Airborne        bool
 	Sinking         bool
@@ -128,6 +134,34 @@ type BlastEvent struct {
 	SplashOnly bool // true for non-explosive water entry splashes (cliff plunge / fast entry)
 }
 
+// ProjectileSnapshot is a read-only interpolated view of one in-flight ballistic shell.
+type ProjectileSnapshot struct {
+	ID          uint32
+	Kind        string
+	WeaponKey   string
+	Team        int
+	StartPos    vec.Vec2
+	Pos         vec.Vec2
+	PrevPos     vec.Vec2
+	Z           float64
+	PrevZ       float64
+	Vel         vec.Vec2
+	VZ          float64
+	BlastRadius float64
+}
+
+// ShotEvent describes a recent weapon firing event for client muzzle flashes and gun smoke.
+type ShotEvent struct {
+	Tick        int64
+	ShooterID   uint32
+	Team        int
+	WeaponKey   string
+	Pos         vec.Vec2
+	Z           float64
+	Angle       float64
+	BlastRadius float64
+}
+
 // View is the read-only interface exposed by sim to the client renderer and UI.
 type View interface {
 	Tick() int64
@@ -135,7 +169,9 @@ type View interface {
 	GameData() *data.GameData
 	SectorOwner(sectorID int) int // -1 neutral, 0 player 0, 1 player 1
 	Units() []UnitSnapshot
+	Projectiles() []ProjectileSnapshot
 	RecentBlasts() []BlastEvent
+	RecentShots() []ShotEvent
 	BackendName() string
 }
 
@@ -206,5 +242,7 @@ func (v *StaticView) Units() []UnitSnapshot {
 	}
 	return out
 }
-func (v *StaticView) RecentBlasts() []BlastEvent { return nil }
-func (v *StaticView) BackendName() string        { return "none" }
+func (v *StaticView) Projectiles() []ProjectileSnapshot { return nil }
+func (v *StaticView) RecentBlasts() []BlastEvent        { return nil }
+func (v *StaticView) RecentShots() []ShotEvent          { return nil }
+func (v *StaticView) BackendName() string               { return "none" }

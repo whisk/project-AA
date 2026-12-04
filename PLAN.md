@@ -171,7 +171,7 @@ Write up the results in `DESIGN-NOTES.md`, recommend one, and wait for the user'
 **Explosions.** Every body within the blast radius gets a radial impulse with linear falloff. The direction runs from the blast centre to the body centre, plus a configurable upward component. Velocity change is impulse / mass, so a light tank can be lifted (becoming airborne) and thrown, while a heavy tank barely rocks. Off-centre impulses spin box-shaped bodies through the backend; circle-shaped bodies get a small yaw kick from the sim RNG instead. Damage falls off with distance. Blasts don't pass through terrain: skip any body when the line from the blast centre to the body is blocked by terrain.
  
 **Projectiles.** Point particles with gravity. In each substep, the segment travelled is tested against the heightmap (sampled at no more than half a heightmap cell), against any shell-blocking obstacle whose top exceeds the shell's height at that point, and against body cylinders (units, buildings, wrecks). A hit explodes. Water hits splash with reduced effect.
-- **Direct fire** (tanks, turrets): a fast shell with a slight drop. The aim solves the ballistic elevation for the target position, with simple lead on moving targets.
+- **Direct fire** (tanks, turrets): high-velocity shells (`130–155 u/s`) over long battlefield ranges (`46–118 u`) with a subtle ballistic drop and simple moving-target lead. Shots have real data-driven angular dispersion (`spreadRad` in `weapons.json`, higher while moving or bouncing on rough suspension) and can miss; when both shooter and target stay within `zeroInMoveTolerance` (`4 u`), consecutive shots bracket/zero-in (`0.62x` per shot down to `0.14x`). Firing applies physical backward chassis recoil, suspension rock, and hydraulic barrel stroke. Multi-barrel weapons support both strictly parallel simultaneous salvos (`salvoDelaySec: 0`) and staggered alternating barrels (`salvoDelaySec > 0`, e.g. `0.45 s` on `heavy_tank`).
 - **Artillery:** a slow shell on a high arc, aimed at a ground point.
 - **Line of fire:** before firing, trace the predicted arc against terrain and any shell-blocking obstacles or static/wreck bodies whose top exceeds the arc at that point. If it's blocked, don't fire. Units that are ordered to attack reposition.
 - **High ground:** weapon range gets +X% per height unit above the target, capped, set in `weapons.json`.
@@ -188,16 +188,16 @@ Write up the results in `DESIGN-NOTES.md`, recommend one, and wait for the user'
  
 | | Class | Cost | Build s | HP | Mass | Radius | Speed u/s | Range | Sight | Damage / reload | Unlock | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Scout buggy | S | 40 | 5 | 70 | 6 | 1.2 | 12 | 18 | 45 | 6 / 0.3 s | 0:00 | wheeled: fast on roads, worse on sand and mud |
-| Light tank | S | 60 | 6 | 100 | 10 | 1.5 | 9 | 22 | 40 | 10 / 0.6 s | 0:00 | small blast, low impulse |
-| Engineer | S | 80 | 8 | 150 | 12 | 1.5 | 7 | - | 26 | - | 0:00 | builds defences, repairs, rebuilds bridges |
-| Medium tank | M | 150 | 12 | 320 | 25 | 2.0 | 6 | 26 | 30 | 35 / 1.5 s | 0:00 | main unit |
-| Artillery | M | 240 | 16 | 160 | 30 | 2.2 | 4 | 60 (min 15) | 20 | 70 / 4 s | 5:00 | blast radius 4, high arc, fires only when stopped, needs others to spot |
-| Heavy tank | L | 320 | 22 | 900 | 70 | 3.0 | 4 | 30 | 28 | 90 / 3 s | 3:00 | big impulse, shoves M and S units |
-| Super-heavy tank | XL | 1200 | 60 | 4000 | 300 | 5.5 | 2.5 | 34 | 32 | 2 x 150 / 3 s | 8:00 | huge blasts, overruns small units, max 2 per player, too wide for narrow routes |
-| Gun turret | M | 200 | 15 | 700 | static | 2.0 | - | 30 | 34 | 30 / 1.2 s | 0:00 | defence, only in sectors you own |
-| Heavy cannon | L | 500 | 30 | 2000 | static | 3.0 | - | 42 | 36 | 120 / 3.5 s | 4:00 | defence, only in sectors you own |
-| HQ | - | - | - | 3000 | static | 6.0 | - | - | 30 | - | - | also works as a factory |
+| Scout buggy | S | 40 | 5 | 70 | 10 | 1.2 | 12 | 46 | 115 | 6 / 0.3 s | 0:00 | wheeled: fast on roads, worse on sand and mud |
+| Light tank | S | 60 | 6 | 100 | 18 | 1.5 | 9 | 60 | 100 | 10 / 0.6 s | 0:00 | small blast, low impulse |
+| Engineer | S | 80 | 8 | 150 | 18 | 1.5 | 7 | - | 65 | - | 0:00 | builds defences, repairs, rebuilds bridges |
+| Medium tank | M | 150 | 12 | 320 | 38 | 2.0 | 6 | 76 | 90 | 35 / 1.5 s | 0:00 | main unit |
+| Artillery | M | 240 | 16 | 160 | 42 | 2.2 | 4 | 165 (min 35) | 55 | 70 / 4 s | 5:00 | blast radius 4, high arc, fires only when stopped, needs others to spot |
+| Heavy tank | L | 320 | 22 | 900 | 95 | 3.0 | 4 | 92 | 102 | 2 x 48 (0.45 s stagger) / 3 s | 3:00 | staggered twin cannons, big impulse, shoves M and S units |
+| Super-heavy tank | XL | 1200 | 60 | 4000 | 380 | 5.5 | 2.5 | 108 | 118 | 2 x 150 (parallel) / 3 s | 8:00 | huge blasts, overruns small units, max 2 per player, too wide for narrow routes |
+| Gun turret | M | 200 | 15 | 700 | static | 2.0 | - | 88 | 100 | 30 / 1.2 s | 0:00 | defence, only in sectors you own |
+| Heavy cannon | L | 500 | 30 | 2000 | static | 3.0 | - | 118 | 128 | 120 / 3.5 s | 4:00 | defence, only in sectors you own |
+| HQ | - | - | - | 3000 | static | 6.0 | - | - | 90 | - | - | also works as a factory |
  
 **Escalation.** There's no research. Instead, each unit type unlocks at a fixed match time (the Unlock column, in `units.json`). Rounds start fast and light and get heavier as they go. Locked units show in the factory panel with a countdown.
  
@@ -263,7 +263,7 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
  
 - **Camera:** orthographic, straight down, north-up, no rotation. Arrow keys, drag, and edge scrolling pan, and zoom changes the ortho size (see the input bullet below for mouse and trackpad; `A`/`S`/`H` are reserved for unit orders rather than WASD pan). The pitch is a config value (default 90 degrees). If cliffs read poorly, try 75-80 degrees, but straight down is the target.
 - **Picking:** at 90 degrees, the ground point is just the unprojected mouse position. For any other pitch, march the mouse ray against the heightmap. Units are picked and box-selected against their projected screen footprint.
-- **Selection and orders:** left-click, box drag, shift adds, double-click selects all visible units of that type. Right-click to move, right-click an enemy to attack, `A` + click to attack-move, `H` to hold position, `S` to stop. Control groups: Cmd/Ctrl+0-9 to assign, 0-9 to select, double-tap to centre the camera on the group. An engineer with a defence hotkey/action armed shows a placement ghost: valid spots in green, invalid in red. With engineers selected, right-clicking a damaged friendly unit or building repairs it, and right-clicking a destroyed bridge segment rebuilds it.
+- **Selection and orders:** left-click, box drag, shift adds, double-click selects all visible units of that type. Right-click to move, right-click an enemy to attack, `A` + click to attack-move, `G` + click to attack-ground (force fire), `H` to hold position, `S` to stop. Control groups: Cmd/Ctrl+0-9 to assign, 0-9 to select, double-tap to centre the camera on the group. An engineer with a defence hotkey/action armed shows a placement ghost: valid spots in green, invalid in red. With engineers selected, right-clicking a damaged friendly unit or building repairs it, and right-clicking a destroyed bridge segment rebuilds it.
 - **Pause and speed:** Space toggles an active pause (you can give orders while paused), and `[`/`]` set game speed from 0.5x to 3x.
 - **Mouse and trackpad:** both are supported, selected with `-input mouse|trackpad|auto` and switchable in game with F6. `auto` guesses from scroll events (fractional or horizontal deltas mean a trackpad).
   - **Mouse:** wheel zooms, middle-drag pans, right-click gives orders.
@@ -417,7 +417,7 @@ F5 toggles a performance overlay: fps, sim tick time, AI time, body count.
  
 ## Sandbox mode
  
-`-sandbox` starts with the map and no AI or economy. Number keys spawn each unit type (plus `4` for rolling boulders) for either team at the cursor, `X` sets off a blast at the cursor, and `Space`/`P` pauses (`.` steps). Implemented preset scenes (`-scene push|blast|cliff|wrecks|water|suspension|orders|path|path_wild|path_city|path_maze|path_huge`) cover physics, vehicle dynamics, and pathfinding gauntlets; later milestones add combat/obstacle scenes (`ballistics|sizes|bridge|lava|trees|snow|boulders|ruins|traps`) and AI scenes (`micro-even|bad-engage|good-engage|cliffpush|wreck-ramp`). This is the main tool for tuning physics, pathfinding, and AI tactics.
+`-sandbox` starts with the map and no AI or economy. Number keys spawn each unit type (plus `4` for rolling boulders) for either team at the cursor, `X` sets off a blast at the cursor, and `Space`/`P` pauses (`.` steps). Implemented preset scenes (`-scene push|blast|cliff|wrecks|water|suspension|orders|ballistics|path|path_wild|path_city|path_maze|path_huge`) cover physics, vehicle dynamics, weapons/ballistics, and pathfinding gauntlets; later milestones add obstacle scenes (`sizes|bridge|lava|trees|snow|boulders|ruins|traps`) and AI scenes (`micro-even|bad-engage|good-engage|cliffpush|wreck-ramp`). This is the main tool for tuning physics, pathfinding, and AI tactics.
  
 ## AI
  
@@ -483,7 +483,7 @@ The smallest version that still feels like this game: territory, flow economy an
 **Phase 1 simplifications to the full spec:**
 - **Terrain:** the continuous heightmap and variable map sizes from the start. The sketch format and a first refiner (steps 1-4 and 8-9: levels, warped cliffs, ramps, detail noise, water, markers, sectors, validation). Surfaces: ground, rock and water (with translucent water plane and depth-based wading/flooding). Obstacles: destructible rock formations and dynamic rolling boulders.
 - **Maps:** a main playable hand-made sketch of 1024 x 1024 units with about 10 sectors (2 home, 4 with factories, 4 plain), mirrored, plus small 128 x 128 / 256 x 256 maps kept only for automated tests and sandbox scenes.
-- **Units:** light, medium and heavy tank only, all unlocked from the start. Gun turret only.
+- **Units:** light, medium, heavy tank and artillery (`artillery` pulled forward in Milestone 4), all unlocked from the start. Gun turret only for defences.
 - **Turrets:** no engineers yet. A "Build turret" button on the top bar puts a placement ghost in any owned sector (outside the flag no-build radius and away from nearby enemies). The turret builds in place from 10% HP up to full HP as flow is invested, firing only once complete, with the same limit of 3 friendly defences per sector.
 - **Targeting:** nearest visible enemy in range with a clear line of fire. No overkill avoidance, no stances.
 - **Group movement:** a shared path per size-class cohort with formation offsets, clearance-aware personal-space and convoy spacing, waiting, head-on yielding, and repathing when blocked.
@@ -494,7 +494,7 @@ The smallest version that still feels like this game: territory, flow economy an
 1. **Foundations *(done)*:** `vec`, `mapfmt`, the sketch format and the first refiner, `mapgen refine` and `mapgen preview`, terrain rendering with all the height cues (chunked mesh), top-down camera, picking, mouse and trackpad input.
 2. **Physics core and sandbox *(done)*:** the backend spike in `cmd/physbench` (stop for the user's choice), the `phys.Physics` interface, the vertical layer, modular meshes & suspension for the three tanks, real-time `ShadowMap`, destructible rocks/boulders, translucent water & wading/flooding, sandbox spawning and blasts, drive and turning, gravity, slopes, ledges and falling, landing damage, body collisions with mass, render interpolation, screenshot mode.
 3. **Orders and movement *(done)*:** minimal `client/ui` toolkit, trackpad-friendly selection (native macOS `NSEvent` tap/drag capture + 2D corner brackets) and `?` help overlay, the basic controls, per-unit acceleration/braking/turn rates, clearance map and connected components per size class, hierarchical pathfinding (HPA*) with a budgeted A* queue behind `path.Pathfinder` (to keep 1024x1024–2048x2048 maps within the 5 ms tick budget), unoccluded dashed 2D path overlays, group movement with clearance-aware personal space & convoy spacing steered through physics, rectangular `PartBuilding` obstacles, repathing, and 5 automated pathfinding gauntlet tests (`-scene path`, `path_wild`, `path_city`, `path_maze`, `path_huge`).
-4. **Weapons:** turret aiming, direct-fire projectiles against terrain, rock formations, buildings and bodies, line of fire, the high-ground bonus, blasts with knockback, friendly fire, nearest-target auto-targeting (building on Milestone 2's 3-tier wrecks/debris and `BreakInternalCookOff` / `SuspensionInstability` hooks), `-scene ballistics`, and combat visual effects (muzzle flashes, visible shells/tracers, impact fireballs and smoke).
+4. **Weapons *(done)*:** isolated `sim/combat` package, independent turret aiming with hold-before-recenter, long-range high-velocity ballistic projectiles (`130–155 u/s`) with dispersion, moving penalty, and static bracketing/zeroing-in, physical chassis + suspension + per-barrel recoil, strictly-parallel and staggered dual-cannon salvos, line of fire against terrain/rocks/buildings/wrecks, high-ground range bonus, blasts with knockback and friendly fire, nearest-target auto-targeting, `CmdAttackGround` (`G` + click), `-scene ballistics`, and combat visual effects (muzzle flashes, speed-scaled tracers, impact fireballs and smoke).
 5. **Sectors, economy, factories, turrets:** flags and capture, the flow economy with proportional slowdown, factory popup and queues, rally points, top bar, turret placement, the phase 1 map.
 6. **Basic AI and a full match:** the scripted baseline AI, HQ win, simple minimap, headless AI-vs-AI, determinism tests. **Then stop, and play it for a while.**
 ### Phase 2: terrain variety, maps and units (~30-50 h)
@@ -502,7 +502,7 @@ The smallest version that still feels like this game: territory, flow economy an
 - **Surfaces:** roads, mud, sand, snow (low friction), rubble, lava, biomes.
 - **Obstacles:** trees (blocking, cover, crushing, falling, vision), ruins and buildings, walls and fences, tank traps (destructible rocks and boulders were pulled forward into Phase 1).
 - **Destructible bridges** (rebuilding comes in phase 3).
-- **New units and defences:** scout buggy, artillery (high arc, minimum range), super-heavy tank (XL, overrun), heavy cannon.
+- **New units and defences:** scout buggy, super-heavy tank (XL, overrun), heavy cannon (*artillery was pulled forward into Phase 1 Milestone 4*).
 - **Combat rules:** facing armour, escalation unlocks, abandoned vehicles.
 - **Smart units:** target scoring with overkill avoidance, the friendly-fire check, stances, line-of-fire repositioning, group speed matching, chokepoint queueing, size-aware split routing.
 - **Domination win.**

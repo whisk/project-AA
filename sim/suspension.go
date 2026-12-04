@@ -38,6 +38,21 @@ func (w *World) kickLandingSuspension(u *Unit, impactSpeed float64) {
 	u.SuspRollVel += w.randSigned() * vec.Clamp(impactSpeed*0.10, 0.3, 1.6) * comp
 }
 
+// kickRecoilSuspension rocks a vehicle's sprung hull backward opposite the fired gun barrel.
+func (w *World) kickRecoilSuspension(u *Unit, aimAngle, blastImpulse float64) {
+	if !u.Kind.IsVehicle() {
+		return
+	}
+	_, _, _, comp := w.unitSuspension(u)
+	recoilDir := vec.FromAngle(aimAngle + math.Pi)
+	fwd := vec.FromAngle(u.Angle)
+	right := fwd.Perp()
+	str := vec.Clamp(blastImpulse/70.0, 0.45, 2.5)
+	u.SuspVZ -= 0.75 * str * comp
+	u.SuspPitchVel += recoilDir.Dot(fwd) * 2.45 * str * comp
+	u.SuspRollVel -= recoilDir.Dot(right) * 2.55 * str * comp
+}
+
 // stepUnitSuspension advances the damped harmonic suspension for a living vehicle
 // (hull + turret bounce & rock over grounded tracks), responding to terrain roughness,
 // hill/ramp crests, braking/acceleration, and obstacle bumps.
