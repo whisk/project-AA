@@ -366,3 +366,67 @@ func TestWorldTerrainBobbingStiffnessBrakeAndObstacleBump(t *testing.T) {
 		t.Fatalf("expected bumping into rock boulder at east end to trigger suspension jolt")
 	}
 }
+
+func TestWorldExternalBlastDebrisNeverFliesTowardEpicenter(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	w, _, err := sim.BuildSandboxScene("push", 404, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("BuildSandboxScene: %v", err)
+	}
+	defer w.Destroy()
+	w.ClearUnits()
+
+	// Place a tank at (64, 64) and detonate an external explosion 4.5u to its WEST (59.5, 64).
+	// Every single detached Tier-1, Tier-2, and Tier-3 piece must splash EASTWARD (+X), NEVER west!
+	w.SpawnUnit("light_tank", 0, vec.V2(64, 64), 0, false)
+	blast1 := vec.V2(59.5, 64)
+	w.Explode(blast1, 18.0, 220.0, 0.7, 180.0)
+	for i := 0; i < 4; i++ {
+		w.Step()
+	}
+	snaps1 := w.Units()
+	if len(snaps1) < 2 {
+		t.Fatalf("expected Tier-1 breakup pieces, got %d", len(snaps1))
+	}
+	var hullX, turretX float64
+	for _, u := range snaps1 {
+		dx := u.Pos.X - u.PrevPos.X
+		if dx < -1e-4 || u.Pos.X < 63.8 {
+			t.Fatalf("Tier-1 piece kind=%d moved toward blast center (dx=%.4f, pos=%.2f)", u.PartKind, dx, u.Pos.X)
+		}
+		if u.PartKind == sim.PartWreckHull {
+			hullX = u.Pos.X
+		}
+		if u.PartKind == sim.PartTurret {
+			turretX = u.Pos.X
+		}
+	}
+	// Lighter turret should splash faster/farther than heavy wreck hull
+	if turretX <= hullX {
+		t.Fatalf("expected lighter turret (x=%.2f) to splash farther away from blast than wreck hull (x=%.2f)", turretX, hullX)
+	}
+
+	// Now blast the Tier-1 wreck hull from 3.5u WEST to shatter it into Tier-2 & Tier-3 pieces:
+	// every single newly spawned chunk & scrap shard must ALSO splash EASTWARD (+X)!
+	blast2 := vec.V2(hullX-3.5, 64)
+	w.Explode(blast2, 16.0, 180.0, 0.65, 220.0)
+	for i := 0; i < 4; i++ {
+		w.Step()
+	}
+	tier2Or3 := 0
+	for _, u := range w.Units() {
+		if u.BreakTier >= 2 {
+			tier2Or3++
+			dx := u.Pos.X - u.PrevPos.X
+			if dx < -1e-4 || u.Pos.X < blast2.X+1.5 {
+				t.Fatalf("Tier-%d piece kind=%d flew toward explosion center (dx=%.4f, pos=%.2f, blast=%.2f)", u.BreakTier, u.PartKind, dx, u.Pos.X, blast2.X)
+			}
+		}
+	}
+	if tier2Or3 < 3 {
+		t.Fatalf("expected >=3 Tier-2/3 pieces from wreck blast, got %d", tier2Or3)
+	}
+}

@@ -20,6 +20,17 @@ type WorldConfig struct {
 	PhysFactory phys.Factory // nil defaults to box2d.New
 }
 
+// BreakCause distinguishes external blast splashes (directional away from epicenter) from
+// internal ammo cook-offs (radial 360° burst from the vehicle itself, hooked for Milestone 4)
+// and non-explosive impact/crushing destruction.
+type BreakCause uint8
+
+const (
+	BreakImpact BreakCause = iota
+	BreakExternalBlast
+	BreakInternalCookOff
+)
+
 // Unit represents a living multi-part vehicle, a persistent Tier-1/Tier-2 wreck or detached part,
 // or a gradually fading Tier-3 scrap shard inside sim.World.
 type Unit struct {
@@ -67,9 +78,13 @@ type Unit struct {
 	Sinking         bool
 	SinkTimer       float64
 
-	// Last blast impulse direction & strength (used to kick detached parts realistically on death)
+	// Last blast epicenter & cause (used for distance-dependent directional splash on breakup,
+	// and ready for Milestone 4 internal ammo cook-off hook)
+	lastBlastPos    vec.Vec2
+	hasBlastPos     bool
 	lastHitDir      vec.Vec2
 	lastHitStrength float64
+	lastBreakCause  BreakCause
 	blastKickTick   int64 // tick of last explosion hit (prevents double-counting dv in inertial bump)
 
 	// Previous grounded slope & velocity for inertial braking/bump and hill-crest suspension cues
@@ -425,6 +440,9 @@ func (w *World) Explode(pos vec.Vec2, radius, maxImpulse, upwardRatio, maxDamage
 		if uid, ok := w.bodyToUnit[h.ID]; ok {
 			if u, exists := w.units[uid]; exists {
 				u.HP -= h.Damage
+				u.lastBlastPos = pos
+				u.hasBlastPos = true
+				u.lastBreakCause = BreakExternalBlast
 				dir := u.Pos.Sub(pos)
 				if dir.LenSq() > 1e-6 {
 					u.lastHitDir = dir.Norm()
@@ -761,9 +779,14 @@ func (w *World) Step() {
 		if !uA.Wreck && !uB.Wreck && uA.Team == uB.Team {
 			continue
 		}
-		if uA.Mass >= uB.Mass*overrunRatio {
+		// Only living vehicles deal overrun/crushing damage (detached debris parts flying out of
+		// the same explosion must not crush each other on contact).
+		if uA.Wreck && uB.Wreck {
+			continue
+		}
+		if !uA.Wreck && uA.Mass >= uB.Mass*overrunRatio {
 			uB.HP -= (ce.RelativeSpeed - 3.0) * (uA.Mass / math.Max(1, uB.Mass)) * 1.4
-		} else if uB.Mass >= uA.Mass*overrunRatio {
+		} else if !uB.Wreck && uB.Mass >= uA.Mass*overrunRatio {
 			uA.HP -= (ce.RelativeSpeed - 3.0) * (uB.Mass / math.Max(1, uA.Mass)) * 1.4
 		} else if ce.RelativeSpeed > 10.0 {
 			base := (ce.RelativeSpeed - 10.0) * 3.0
@@ -795,7 +818,9 @@ func (w *World) Step() {
 		}
 	}
 	for _, id := range toBreak {
-		w.breakApart(id)
+		if u := w.units[id]; u != nil {
+			w.breakApart(id, u.lastBreakCause)
+		}
 	}
 	for _, id := range toRemove {
 		w.removeUnit(id)
@@ -888,11 +913,107 @@ func (w *World) applyCommands() {
 	}
 }
 
+// splashVelocity computes a physically coherent outward launch velocity for a detached part,
+// medium chunk, or scrap shard.
+//
+// For external explosions (BreakExternalBlast):
+//   - Splash direction follows the ray from the exact blast epicenter to the piece's spawn position.
+//   - Cone width tightens naturally with distance from the explosion (wide radial scatter at point-blank,
+//     focused outward spray at medium/far distance), and pieces outside point-blank radius NEVER fly
+//     backward toward the explosion center.
+//   - Lighter parts (turrets, guns, tracks, scrap shards) splash noticeably faster & farther than heavy hulls.
+//
+// For internal cook-offs (BreakInternalCookOff, Milestone 4 hook):
+//   - Epicenter is the vehicle's own center, spraying parts 360° radially outward.
+func (w *World) splashVelocity(
+	parentPos vec.Vec2,
+	parentRadius float64,
+	hasBlastPos bool,
+	blastPos vec.Vec2,
+	hitPow float64,
+	cause BreakCause,
+	piecePos vec.Vec2,
+	baseVel vec.Vec2,
+	baseVZ float64,
+	pieceMass float64,
+	liftScale float64,
+) (vel vec.Vec2, vz float64) {
+	massFactor := vec.Clamp(math.Sqrt(18.0/math.Max(1.5, pieceMass)), 0.45, 2.35)
+	pow := vec.Clamp(hitPow, 0.30, 1.0)
+
+	if cause == BreakExternalBlast && hasBlastPos {
+		parentDelta := parentPos.Sub(blastPos)
+		parentDist := parentDelta.Len()
+		var outward vec.Vec2
+		if parentDist > 1e-4 {
+			outward = parentDelta.Scale(1.0 / parentDist)
+		} else {
+			outward = w.randDir()
+		}
+
+		// Ray from exact blast epicenter to this piece's spawn point
+		pieceDelta := piecePos.Sub(blastPos)
+		var ray vec.Vec2
+		if pieceDelta.LenSq() > 1e-4 {
+			ray = pieceDelta.Norm()
+		} else {
+			ray = outward
+		}
+
+		// Distance-dependent cone spread: wide scatter at point-blank, tight jet farther away
+		distRatio := parentDist / math.Max(0.8, parentRadius)
+		farT := vec.Smoothstep(0.35, 4.5, distRatio)
+		halfCone := vec.Lerp(0.60, 0.22, farT) // ~±34° point-blank -> ~±13° far
+		dir := ray.Rotate(w.randSigned() * halfCone)
+
+		// Hard outward invariant whenever the explosion isn't dead-center inside the body:
+		// never allow a piece to fly backward toward the blast center!
+		if distRatio > 0.55 {
+			minForward := vec.Lerp(0.25, 0.78, farT)
+			if dir.Dot(outward) < minForward {
+				lat := outward.Perp()
+				sideSign := 1.0
+				if dir.Dot(lat) < 0 {
+					sideSign = -1.0
+				}
+				latComp := math.Sqrt(math.Max(0, 1.0-minForward*minForward))
+				dir = outward.Scale(minForward).Add(lat.Scale(sideSign * latComp)).Norm()
+			}
+			// Strip any residual inward velocity (e.g. if the tank was driving toward the blast)
+			if inDot := baseVel.Dot(outward); inDot < 0 {
+				baseVel = baseVel.Sub(outward.Scale(inDot))
+			}
+		}
+
+		splashSpd := (3.6 + 5.2*pow) * massFactor * (0.85 + 0.30*w.randUnit())
+		vel = baseVel.Scale(0.75).Add(dir.Scale(splashSpd))
+		vz = math.Min(15.5, math.Max(baseVZ*0.65, 0)+(4.0+4.8*pow)*liftScale*math.Min(1.45, 0.65+0.38*massFactor)*(0.85+0.30*w.randUnit()))
+		return vel, vz
+	}
+
+	// Internal ammo cook-off (radial 360° from parentPos) or non-explosive impact breakup
+	ray := piecePos.Sub(parentPos)
+	var dir vec.Vec2
+	if ray.LenSq() > 1e-4 {
+		dir = ray.Norm().Rotate(w.randSigned() * 0.45)
+	} else {
+		dir = w.randDir()
+	}
+	burstMult := 0.75
+	if cause == BreakInternalCookOff {
+		burstMult = 1.45
+	}
+	splashSpd := (3.2 + 4.8*pow) * burstMult * massFactor * (0.8 + 0.4*w.randUnit())
+	vel = baseVel.Scale(0.70).Add(dir.Scale(splashSpd))
+	vz = math.Max(baseVZ*0.6, 0) + (4.0+5.0*pow)*burstMult*liftScale*(0.8+0.4*w.randUnit())
+	return vel, vz
+}
+
 // breakApart performs one stage of progressive physical breakup:
 //   - Tier 0 (living tank) -> Tier 1 (scorched wreck hull + detached flying turret + optional detached track/gun)
 //   - Tier 1 (major part)  -> Tier 2 (medium hull/turret/track chunks + remaining attached parts)
 //   - Tier 2 (medium chunk)-> Tier 3 (small fading scrap shards)
-func (w *World) breakApart(unitID uint32) {
+func (w *World) breakApart(unitID uint32, cause BreakCause) {
 	u, ok := w.units[unitID]
 	if !ok {
 		return
@@ -908,6 +1029,10 @@ func (w *World) breakApart(unitID uint32) {
 		baseAngVel = st.AngVel
 		baseVZ = st.VZ
 	}
+	parentPos := u.Pos
+	parentRadius := u.Radius
+	hasBlastPos := u.hasBlastPos
+	blastPos := u.lastBlastPos
 	hitDir := u.lastHitDir
 	if hitDir.LenSq() < 1e-4 {
 		hitDir = vec.FromAngle(w.randUnit() * 2 * math.Pi)
@@ -925,7 +1050,7 @@ func (w *World) breakApart(unitID uint32) {
 		detachTrack := hitPow > 0.50 && (origParts.Has(MaskTrackLeft) || origParts.Has(MaskTrackRight))
 		detachedTrackKind := PartAssembled
 		if detachTrack {
-			// Rip off whichever track faces away from the hit
+			// Rip off the far-side track (pushed outward away from the blast)
 			if hitDir.Dot(right) >= 0 && origParts.Has(MaskTrackRight) {
 				remainingParts &^= MaskTrackRight
 				detachedTrackKind = PartTrackRight
@@ -952,7 +1077,17 @@ func (w *World) breakApart(unitID uint32) {
 			Z:           u.Z,
 			StartAir:    u.Airborne,
 		})
-		w.phys.SetBodyMotion(newBody, baseVel, baseAngVel, baseVZ, u.Airborne)
+		hullVel := baseVel
+		if cause == BreakExternalBlast && hasBlastPos {
+			out := parentPos.Sub(blastPos)
+			if out.Len() > parentRadius*0.55 {
+				outDir := out.Norm()
+				if d := hullVel.Dot(outDir); d < 0 {
+					hullVel = hullVel.Sub(outDir.Scale(d))
+				}
+			}
+		}
+		w.phys.SetBodyMotion(newBody, hullVel, baseAngVel, baseVZ, u.Airborne)
 
 		u.BodyID = newBody
 		u.Wreck = true
@@ -966,7 +1101,7 @@ func (w *World) breakApart(unitID uint32) {
 		u.FadeTimer = 0 // persistent!
 		w.bodyToUnit[newBody] = u.ID
 
-		// 2. Launch detached Turret (with Gun attached unless massive point-blank blast snaps the barrel!)
+		// 2. Launch detached Turret (with Gun attached unless point-blank blast snaps the barrel!)
 		if origParts.Has(MaskTurret) {
 			turParts := MaskTurret
 			snapGun := false
@@ -977,30 +1112,36 @@ func (w *World) breakApart(unitID uint32) {
 					turParts |= MaskGun
 				}
 			}
-			turKick := hitDir.Scale(3.5 + 4.5*hitPow).Add(w.randDir().Scale(2.5))
-			turVZ := math.Max(baseVZ, 0) + 7.5 + 6.5*hitPow + w.randUnit()*3.0
+			turPos := parentPos.Add(hitDir.Scale(0.35))
+			turMass := uDef.Mass * 0.24
+			// Spawn turret cleanly above the hull's BodyHeight so the 2D overlap solver never
+			// ejects it backward off its own parent wreck hull!
+			turZ := u.Z + math.Max(1.95, uDef.Radius*1.18)
+			turVel, turVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, turPos, baseVel, baseVZ, turMass, 1.35)
 			w.spawnDebrisPart(
 				u.TypeKey, PartTurret, turParts, 1,
-				u.Pos.Add(turKick.Norm().Scale(0.35)), u.Z+1.0*scaleR, u.TurretAngle,
-				baseVel.Scale(0.65).Add(turKick), w.randSigned()*5.5, turVZ,
+				turPos, turZ, u.TurretAngle,
+				turVel, w.randSigned()*5.5, turVZ,
 				w.randSigned()*6.5, w.randSigned()*5.5,
-				uDef.Radius*0.58, vec.V2(uDef.Radius*0.62, uDef.Radius*0.52),
-				uDef.Mass*0.24, math.Max(30.0, uDef.HP*0.35),
+				uDef.Radius*0.58, vec.V2(uDef.Radius*0.58, uDef.Radius*0.48),
+				turMass, math.Max(30.0, uDef.HP*0.35),
 			)
 			if snapGun {
-				gunKick := fwd.Scale(5.0).Add(hitDir.Scale(4.0)).Add(w.randDir().Scale(2.0))
+				gunPos := parentPos.Add(fwd.Scale(uDef.Radius * 0.70))
+				gunMass := uDef.Mass * 0.08
+				gunVel, gunVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, gunPos, baseVel, baseVZ, gunMass, 1.15)
 				w.spawnDebrisPart(
 					u.TypeKey, PartGun, MaskGun, 2,
-					u.Pos.Add(fwd.Scale(uDef.Radius*0.75)), u.Z+1.1*scaleR, u.TurretAngle,
-					baseVel.Scale(0.5).Add(gunKick), w.randSigned()*7.0, 6.5+w.randUnit()*4.0,
+					gunPos, turZ+0.95, u.TurretAngle,
+					gunVel, w.randSigned()*7.0, gunVZ,
 					w.randSigned()*8.0, w.randSigned()*6.0,
-					uDef.Radius*0.42, vec.V2(uDef.Radius*0.65, 0.22*scaleR),
-					uDef.Mass*0.08, 22.0,
+					uDef.Radius*0.42, vec.V2(uDef.Radius*0.60, 0.22*scaleR),
+					gunMass, 22.0,
 				)
 			}
 		}
 
-		// 3. Launch detached Track assembly sideways if torn off
+		// 3. Launch detached Track assembly outward cleanly outside the hull footprint
 		if detachedTrackKind != PartAssembled {
 			sideSign := 1.0
 			tMask := MaskTrackRight
@@ -1008,15 +1149,16 @@ func (w *World) breakApart(unitID uint32) {
 				sideSign = -1.0
 				tMask = MaskTrackLeft
 			}
-			tPos := u.Pos.Add(right.Scale(sideSign * uDef.Radius * 0.75))
-			tVel := baseVel.Scale(0.6).Add(right.Scale(sideSign * (4.0 + 3.0*hitPow))).Add(hitDir.Scale(2.5))
+			tPos := parentPos.Add(right.Scale(sideSign * (uDef.Radius*0.95 + 0.30*scaleR)))
+			tMass := uDef.Mass * 0.14
+			tVel, tVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, tPos, baseVel, baseVZ, tMass, 0.90)
 			w.spawnDebrisPart(
 				u.TypeKey, detachedTrackKind, tMask, 1,
-				tPos, u.Z+0.35, u.Angle+sideSign*0.25,
-				tVel, w.randSigned()*4.5, 4.5+3.5*hitPow,
+				tPos, u.Z+0.35, u.Angle+sideSign*0.15,
+				tVel, w.randSigned()*4.5, tVZ,
 				w.randSigned()*5.0, w.randSigned()*6.0,
-				uDef.Radius*0.55, vec.V2(uDef.Radius*0.92, 0.26*scaleR),
-				uDef.Mass*0.14, math.Max(22.0, uDef.HP*0.25),
+				uDef.Radius*0.55, vec.V2(uDef.Radius*0.85, 0.22*scaleR),
+				tMass, math.Max(22.0, uDef.HP*0.25),
 			)
 		}
 
@@ -1027,61 +1169,69 @@ func (w *World) breakApart(unitID uint32) {
 
 		switch kind {
 		case PartWreckHull:
-			// Split into front glacis + rear engine block + any still-attached track(s) + 2 small scrap sparks
-			frontPos := pos.Add(fwd.Scale(uDef.Radius * 0.45))
-			rearPos := pos.Sub(fwd.Scale(uDef.Radius * 0.45))
-			frontVel := baseVel.Scale(0.55).Add(fwd.Scale(4.0)).Add(hitDir.Scale(3.5)).Add(w.randDir().Scale(2.0))
-			rearVel := baseVel.Scale(0.55).Sub(fwd.Scale(3.5)).Add(hitDir.Scale(3.0)).Add(w.randDir().Scale(2.0))
+			// Separate front/rear & tracks cleanly so sibling chunks don't overlap-eject backward
+			frontPos := pos.Add(fwd.Scale(uDef.Radius * 0.56))
+			rearPos := pos.Sub(fwd.Scale(uDef.Radius * 0.56))
+			fMass := uDef.Mass * 0.22
+			frontVel, frontVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, frontPos, baseVel, baseVZ, fMass, 0.95)
+			rearVel, rearVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, rearPos, baseVel, baseVZ, fMass, 0.90)
 
 			w.spawnDebrisPart(
 				typeKey, PartHullFront, MaskHull, 2,
-				frontPos, z+0.35, ang+w.randSigned()*0.3,
-				frontVel, w.randSigned()*5.0, 5.5+4.0*hitPow,
+				frontPos, z+0.35, ang+w.randSigned()*0.2,
+				frontVel, w.randSigned()*5.0, frontVZ,
 				w.randSigned()*6.5, w.randSigned()*5.5,
-				uDef.Radius*0.56, vec.V2(uDef.Radius*0.52, uDef.Radius*0.64),
-				uDef.Mass*0.22, math.Max(26.0, uDef.HP*0.28),
+				uDef.Radius*0.52, vec.V2(uDef.Radius*0.44, uDef.Radius*0.56),
+				fMass, math.Max(26.0, uDef.HP*0.28),
 			)
 			w.spawnDebrisPart(
 				typeKey, PartHullRear, MaskHull, 2,
-				rearPos, z+0.35, ang+w.randSigned()*0.3,
-				rearVel, w.randSigned()*5.0, 5.0+3.5*hitPow,
+				rearPos, z+0.35, ang+w.randSigned()*0.2,
+				rearVel, w.randSigned()*5.0, rearVZ,
 				w.randSigned()*6.0, w.randSigned()*6.0,
-				uDef.Radius*0.56, vec.V2(uDef.Radius*0.52, uDef.Radius*0.64),
-				uDef.Mass*0.22, math.Max(26.0, uDef.HP*0.28),
+				uDef.Radius*0.52, vec.V2(uDef.Radius*0.44, uDef.Radius*0.56),
+				fMass, math.Max(26.0, uDef.HP*0.28),
 			)
 			if parts.Has(MaskTrackLeft) {
+				tlPos := pos.Sub(right.Scale(uDef.Radius*0.92 + 0.25*scaleR))
+				tMass := uDef.Mass * 0.12
+				tlVel, tlVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, tlPos, baseVel, baseVZ, tMass, 0.85)
 				w.spawnDebrisPart(
 					typeKey, PartTrackLeft, MaskTrackLeft, 2,
-					pos.Sub(right.Scale(uDef.Radius*0.7)), z+0.3, ang-0.2,
-					baseVel.Scale(0.5).Sub(right.Scale(5.0)).Add(hitDir.Scale(2.5)), w.randSigned()*5.5, 4.5+3.0*hitPow,
+					tlPos, z+0.3, ang-0.15,
+					tlVel, w.randSigned()*5.5, tlVZ,
 					w.randSigned()*6.0, w.randSigned()*7.0,
-					uDef.Radius*0.50, vec.V2(uDef.Radius*0.86, 0.25*scaleR),
-					uDef.Mass*0.12, 22.0,
+					uDef.Radius*0.48, vec.V2(uDef.Radius*0.80, 0.22*scaleR),
+					tMass, 22.0,
 				)
 			}
 			if parts.Has(MaskTrackRight) {
+				trPos := pos.Add(right.Scale(uDef.Radius*0.92 + 0.25*scaleR))
+				tMass := uDef.Mass * 0.12
+				trVel, trVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, trPos, baseVel, baseVZ, tMass, 0.85)
 				w.spawnDebrisPart(
 					typeKey, PartTrackRight, MaskTrackRight, 2,
-					pos.Add(right.Scale(uDef.Radius*0.7)), z+0.3, ang+0.2,
-					baseVel.Scale(0.5).Add(right.Scale(5.0)).Add(hitDir.Scale(2.5)), w.randSigned()*5.5, 4.5+3.0*hitPow,
+					trPos, z+0.3, ang+0.15,
+					trVel, w.randSigned()*5.5, trVZ,
 					w.randSigned()*6.0, w.randSigned()*7.0,
-					uDef.Radius*0.50, vec.V2(uDef.Radius*0.86, 0.25*scaleR),
-					uDef.Mass*0.12, 22.0,
+					uDef.Radius*0.48, vec.V2(uDef.Radius*0.80, 0.22*scaleR),
+					tMass, 22.0,
 				)
 			}
-			w.spawnScrapBurst(typeKey, pos, z+0.4, baseVel, hitDir, hitPow, 2, scaleR)
+			w.spawnScrapBurst(typeKey, parentPos, parentRadius, hasBlastPos, blastPos, z+0.4, baseVel, baseVZ, hitPow, cause, 2, scaleR)
 
 		case PartTurret:
-			// Turret breaks into detached Gun barrel (if still attached) + 2 turret armor halves + 1 scrap
 			if parts.Has(MaskGun) {
-				gunVel := baseVel.Scale(0.5).Add(fwd.Scale(5.5)).Add(hitDir.Scale(3.5)).Add(w.randDir().Scale(2.0))
+				gunPos := pos.Add(fwd.Scale(uDef.Radius * 0.55))
+				gunMass := uDef.Mass * 0.08
+				gunVel, gunVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, gunPos, baseVel, baseVZ, gunMass, 1.15)
 				w.spawnDebrisPart(
 					typeKey, PartGun, MaskGun, 2,
-					pos.Add(fwd.Scale(uDef.Radius*0.45)), z+0.4, ang,
-					gunVel, w.randSigned()*7.5, 6.5+4.0*hitPow,
+					gunPos, z+1.0, ang,
+					gunVel, w.randSigned()*7.5, gunVZ,
 					w.randSigned()*8.0, w.randSigned()*6.0,
-					uDef.Radius*0.40, vec.V2(uDef.Radius*0.64, 0.22*scaleR),
-					uDef.Mass*0.08, 20.0,
+					uDef.Radius*0.40, vec.V2(uDef.Radius*0.60, 0.20*scaleR),
+					gunMass, 20.0,
 				)
 			}
 			for i := 0; i < 2; i++ {
@@ -1089,69 +1239,84 @@ func (w *World) breakApart(unitID uint32) {
 				if i == 1 {
 					side = 1.0
 				}
-				cPos := pos.Add(right.Scale(side * 0.45 * scaleR))
-				cVel := baseVel.Scale(0.5).Add(right.Scale(side * 4.5)).Add(hitDir.Scale(3.5)).Add(w.randDir().Scale(2.0))
+				cPos := pos.Add(right.Scale(side * uDef.Radius * 0.42))
+				cMass := uDef.Mass * 0.09
+				cVel, cVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, cPos, baseVel, baseVZ, cMass, 1.05)
 				w.spawnDebrisPart(
 					typeKey, PartTurretChunk, MaskTurret, 2,
-					cPos, z+0.4, ang+side*0.5,
-					cVel, w.randSigned()*6.5, 5.5+4.0*hitPow,
+					cPos, z+0.35, ang+side*0.35,
+					cVel, w.randSigned()*6.5, cVZ,
 					w.randSigned()*7.5, w.randSigned()*7.5,
-					uDef.Radius*0.38, vec.V2(uDef.Radius*0.40, uDef.Radius*0.32),
-					uDef.Mass*0.09, 20.0,
+					uDef.Radius*0.35, vec.V2(uDef.Radius*0.36, uDef.Radius*0.28),
+					cMass, 20.0,
 				)
 			}
-			w.spawnScrapBurst(typeKey, pos, z+0.4, baseVel, hitDir, hitPow, 1, scaleR)
+			w.spawnScrapBurst(typeKey, parentPos, parentRadius, hasBlastPos, blastPos, z+0.4, baseVel, baseVZ, hitPow, cause, 1, scaleR)
 
 		case PartTrackLeft, PartTrackRight:
-			// Track breaks into 2 broken track segments
 			for i := 0; i < 2; i++ {
 				s := -1.0
 				if i == 1 {
 					s = 1.0
 				}
-				cPos := pos.Add(fwd.Scale(s * uDef.Radius * 0.42))
-				cVel := baseVel.Scale(0.5).Add(fwd.Scale(s * 3.8)).Add(hitDir.Scale(3.0)).Add(w.randDir().Scale(2.0))
+				cPos := pos.Add(fwd.Scale(s * uDef.Radius * 0.50))
+				cMass := uDef.Mass * 0.06
+				cVel, cVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, cPos, baseVel, baseVZ, cMass, 0.90)
 				w.spawnDebrisPart(
 					typeKey, PartTrackSegment, MaskTrackLeft, 2,
-					cPos, z+0.3, ang+s*0.35,
-					cVel, w.randSigned()*6.0, 4.5+3.0*hitPow,
+					cPos, z+0.3, ang+s*0.25,
+					cVel, w.randSigned()*6.0, cVZ,
 					w.randSigned()*7.0, w.randSigned()*7.0,
-					uDef.Radius*0.36, vec.V2(uDef.Radius*0.44, 0.24*scaleR),
-					uDef.Mass*0.06, 18.0,
+					uDef.Radius*0.34, vec.V2(uDef.Radius*0.38, 0.22*scaleR),
+					cMass, 18.0,
 				)
 			}
 
 		default:
-			w.spawnScrapBurst(typeKey, pos, z+0.3, baseVel, hitDir, hitPow, 2, scaleR)
+			w.spawnScrapBurst(typeKey, parentPos, parentRadius, hasBlastPos, blastPos, z+0.3, baseVel, baseVZ, hitPow, cause, 2, scaleR)
 		}
 
 	case 2:
 		// --- TIER 2 -> TIER 3: Medium chunks shatter into small scrap shards that gradually disappear ---
-		pos, z, typeKey := u.Pos, u.Z, u.TypeKey
+		z, typeKey := u.Z, u.TypeKey
 		w.removeUnit(unitID)
 		count := 2
 		if uDef.Radius >= 2.5 {
 			count = 3
 		}
-		w.spawnScrapBurst(typeKey, pos, z+0.25, baseVel, hitDir, hitPow, count, scaleR)
+		w.spawnScrapBurst(typeKey, parentPos, parentRadius, hasBlastPos, blastPos, z+0.25, baseVel, baseVZ, hitPow, cause, count, scaleR)
 	}
 }
 
-func (w *World) spawnScrapBurst(typeKey string, pos vec.Vec2, z float64, baseVel, hitDir vec.Vec2, hitPow float64, count int, scaleR float64) {
+func (w *World) spawnScrapBurst(
+	typeKey string,
+	parentPos vec.Vec2,
+	parentRadius float64,
+	hasBlastPos bool,
+	blastPos vec.Vec2,
+	z float64,
+	baseVel vec.Vec2,
+	baseVZ float64,
+	hitPow float64,
+	cause BreakCause,
+	count int,
+	scaleR float64,
+) {
 	kinds := [3]PartKind{PartScrapA, PartScrapB, PartScrapC}
 	for i := 0; i < count; i++ {
 		dir := w.randDir()
 		ang := w.randUnit() * 2.0 * math.Pi
-		vel := baseVel.Scale(0.45).Add(hitDir.Scale(3.0 + 4.0*hitPow)).Add(dir.Scale(3.5 + w.randUnit()*3.5))
-		vz := 5.0 + 5.0*hitPow + w.randUnit()*4.0
+		sPos := parentPos.Add(dir.Scale(0.35 + w.randUnit()*0.4))
+		sMass := 1.8 + w.randUnit()*1.4
+		vel, vz := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, sPos, baseVel, baseVZ, sMass, 1.0)
 		r := (0.34 + w.randUnit()*0.18) * math.Min(1.45, 0.85+scaleR*0.28)
 		w.spawnDebrisPart(
 			typeKey, kinds[int(w.nextRand()%3)], 0, 3,
-			pos.Add(dir.Scale(0.35+w.randUnit()*0.4)), z, ang,
+			sPos, z, ang,
 			vel, w.randSigned()*9.0, vz,
 			w.randSigned()*10.0, w.randSigned()*10.0,
 			r, vec.V2(r*1.1, r*0.75),
-			2.0+w.randUnit()*1.5, 12.0,
+			sMass, 12.0,
 		)
 	}
 }
