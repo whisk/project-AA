@@ -8,20 +8,26 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-// Camera manages the north-up top-down orthographic camera and world picking.
+// Camera manages the north-up orthographic RTS camera (adjustable pitch 60..80 deg) and world picking.
 type Camera struct {
-	X, Y        float64 // look-at point in sim world units (X east, Y south)
-	OrthoHeight float64 // visible world height in units (smaller = zoomed in)
-	PitchDeg    float64 // 90 = straight down; 75..90 supported
-	MinZoom     float64
-	MaxZoom     float64
-	MapW, MapH  float64
+	X, Y           float64 // look-at point in sim world units (X east, Y south)
+	OrthoHeight    float64 // visible world height in units (smaller = zoomed in)
+	PitchDeg       float64 // 60..80 supported (default 70)
+	TargetPitchDeg float64 // smooth pitch target when cycling presets
+	MinZoom        float64
+	MaxZoom        float64
+	MapW, MapH     float64
 }
+
+const (
+	MinCameraPitchDeg = 60.0
+	MaxCameraPitchDeg = 80.0
+)
 
 // NewCamera constructs a camera centred on the map at a sensible default zoom.
 func NewCamera(mapW, mapH int, pitchDeg float64) *Camera {
-	if pitchDeg < 45 || pitchDeg > 90 {
-		pitchDeg = 90
+	if pitchDeg < MinCameraPitchDeg || pitchDeg > MaxCameraPitchDeg {
+		pitchDeg = 70.0
 	}
 	fw, fh := float64(mapW), float64(mapH)
 	// Default zoom shows ~180-220 world units vertically (or whole map if smaller than 200).
@@ -34,22 +40,55 @@ func NewCamera(mapW, mapH int, pitchDeg float64) *Camera {
 		maxZoom = 140
 	}
 	return &Camera{
-		X:           fw * 0.5,
-		Y:           fh * 0.5,
-		OrthoHeight: defaultZoom,
-		PitchDeg:    pitchDeg,
-		MinZoom:     36.0,
-		MaxZoom:     maxZoom,
-		MapW:        fw,
-		MapH:        fh,
+		X:              fw * 0.5,
+		Y:              fh * 0.5,
+		OrthoHeight:    defaultZoom,
+		PitchDeg:       pitchDeg,
+		TargetPitchDeg: pitchDeg,
+		MinZoom:        36.0,
+		MaxZoom:        maxZoom,
+		MapW:           fw,
+		MapH:           fh,
 	}
 }
 
-// Clamp keeps camera target inside map bounds and zoom within [MinZoom, MaxZoom].
+// Clamp keeps camera target inside map bounds, zoom in [MinZoom, MaxZoom], and pitch in [60, 80].
 func (c *Camera) Clamp() {
 	c.OrthoHeight = vec.Clamp(c.OrthoHeight, c.MinZoom, c.MaxZoom)
+	c.PitchDeg = vec.Clamp(c.PitchDeg, MinCameraPitchDeg, MaxCameraPitchDeg)
+	c.TargetPitchDeg = vec.Clamp(c.TargetPitchDeg, MinCameraPitchDeg, MaxCameraPitchDeg)
 	c.X = vec.Clamp(c.X, 0, c.MapW)
 	c.Y = vec.Clamp(c.Y, 0, c.MapH)
+}
+
+// StepPitch smoothly interpolates PitchDeg toward TargetPitchDeg.
+func (c *Camera) StepPitch(dt float64) {
+	if math.Abs(c.TargetPitchDeg-c.PitchDeg) < 0.05 {
+		c.PitchDeg = c.TargetPitchDeg
+		return
+	}
+	alpha := 1.0 - math.Exp(-12.0*dt)
+	c.PitchDeg = vec.Lerp(c.PitchDeg, c.TargetPitchDeg, alpha)
+	c.Clamp()
+}
+
+// CyclePitch steps TargetPitchDeg through crisp presets: 70 -> 60 -> 80 -> 70.
+func (c *Camera) CyclePitch() {
+	presets := []float64{70.0, 60.0, 80.0}
+	cur := c.TargetPitchDeg
+	bestIdx := 0
+	bestDiff := 1e9
+	for i, p := range presets {
+		if d := math.Abs(cur - p); d < bestDiff {
+			bestDiff = d
+			bestIdx = i
+		}
+	}
+	c.TargetPitchDeg = presets[(bestIdx+1)%len(presets)]
+}
+
+func (c *Camera) camDist() float64 {
+	return math.Max(160.0, c.OrthoHeight*0.95)
 }
 
 // Pan shifts the camera target in world units.
@@ -66,33 +105,40 @@ func (c *Camera) ZoomAt(factor, nx, ny, aspect float64) {
 	newH := vec.Clamp(oldH*factor, c.MinZoom, c.MaxZoom)
 	newW := newH * aspect
 
-	// Keep the world point under (nx, ny) stationary as zoom changes.
+	sinP := math.Max(0.5, math.Sin(c.PitchDeg*math.Pi/180.0))
+	// Keep the ground point under (nx, ny) stationary as zoom changes (accounting for pitch foreshortening).
 	c.X += (nx - 0.5) * (oldW - newW)
-	c.Y += (ny - 0.5) * (oldH - newH)
+	c.Y += (ny - 0.5) * (oldH - newH) / sinP
 	c.OrthoHeight = newH
 	c.Clamp()
 }
 
 // RaylibCamera returns the raylib Camera3D (mapping sim X->X, Z->Y up, Y->Z south).
 func (c *Camera) RaylibCamera() rl.Camera3D {
-	const camDist = 110.0
+	camDist := c.camDist()
 	pitchRad := c.PitchDeg * math.Pi / 180.0
 	elev := camDist * math.Sin(pitchRad)
 	southOffset := camDist * math.Cos(pitchRad)
 
+	up := rl.NewVector3(0, 1, 0)
+	if c.PitchDeg >= 89.5 {
+		up = rl.NewVector3(0, 0, -1) // Straight-down singularity guard: North (-Z) is screen up
+	}
+
 	return rl.Camera3D{
 		Position:   rl.NewVector3(float32(c.X), float32(elev), float32(c.Y+southOffset)),
 		Target:     rl.NewVector3(float32(c.X), 0, float32(c.Y)),
-		Up:         rl.NewVector3(0, 0, -1), // North (-Z / -sim.Y) is always screen up
+		Up:         up,
 		Fovy:       float32(c.OrthoHeight),
 		Projection: rl.CameraOrthographic,
 	}
 }
 
-// Begin3D sets tight orthographic clip planes (for crisp depth precision across stacked meshes)
+// Begin3D sets orthographic clip planes scaled to camDist (preventing near/far clipping at 60..90 deg)
 // and begins 3D rendering with this camera.
 func (c *Camera) Begin3D() {
-	rl.SetClipPlanes(5.0, 260.0)
+	far := c.camDist() * 2.8
+	rl.SetClipPlanes(1.0, far)
 	rl.BeginMode3D(c.RaylibCamera())
 }
 
@@ -152,7 +198,7 @@ func (c *Camera) PickTerrain(fbX, fbY, fbW, fbH float64, ter *terrain.Terrain) (
 	}
 
 	// General orthographic ray for pitch < 90 degrees in sim Z-up coordinates.
-	const camDist = 110.0
+	camDist := c.camDist()
 	pitchRad := c.PitchDeg * math.Pi / 180.0
 	sinP, cosP := math.Sin(pitchRad), math.Cos(pitchRad)
 
@@ -164,5 +210,5 @@ func (c *Camera) PickTerrain(fbX, fbY, fbW, fbH float64, ter *terrain.Terrain) (
 
 	camCenter := vec.V3(c.X, c.Y+camDist*cosP, camDist*sinP)
 	origin := camCenter.Add(right.Scale(offRight)).Add(screenDown.Scale(offDown))
-	return ter.Raycast(origin, forward, camDist*2.5)
+	return ter.Raycast(origin, forward, camDist*2.6)
 }

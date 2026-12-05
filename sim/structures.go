@@ -1,0 +1,663 @@
+package sim
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/whisk/project-aa/data"
+	"github.com/whisk/project-aa/sim/capture"
+	"github.com/whisk/project-aa/sim/econ"
+	"github.com/whisk/project-aa/sim/phys"
+	"github.com/whisk/project-aa/sim/terrain"
+	"github.com/whisk/project-aa/vec"
+)
+
+// Phase1BuildableUnits lists the playable mobile unit types shown in the Phase 1 factory popup.
+var Phase1BuildableUnits = []string{"light_tank", "medium_tank", "heavy_tank", "artillery"}
+
+// spawnMapStructures spawns map HQs (destructible, also act as factories) and sector factories
+// (indestructible, flip ownership with their sector) from ter.Meta as real static EntityStructures.
+func (w *World) spawnMapStructures() {
+	if w.ter == nil {
+		return
+	}
+	var spawnedHQ [2]bool
+	for _, hq := range w.ter.Meta.HQs {
+		uDef, ok := w.gd.Units.Units["hq"]
+		if !ok {
+			continue
+		}
+		w.spawnStaticStructure("hq", uDef, hq.Player, hq.Pos, hq.SectorID, false)
+		if hq.Player == 0 || hq.Player == 1 {
+			spawnedHQ[hq.Player] = true
+		}
+	}
+	w.hasHQs = spawnedHQ[0] && spawnedHQ[1]
+	for _, fac := range w.ter.Meta.Factories {
+		uDef, ok := w.gd.Units.Units["factory"]
+		if !ok {
+			continue
+		}
+		owner := w.SectorOwner(fac.SectorID)
+		w.spawnStaticStructure("factory", uDef, owner, fac.Pos, fac.SectorID, true)
+	}
+}
+
+func (w *World) updateMatchWinner() {
+	if !w.hasHQs || w.winner >= 0 {
+		return
+	}
+	var alive [2]bool
+	for _, id := range w.order {
+		u := w.units[id]
+		if u.Kind == EntityStructure && (u.Team == 0 || u.Team == 1) && u.HP > 0 {
+			if uDef, ok := w.gd.Units.Units[u.TypeKey]; ok && uDef.IsHQ {
+				alive[u.Team] = true
+			}
+		}
+	}
+	switch {
+	case !alive[0] && !alive[1]:
+		w.winner = 2
+	case !alive[1]:
+		w.winner = 0
+	case !alive[0]:
+		w.winner = 1
+	}
+}
+
+func (w *World) spawnStaticStructure(
+	typeKey string,
+	uDef data.UnitDef,
+	team int,
+	pos vec.Vec2,
+	sectorID int,
+	indestructible bool,
+) uint32 {
+	margin := uDef.Radius + 2.0
+	pos.X = vec.Clamp(pos.X, margin, float64(w.ter.Width-1)-margin)
+	pos.Y = vec.Clamp(pos.Y, margin, float64(w.ter.Height-1)-margin)
+
+	bodyID := w.phys.AddBody(phys.BodySpec{
+		Static:      true,
+		Shape:       phys.ShapeBox,
+		Radius:      uDef.Radius,
+		Mass:        0,
+		Friction:    0.85,
+		Restitution: 0.05,
+		SizeClass:   uDef.Class,
+		Pos:         pos,
+		Angle:       0,
+		BodyHeight:  math.Max(3.0, uDef.Radius*0.75),
+	})
+	st, _ := w.phys.Body(bodyID)
+	id := w.nextUnitID
+	w.nextUnitID++
+
+	u := &Unit{
+		ID:             id,
+		BodyID:         bodyID,
+		Kind:           EntityStructure,
+		TypeKey:        typeKey,
+		Team:           team,
+		Static:         true,
+		Indestructible: indestructible,
+		SectorID:       sectorID,
+		PartKind:       PartAssembled,
+		Parts:          MaskAllTankParts,
+		HP:             uDef.HP,
+		MaxHP:          uDef.HP,
+		Radius:         uDef.Radius,
+		Pos:            st.Pos,
+		PrevPos:        st.Pos,
+		Z:              st.Z,
+		PrevZ:          st.Z,
+		Scale:          1.0,
+		PrevScale:      1.0,
+	}
+	if uDef.IsFactory {
+		u.hasRally = true
+		u.rallyPos = w.defaultRallyPos(st.Pos, uDef.Radius)
+	}
+	w.registerUnit(u)
+	return id
+}
+
+func (w *World) defaultRallyPos(pos vec.Vec2, radius float64) vec.Vec2 {
+	center := vec.V2(float64(w.ter.Width)*0.5, float64(w.ter.Height)*0.5)
+	dir := center.Sub(pos)
+	if dir.LenSq() < 1e-4 {
+		dir = vec.V2(1, 0)
+	} else {
+		dir = dir.Norm()
+	}
+	rally := pos.Add(dir.Scale(radius + 11.0))
+	rally.X = vec.Clamp(rally.X, 8, float64(w.ter.Width-9))
+	rally.Y = vec.Clamp(rally.Y, 8, float64(w.ter.Height-9))
+	if w.nav != nil {
+		ci := terrain.ClassIndex(data.SizeM)
+		if cx, cy, ok := w.nav.NearestPassable(ci, rally, 12); ok {
+			rally = w.nav.CellCenter(cx, cy)
+		}
+	}
+	return rally
+}
+
+// SectorStates returns read-only snapshots of every map sector and its flag capture state.
+func (w *World) SectorStates() []SectorSnapshot {
+	if w.capture == nil {
+		return nil
+	}
+	raw := w.capture.Sectors()
+	out := make([]SectorSnapshot, len(raw))
+	for i, s := range raw {
+		out[i] = SectorSnapshot{
+			ID:              s.ID,
+			Name:            s.Name,
+			Owner:           s.Owner,
+			HomePlayer:      s.HomePlayer,
+			HasFlag:         s.HasFlag,
+			FlagPos:         s.FlagPos,
+			Income:          s.Income,
+			CapturingTeam:   s.CapturingTeam,
+			CaptureProgress: s.Progress,
+			Contested:       s.Contested,
+		}
+	}
+	return out
+}
+
+// PlayerEconomy returns player's current flow ledger and sector count snapshot.
+func (w *World) PlayerEconomy(player int) EconomySnapshot {
+	var st econ.PlayerState
+	if w.econ != nil {
+		st = w.econ.Player(player)
+	} else {
+		st = econ.PlayerState{Cap: w.gd.Economy.StorageCap, Efficiency: 1.0}
+	}
+	incRate, owned, total := 0.0, 0, 0
+	if w.capture != nil {
+		incRate, owned, total = w.capture.SectorIncome(player, w.gd.Economy.HomeSectorIncome, w.gd.Economy.SectorIncome)
+	}
+	// On tick 0 before the first economy Step runs, report live sector income accurately.
+	if w.tick == 0 && st.IncomeRate == 0 {
+		st.IncomeRate = incRate
+	}
+	return EconomySnapshot{
+		Stored:       st.Stored,
+		Cap:          st.Cap,
+		IncomeRate:   st.IncomeRate,
+		DemandRate:   st.DemandRate,
+		SpentRate:    st.SpentRate,
+		Efficiency:   st.Efficiency,
+		SectorsOwned: owned,
+		TotalSectors: total,
+	}
+}
+
+// CanPlaceDefence validates whether player can place a defence structure (e.g. "gun_turret") at pos.
+// Used both by sim on CmdBuildDefence and by the client placement ghost so rules never diverge.
+func (w *World) CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string) {
+	if player < 0 || player > 1 {
+		return false, "Invalid player"
+	}
+	uDef, ok := w.gd.Units.Units[typeKey]
+	if !ok || !uDef.IsDefence {
+		return false, "Unknown defence"
+	}
+	margin := uDef.Radius + 3.0
+	if pos.X < margin || pos.X > float64(w.ter.Width-1)-margin ||
+		pos.Y < margin || pos.Y > float64(w.ter.Height-1)-margin {
+		return false, "Out of bounds"
+	}
+
+	// 1. Passable ground (not deep water, cliff, or steep slope)
+	surf := w.ter.SurfaceAt(pos.X, pos.Y)
+	if !surf.Passable {
+		return false, "Impassable terrain"
+	}
+	if w.ter.HeightAt(pos.X, pos.Y) < w.ter.WaterLevel-0.05 {
+		return false, "Cannot build in water"
+	}
+	if w.ter.SlopeClassAt(pos.X, pos.Y) != terrain.SlopeGentle {
+		return false, "Slope too steep"
+	}
+
+	// 2. Must be inside a sector owned by player
+	sid := w.ter.SectorAt(pos.X, pos.Y)
+	if sid < 0 || w.SectorOwner(sid) != player {
+		return false, "Sector not owned"
+	}
+
+	// 3. Outside flag no-build radius
+	noBuildR := w.gd.Economy.FlagNoBuildRadius
+	if noBuildR <= 0 {
+		noBuildR = 8.0
+	}
+	for _, s := range w.ter.Meta.Sectors {
+		if !s.HasFlag {
+			continue
+		}
+		if pos.Dist(s.FlagPos) < noBuildR+uDef.Radius {
+			return false, "Too close to flag"
+		}
+	}
+
+	// 4. Max friendly defences per sector (default 3)
+	maxDef := w.gd.Economy.MaxDefencesPerSector
+	if maxDef <= 0 {
+		maxDef = 3
+	}
+	secCount := 0
+	for _, id := range w.order {
+		u := w.units[id]
+		if u.Kind != EntityStructure || u.Team != player {
+			continue
+		}
+		if def, exists := w.gd.Units.Units[u.TypeKey]; exists && def.IsDefence {
+			if w.ter.SectorAt(u.Pos.X, u.Pos.Y) == sid {
+				secCount++
+			}
+		}
+	}
+	if secCount >= maxDef {
+		return false, fmt.Sprintf("Max %d turrets in sector", maxDef)
+	}
+
+	// 5. No overlap with living units, buildings, wrecks, or rocks; also keep away from enemy units
+	const enemyClearDist = 12.0
+	for _, id := range w.order {
+		u := w.units[id]
+		if u.Kind.IsScrap() {
+			continue
+		}
+		d := pos.Dist(u.Pos)
+		if d < u.Radius+uDef.Radius+1.2 {
+			return false, "Space blocked"
+		}
+		if u.Kind.IsAlive() && u.Team >= 0 && u.Team != player && d < enemyClearDist+u.Radius {
+			return false, "Enemy too close"
+		}
+	}
+	return true, ""
+}
+
+func (w *World) applyStructureCommand(cmd Command) {
+	switch cmd.Kind {
+	case CmdQueueUnit:
+		uDef, ok := w.gd.Units.Units[cmd.Arg]
+		if !ok || uDef.Static || uDef.IsDefence || uDef.Cost <= 0 || uDef.BuildSec <= 0 {
+			return
+		}
+		maxQ := w.gd.Economy.FactoryMaxQueue
+		if maxQ <= 0 {
+			maxQ = 5
+		}
+		// Pick the least busy selected factory with room in its queue (PLAN.md multi-factory popup rule)
+		var best *Unit
+		for _, id := range cmd.UnitIDs {
+			u, exists := w.units[id]
+			if !exists || u.Kind != EntityStructure || u.Team < 0 {
+				continue
+			}
+			if cmd.Player >= 0 && u.Team != cmd.Player {
+				continue
+			}
+			fDef := w.gd.Units.Units[u.TypeKey]
+			if !fDef.IsFactory || len(u.buildQueue) >= maxQ {
+				continue
+			}
+			if best == nil || len(u.buildQueue) < len(best.buildQueue) ||
+				(len(u.buildQueue) == len(best.buildQueue) && u.ID < best.ID) {
+				best = u
+			}
+		}
+		if best != nil {
+			best.buildQueue = append(best.buildQueue, cmd.Arg)
+		}
+
+	case CmdDequeueUnit:
+		if len(cmd.UnitIDs) == 0 {
+			return
+		}
+		u, exists := w.units[cmd.UnitIDs[0]]
+		if !exists || u.Kind != EntityStructure || len(u.buildQueue) == 0 {
+			return
+		}
+		if cmd.Player >= 0 && u.Team != cmd.Player {
+			return
+		}
+		slot := int(math.Round(cmd.Value))
+		if slot < 0 || slot >= len(u.buildQueue) {
+			slot = len(u.buildQueue) - 1
+		}
+		u.buildQueue = append(u.buildQueue[:slot], u.buildQueue[slot+1:]...)
+		if slot == 0 {
+			u.buildSpent = 0
+		}
+
+	case CmdSetRally:
+		target := cmd.Target
+		target.X = vec.Clamp(target.X, 4, float64(w.ter.Width-5))
+		target.Y = vec.Clamp(target.Y, 4, float64(w.ter.Height-5))
+		for _, id := range cmd.UnitIDs {
+			u, exists := w.units[id]
+			if !exists || u.Kind != EntityStructure {
+				continue
+			}
+			if cmd.Player >= 0 && u.Team != cmd.Player {
+				continue
+			}
+			if fDef := w.gd.Units.Units[u.TypeKey]; fDef.IsFactory {
+				u.rallyPos = target
+				u.hasRally = true
+			}
+		}
+
+	case CmdToggleRepeat:
+		// If any selected factory has repeat off, enable for all; otherwise turn off for all.
+		var facs []*Unit
+		anyOff := false
+		for _, id := range cmd.UnitIDs {
+			u, exists := w.units[id]
+			if !exists || u.Kind != EntityStructure {
+				continue
+			}
+			if cmd.Player >= 0 && u.Team != cmd.Player {
+				continue
+			}
+			if fDef := w.gd.Units.Units[u.TypeKey]; fDef.IsFactory {
+				facs = append(facs, u)
+				if !u.repeatQueue {
+					anyOff = true
+				}
+			}
+		}
+		for _, f := range facs {
+			f.repeatQueue = anyOff
+		}
+
+	case CmdBuildDefence:
+		typeKey := cmd.Arg
+		if typeKey == "" {
+			typeKey = "gun_turret"
+		}
+		player := cmd.Player
+		if player < 0 {
+			player = 0
+		}
+		if ok, _ := w.CanPlaceDefence(player, typeKey, cmd.Target); !ok {
+			return
+		}
+		uDef := w.gd.Units.Units[typeKey]
+		startFrac := w.gd.Economy.BuildStartHPFraction
+		if startFrac <= 0 || startFrac >= 1 {
+			startFrac = 0.1
+		}
+		id := w.SpawnUnit(typeKey, player, cmd.Target, 0, false)
+		if u, ok := w.units[id]; ok {
+			u.UnderConstruction = true
+			u.buildCost = uDef.Cost
+			u.buildSpent = 0
+			u.HP = math.Max(1.0, u.MaxHP*startFrac)
+			u.SectorID = w.ter.SectorAt(u.Pos.X, u.Pos.Y)
+			w.onStaticObstacleChanged(u.Pos, u.Radius)
+		}
+	}
+}
+
+// applyStructureOrUnitDamage applies damage to u. Under-construction defences have exposed
+// scaffolding (1.5x incoming damage) and stall construction/flow draw for 2.5s when hit so
+// active construction can never out-heal incoming tank fire.
+func (w *World) applyStructureOrUnitDamage(u *Unit, dmg float64) {
+	if u == nil || u.Indestructible || dmg <= 0 {
+		return
+	}
+	if u.UnderConstruction {
+		dmg *= 1.5
+		if u.buildStallTimer < 2.5 {
+			u.buildStallTimer = 2.5
+		}
+	}
+	u.HP -= dmg
+}
+
+func (w *World) stepCaptureAndEconomy(dt float64) {
+	if w.capture == nil && w.econ == nil {
+		return
+	}
+
+	// 1. Flag capture using living mobile vehicles
+	if w.capture != nil {
+		actors := make([]capture.Actor, 0, 32)
+		for _, id := range w.order {
+			u := w.units[id]
+			if u.Kind == EntityVehicle && !u.Sinking && (u.Team == 0 || u.Team == 1) {
+				actors = append(actors, capture.Actor{Team: u.Team, Pos: u.Pos})
+			}
+		}
+		flips := w.capture.Step(dt, actors)
+		for _, fl := range flips {
+			// Flip any factory in the captured sector and clear its queue; turrets keep their owner!
+			for _, id := range w.order {
+				u := w.units[id]
+				if u.Kind != EntityStructure || u.SectorID != fl.SectorID {
+					continue
+				}
+				fDef := w.gd.Units.Units[u.TypeKey]
+				if fDef.IsFactory && !fDef.IsHQ {
+					u.Team = fl.NewOwner
+					u.buildQueue = nil
+					u.buildSpent = 0
+					u.buildDrawRate = 0
+					u.repeatQueue = false
+					u.rallyPos = w.defaultRallyPos(u.Pos, u.Radius)
+					u.hasRally = true
+				}
+			}
+		}
+	}
+
+	if w.econ == nil {
+		return
+	}
+
+	// 2. Gather per-player income from owned sectors
+	incomes := make([]float64, 2)
+	if w.capture != nil {
+		for p := 0; p < 2; p++ {
+			inc, _, _ := w.capture.SectorIncome(p, w.gd.Economy.HomeSectorIncome, w.gd.Economy.SectorIncome)
+			incomes[p] = inc
+		}
+	}
+
+	// 3. Collect all active flow consumers in deterministic ascending UnitID order
+	var consumers []econ.Consumer
+	for _, id := range w.order {
+		u := w.units[id]
+		u.buildDrawRate = 0
+		if u.Kind != EntityStructure || u.Team < 0 || u.Team > 1 {
+			continue
+		}
+		if u.UnderConstruction && u.buildCost > 0 {
+			if u.buildStallTimer > 0 {
+				u.buildStallTimer -= dt
+				if u.buildStallTimer < 0 {
+					u.buildStallTimer = 0
+				}
+				continue
+			}
+			uDef := w.gd.Units.Units[u.TypeKey]
+			buildSec := math.Max(0.5, uDef.BuildSec)
+			rem := math.Max(0, u.buildCost-u.buildSpent)
+			if rem > 1e-6 {
+				consumers = append(consumers, econ.Consumer{
+					ID:         uint64(u.ID),
+					Player:     u.Team,
+					DrawPerSec: u.buildCost / buildSec,
+					MaxSpend:   rem,
+				})
+			}
+			continue
+		}
+		if len(u.buildQueue) > 0 {
+			itemDef, ok := w.gd.Units.Units[u.buildQueue[0]]
+			if !ok || itemDef.Cost <= 0 || itemDef.BuildSec <= 0 {
+				u.buildQueue = u.buildQueue[1:]
+				u.buildSpent = 0
+				continue
+			}
+			rem := math.Max(0, itemDef.Cost-u.buildSpent)
+			if rem > 1e-6 {
+				consumers = append(consumers, econ.Consumer{
+					ID:         uint64(u.ID),
+					Player:     u.Team,
+					DrawPerSec: itemDef.Cost / itemDef.BuildSec,
+					MaxSpend:   rem,
+				})
+			}
+		}
+	}
+
+	// 4. Execute deterministic flow tick with proportional slowdown
+	grants := w.econ.Step(dt, incomes, consumers)
+
+	// 5. Apply grants to under-construction turrets and active factory queues
+	startFrac := w.gd.Economy.BuildStartHPFraction
+	if startFrac <= 0 || startFrac >= 1 {
+		startFrac = 0.1
+	}
+	type spawnReq struct {
+		factory *Unit
+		typeKey string
+	}
+	var finished []spawnReq
+
+	for _, id := range w.order {
+		u := w.units[id]
+		grant := grants[uint64(u.ID)]
+		if grant <= 0 {
+			continue
+		}
+		u.buildDrawRate = grant / dt
+
+		if u.UnderConstruction && u.buildCost > 0 {
+			u.buildSpent += grant
+			// Gain HP proportionally as flow is invested (starting from 10% up to 100%)
+			u.HP += (grant / u.buildCost) * (1.0 - startFrac) * u.MaxHP
+			if u.HP > u.MaxHP {
+				u.HP = u.MaxHP
+			}
+			if u.buildSpent >= u.buildCost-1e-6 {
+				u.buildSpent = u.buildCost
+				u.UnderConstruction = false
+			}
+			continue
+		}
+
+		if len(u.buildQueue) > 0 {
+			itemKey := u.buildQueue[0]
+			itemDef := w.gd.Units.Units[itemKey]
+			u.buildSpent += grant
+			if u.buildSpent >= itemDef.Cost-1e-6 {
+				finished = append(finished, spawnReq{factory: u, typeKey: itemKey})
+				u.buildQueue = u.buildQueue[1:]
+				if u.repeatQueue {
+					maxQ := w.gd.Economy.FactoryMaxQueue
+					if maxQ <= 0 {
+						maxQ = 5
+					}
+					if len(u.buildQueue) < maxQ {
+						u.buildQueue = append(u.buildQueue, itemKey)
+					}
+				}
+				u.buildSpent = 0
+			}
+		}
+	}
+
+	// Spawn completed factory units outside the main unit-order iteration
+	for _, req := range finished {
+		w.spawnProducedUnit(req.factory, req.typeKey)
+	}
+}
+
+func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {
+	uDef, ok := w.gd.Units.Units[typeKey]
+	if !ok {
+		return
+	}
+	rally := fac.rallyPos
+	if !fac.hasRally {
+		rally = w.defaultRallyPos(fac.Pos, fac.Radius)
+	}
+	dir := rally.Sub(fac.Pos)
+	if dir.LenSq() < 1e-4 {
+		dir = vec.V2(1, 0)
+	} else {
+		dir = dir.Norm()
+	}
+
+	spawnDist := fac.Radius + uDef.Radius + 2.4
+	baseAngle := dir.Angle()
+	spawnPos := fac.Pos.Add(dir.Scale(spawnDist))
+
+	// Fan angles around the exit direction to find a clear, passable spawn spot
+	ci := terrain.ClassIndex(uDef.Class)
+	found := false
+	for ring := 0; ring < 2 && !found; ring++ {
+		d := spawnDist + float64(ring)*3.2
+		for step := 0; step < 12; step++ {
+			off := 0.0
+			if step > 0 {
+				sign := 1.0
+				if step%2 == 0 {
+					sign = -1.0
+				}
+				off = sign * float64((step+1)/2) * (math.Pi / 6.0)
+			}
+			cand := fac.Pos.Add(vec.FromAngle(baseAngle + off).Scale(d))
+			if cand.X < uDef.Radius+2 || cand.X > float64(w.ter.Width-3)-uDef.Radius ||
+				cand.Y < uDef.Radius+2 || cand.Y > float64(w.ter.Height-3)-uDef.Radius {
+				continue
+			}
+			if w.nav != nil {
+				cx, cy := w.nav.WorldToCell(cand)
+				if !w.nav.Passable(ci, cx, cy) {
+					continue
+				}
+			}
+			blocked := false
+			for _, id := range w.order {
+				o := w.units[id]
+				if o.Kind.IsScrap() {
+					continue
+				}
+				if cand.Dist(o.Pos) < o.Radius+uDef.Radius+0.6 {
+					blocked = true
+					break
+				}
+			}
+			if !blocked {
+				spawnPos = cand
+				found = true
+				break
+			}
+		}
+	}
+	if !found && w.nav != nil {
+		if cx, cy, ok := w.nav.NearestPassable(ci, spawnPos, 14); ok {
+			spawnPos = w.nav.CellCenter(cx, cy)
+		}
+	}
+
+	uid := w.SpawnUnit(typeKey, fac.Team, spawnPos, baseAngle, false)
+	if rally.Dist(spawnPos) > 2.5 {
+		w.issueOrderCommand(Command{
+			Kind:    CmdMove,
+			Player:  fac.Team,
+			UnitIDs: []uint32{uid},
+			Target:  rally,
+		})
+	}
+}

@@ -11,7 +11,7 @@
   "wreckMassFactor": 0.8,
   "wreckLifetimeSeconds": 90.0,
   "overrunMassRatio": 4.0,
-  "cameraPitchDeg": 90.0,
+  "cameraPitchDeg": 70.0,
   "contourInterval": 3.0,
   "heightBandInterval": 6.0,
   "sunDir": [-0.65, -0.55, 0.52]

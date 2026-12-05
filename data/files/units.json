@@ -180,6 +180,16 @@
       "hp": 3000,
       "radius": 6.0,
       "sight": 90
+    },
+    "factory": {
+      "name": "Factory",
+      "class": "XL",
+      "movement": "ground",
+      "static": true,
+      "isFactory": true,
+      "hp": 2000,
+      "radius": 4.5,
+      "sight": 70
     }
   }
 }

@@ -20,6 +20,7 @@ const (
 	CmdQueueUnit
 	CmdDequeueUnit
 	CmdSetRally
+	CmdToggleRepeat
 	CmdBuildDefence
 	// Sandbox commands (still routed through Command so determinism and replay stay intact)
 	CmdSandboxSpawn
@@ -105,9 +106,20 @@ type UnitSnapshot struct {
 	Sinking         bool
 	SinkProgress    float64 // 0..1 while over-depth flooding
 	WaterDepth      float64 // water depth above riverbed at unit position (0 on dry land)
-	Order           Order
-	Waypoints       []vec.Vec2 // remaining active path waypoints (for selected-unit order overlay)
-	OrderQueue      []Order    // Shift-queued follow-up orders
+	Order             Order
+	Waypoints         []vec.Vec2 // remaining active path waypoints (for selected-unit order overlay)
+	OrderQueue        []Order    // Shift-queued follow-up orders
+	UnderConstruction bool       // true while defence turret is being built (fires only once complete)
+	BuildProgress     float64    // 0..1 construction progress (turret) or active queue item progress (factory)
+	IsFactory         bool
+	IsHQ              bool
+	Indestructible    bool
+	SectorID          int      // home/associated sector ID for HQs and sector factories (-1 otherwise)
+	BuildQueue        []string // queued unit type keys for factories/HQs (max 5)
+	RepeatQueue       bool     // true when factory loops completed units back to queue tail
+	BuildDrawRate     float64  // flow/sec currently drawn by this factory or under-construction turret
+	RallyPos          vec.Vec2
+	HasRally          bool
 }
 
 // SuspensionInstability returns a 0..1 measure of current hull pitch/roll/bounce displacement
@@ -162,12 +174,42 @@ type ShotEvent struct {
 	BlastRadius float64
 }
 
+// SectorSnapshot is a read-only view of one territory sector and its flag capture state.
+type SectorSnapshot struct {
+	ID              int
+	Name            string
+	Owner           int     // -1 neutral, 0 player 0 (blue), 1 player 1 (red)
+	HomePlayer      int     // -1 capturable, 0/1 permanent home sector
+	HasFlag         bool
+	FlagPos         vec.Vec2
+	Income          float64
+	CapturingTeam   int     // -1 if nobody is actively capturing
+	CaptureProgress float64 // 0..1
+	Contested       bool
+}
+
+// EconomySnapshot is a read-only view of one player's flow economy and territory counters.
+type EconomySnapshot struct {
+	Stored       float64
+	Cap          float64
+	IncomeRate   float64 // resources/sec from owned sectors
+	DemandRate   float64 // resources/sec requested by active factories & turret construction
+	SpentRate    float64 // resources/sec actually spent last tick
+	Efficiency   float64 // 0..1 (1.0 when demand <= available or demand == 0)
+	SectorsOwned int
+	TotalSectors int
+}
+
 // View is the read-only interface exposed by sim to the client renderer and UI.
 type View interface {
 	Tick() int64
 	Terrain() *terrain.Terrain
 	GameData() *data.GameData
 	SectorOwner(sectorID int) int // -1 neutral, 0 player 0, 1 player 1
+	SectorStates() []SectorSnapshot
+	PlayerEconomy(player int) EconomySnapshot
+	CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string)
+	Winner() int // -1 ongoing, 0 player 0 wins, 1 player 1 wins, 2 draw
 	Units() []UnitSnapshot
 	Projectiles() []ProjectileSnapshot
 	RecentBlasts() []BlastEvent
@@ -205,6 +247,32 @@ func (v *StaticView) SectorOwner(sectorID int) int {
 	}
 	return v.owners[sectorID]
 }
+func (v *StaticView) SectorStates() []SectorSnapshot {
+	if v.terrain == nil || len(v.terrain.Meta.Sectors) == 0 {
+		return nil
+	}
+	out := make([]SectorSnapshot, len(v.terrain.Meta.Sectors))
+	for i, s := range v.terrain.Meta.Sectors {
+		out[i] = SectorSnapshot{
+			ID:            s.ID,
+			Name:          s.Name,
+			Owner:         v.SectorOwner(s.ID),
+			HomePlayer:    s.HomePlayer,
+			HasFlag:       s.HasFlag && s.HomePlayer < 0,
+			FlagPos:       s.FlagPos,
+			Income:        s.Income,
+			CapturingTeam: -1,
+		}
+	}
+	return out
+}
+func (v *StaticView) PlayerEconomy(player int) EconomySnapshot {
+	return EconomySnapshot{Cap: 1000, Efficiency: 1.0}
+}
+func (v *StaticView) CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string) {
+	return false, "Static map viewer"
+}
+func (v *StaticView) Winner() int { return -1 }
 func (v *StaticView) Units() []UnitSnapshot {
 	if v.terrain == nil || len(v.terrain.Meta.Obstacles) == 0 {
 		return nil

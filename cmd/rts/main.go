@@ -20,7 +20,7 @@ import (
 )
 
 func main() {
-	mapFlag := flag.String("map", "phase1_main", "built-in map name (phase1_main, phase1_tiny, phase1_huge) or path to map package dir / sketch .txt")
+	mapFlag := flag.String("map", "phase1_huge", "built-in map name (phase1_huge, phase1_main, phase1_tiny) or path to map package dir / sketch .txt")
 	seedFlag := flag.Int64("seed", 42, "seed (used for simulation and raw sketches)")
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
@@ -97,7 +97,7 @@ func main() {
 			view = world
 			title = fmt.Sprintf("rts-demo — %s (%dx%d, %s)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, world.BackendName())
 			if len(ter.Meta.HQs) > 0 {
-				defaultCam = sim.SandboxCamHint{X: ter.Meta.HQs[0].Pos.X + 12, Y: ter.Meta.HQs[0].Pos.Y, Zoom: 96}
+				defaultCam = sim.SandboxCamHint{X: ter.Meta.HQs[0].Pos.X + 16, Y: ter.Meta.HQs[0].Pos.Y, Zoom: 112}
 				hasDefaultCam = true
 			}
 			seedCopy := *seedFlag

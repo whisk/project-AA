@@ -92,6 +92,7 @@ uniform float shadowEnabled;
 uniform float shadowTexelSize;
 uniform vec2 terrainSize;
 uniform float hasTerrainCue;
+uniform float alphaMult;
 
 out vec4 finalColor;
 ` + glslShadowTapBilinear + `
@@ -155,7 +156,7 @@ void main() {
     vec3 sunLight = vec3(0.76, 0.73, 0.66) * (0.14 + 0.86 * ndotl) * mix(0.36, 1.0, shadow);
 
     vec3 col = albedo * (ambient + hemi + sunLight);
-    finalColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    finalColor = vec4(clamp(col, 0.0, 1.0), clamp(alphaMult, 0.0, 1.0));
 }
 `
 
@@ -172,6 +173,7 @@ type litShader struct {
 	locShadowTexelSize int32
 	locTerrainSize     int32
 	locHasTerrainCue   int32
+	locAlphaMult       int32
 }
 
 func newLitShader(sunDir vec.Vec3) litShader {
@@ -187,11 +189,13 @@ func newLitShader(sunDir vec.Vec3) litShader {
 		locShadowTexelSize: rl.GetShaderLocation(sh, "shadowTexelSize"),
 		locTerrainSize:     rl.GetShaderLocation(sh, "terrainSize"),
 		locHasTerrainCue:   rl.GetShaderLocation(sh, "hasTerrainCue"),
+		locAlphaMult:       rl.GetShaderLocation(sh, "alphaMult"),
 	}
 	ls.material.Shader = sh
 	s := sunDir.Norm()
 	rl.SetShaderValue(sh, ls.locSunDir, []float32{float32(s.X), float32(s.Y), float32(s.Z)}, rl.ShaderUniformVec3)
 	rl.SetShaderValue(sh, ls.locHasTerrainCue, []float32{0.0}, rl.ShaderUniformFloat)
+	rl.SetShaderValue(sh, ls.locAlphaMult, []float32{1.0}, rl.ShaderUniformFloat)
 	return ls
 }
 
@@ -216,6 +220,10 @@ func (ls *litShader) bindShadow(sm *ShadowMap) {
 func (ls *litShader) setPalette(hull, accent [3]float32) {
 	rl.SetShaderValue(ls.shader, ls.locTeamColor, hull[:], rl.ShaderUniformVec3)
 	rl.SetShaderValue(ls.shader, ls.locTeamAccent, accent[:], rl.ShaderUniformVec3)
+}
+
+func (ls *litShader) setAlpha(a float32) {
+	rl.SetShaderValue(ls.shader, ls.locAlphaMult, []float32{a}, rl.ShaderUniformFloat)
 }
 
 func (ls *litShader) unload() {

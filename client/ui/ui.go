@@ -131,6 +131,24 @@ func (c *Context) BeginFrame(scale float32) {
 	c.ConsumedMouse = false
 }
 
+// SyncInput merges OS-captured trackpad tap-to-click / two-finger click events (which GLFW can
+// swallow when down+up happen in the same frame on macOS) into the UI context's pointer state.
+func (c *Context) SyncInput(mx, my float32, leftClick, rightClick, leftDown bool) {
+	if leftClick || rightClick {
+		c.MouseX = mx
+		c.MouseY = my
+	}
+	if leftClick {
+		c.MousePressed = true
+	}
+	if rightClick {
+		c.RightPressed = true
+	}
+	if leftDown {
+		c.MouseDown = true
+	}
+}
+
 // S scales a logical pixel dimension by the active UI scale.
 func (c *Context) S(v float32) float32 {
 	return float32(math.Round(float64(v * c.Scale)))
@@ -154,28 +172,45 @@ func (c *Context) Panel(r Rect) {
 	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), c.Style.PanelBorder)
 }
 
-// Label draws crisp left-aligned text.
+// Label draws crisp left-aligned text using the embedded Chakra Petch font.
 func (c *Context) Label(x, y float32, text string, size int32, col rl.Color) {
-	rl.DrawText(text, int32(x), int32(y), c.FontSize(size), col)
+	DrawText(text, x, y, c.FontSize(size), col)
 }
 
-// DrawMonoText draws text with a fixed per-character horizontal advance so numeric telemetry
-// (FPS, ticks, coordinates) never jitters horizontally in raylib's proportional default font.
+// BoldLabel draws crisp left-aligned bold text (used for titles, headers, and status readouts).
+func (c *Context) BoldLabel(x, y float32, text string, size int32, col rl.Color) {
+	DrawTextBold(text, x, y, c.FontSize(size), col)
+}
+
+// DrawMonoText draws text with a fixed tabular advance per character so numeric telemetry
+// (FPS, ticks, coordinates, resources) never jitters horizontally while staying crisp and readable.
 func DrawMonoText(text string, x, y, fontSize int32, col rl.Color) {
-	cellW := int32(math.Round(float64(fontSize) * 0.62))
+	f, useTTF := activeFont(false)
+	fs := fontVisualSize(fontSize)
+	cellW := float32(math.Round(float64(fontSize) * 0.62))
 	if cellW < 6 {
 		cellW = 6
 	}
-	cx := x
+	cx := float32(x)
+	fy := float32(y)
 	for i := 0; i < len(text); i++ {
 		ch := text[i : i+1]
 		if ch != " " {
-			gw := rl.MeasureText(ch, fontSize)
-			off := (cellW - gw) / 2
-			if off < 0 {
-				off = 0
+			if useTTF {
+				gw := rl.MeasureTextEx(f, ch, fs, 0).X
+				off := (cellW - gw) * 0.5
+				if off < 0 {
+					off = 0
+				}
+				rl.DrawTextEx(f, ch, rl.NewVector2(float32(math.Round(float64(cx+off))), fy), fs, 0, col)
+			} else {
+				gw := float32(rl.MeasureText(ch, fontSize))
+				off := (cellW - gw) * 0.5
+				if off < 0 {
+					off = 0
+				}
+				rl.DrawText(ch, int32(cx+off), y, fontSize, col)
 			}
-			rl.DrawText(ch, cx+off, y, fontSize, col)
 		}
 		cx += cellW
 	}
@@ -184,10 +219,19 @@ func DrawMonoText(text string, x, y, fontSize int32, col rl.Color) {
 // CenteredLabel draws text centered horizontally and vertically inside r.
 func (c *Context) CenteredLabel(r Rect, text string, size int32, col rl.Color) {
 	fs := c.FontSize(size)
-	tw := rl.MeasureText(text, fs)
-	tx := int32(r.X + (r.W-float32(tw))*0.5)
-	ty := int32(r.Y + (r.H-float32(fs))*0.5)
-	rl.DrawText(text, tx, ty, fs, col)
+	sz := MeasureText(text, fs)
+	tx := r.X + (r.W-sz.X)*0.5
+	ty := r.Y + (r.H-sz.Y)*0.5
+	DrawText(text, tx, ty, fs, col)
+}
+
+// CenteredBoldLabel draws bold text centered horizontally and vertically inside r.
+func (c *Context) CenteredBoldLabel(r Rect, text string, size int32, col rl.Color) {
+	fs := c.FontSize(size)
+	sz := MeasureTextBold(text, fs)
+	tx := r.X + (r.W-sz.X)*0.5
+	ty := r.Y + (r.H-sz.Y)*0.5
+	DrawTextBold(text, tx, ty, fs, col)
 }
 
 // Button draws a clickable flat button and returns true when left-clicked.
@@ -207,7 +251,7 @@ func (c *Context) Button(r Rect, label string, active bool, accent rl.Color) boo
 	}
 	rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), bg)
 	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), border)
-	c.CenteredLabel(r, label, 12, c.Style.TextPrimary)
+	c.CenteredBoldLabel(r, label, 13, c.Style.TextPrimary)
 	return hover && c.MousePressed
 }
 
@@ -249,7 +293,7 @@ func (c *Context) ProgressBar(r Rect, frac float32, fill rl.Color) {
 // Badge draws a compact pill label (e.g. size class S/M/L/XL or PAUSED).
 func (c *Context) Badge(r Rect, text string, bg, fg rl.Color) {
 	rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), bg)
-	c.CenteredLabel(r, text, 11, fg)
+	c.CenteredBoldLabel(r, text, 12, fg)
 }
 
 // UnitIcon draws a clean flat top-down tank silhouette inside r matching the unit's chassis class.

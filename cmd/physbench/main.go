@@ -303,8 +303,9 @@ func renderSequences(outDir string, gd *data.GameData) error {
 					items := sc.RenderItems()
 
 					// Pass 1: Directional shadow depth pass BEFORE binding offscreen color target rt
+					animTime := float64(t) / 30.0
 					sMinX, sMinY, sMaxX, sMaxY := sm.BeginPass(tr.SunDir(), minX, minY, maxX, maxY, sc.Terrain.WaterLevel+6.0)
-					tr.DrawShadowPass(sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight)
+					tr.DrawShadowPass(view, sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight, animTime)
 					ur.DrawShadowPass(sm, sc.Terrain, items, sMinX, sMinY, sMaxX, sMaxY)
 					sm.EndPass()
 
@@ -312,7 +313,7 @@ func renderSequences(outDir string, gd *data.GameData) error {
 					rl.BeginTextureMode(rt)
 					rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
 					cam.Begin3D()
-					tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight)
+					tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight, animTime)
 					ur.Draw(sm, sc.Terrain, items, minX, minY, maxX, maxY)
 					// Visual blast flash ring on blast scene right after detonation
 					if sp.scene == "blast" && t >= 6 && t <= 16 {
@@ -489,15 +490,16 @@ func runInteractive(initialScene, initialBackend string, gd *data.GameData) erro
 		rl.BeginDrawing()
 
 		// Pass 1: Directional shadow depth pass
+		animTime := rl.GetTime()
 		sMinX, sMinY, sMaxX, sMaxY := sm.BeginPass(tr.SunDir(), minX, minY, maxX, maxY, sc.Terrain.WaterLevel+6.0)
-		tr.DrawShadowPass(sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight)
+		tr.DrawShadowPass(view, sm, sMinX, sMinY, sMaxX, sMaxY, cam.OrthoHeight, animTime)
 		ur.DrawShadowPass(sm, sc.Terrain, items, sMinX, sMinY, sMaxX, sMaxY)
 		sm.EndPass()
 
 		// Pass 2: Main shaded & shadowed scene pass
 		rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
 		cam.Begin3D()
-		tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight)
+		tr.Draw(view, sm, minX, minY, maxX, maxY, cam.OrthoHeight, animTime)
 		ur.Draw(sm, sc.Terrain, items, minX, minY, maxX, maxY)
 		cam.End3D()
 

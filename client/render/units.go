@@ -17,6 +17,7 @@ const (
 	UnitMediumTank
 	UnitHeavyTank
 	UnitArtillery
+	UnitGunTurret
 	UnitWreckLight
 	UnitWreckMedium
 	UnitWreckHeavy
@@ -31,6 +32,7 @@ const (
 	chassisMedium
 	chassisHeavy
 	chassisArtillery
+	chassisGunTurret
 	chassisCount
 )
 
@@ -56,9 +58,11 @@ type UnitRenderItem struct {
 	Scale       float64 // visual scale (<=0 treated as 1.0; fades 1.0 -> 0.0 for Tier-3 scrap)
 	Recoil      float64 // 0..1 primary/left gun barrel recoil kickback after firing
 	Recoil2     float64 // 0..1 secondary/right gun barrel recoil kickback (twin cannons)
-	Radius      float64
-	VZ          float64 // vertical velocity (used for smooth airborne pitch tilt)
-	Airborne    bool
+	Radius            float64
+	VZ                float64 // vertical velocity (used for smooth airborne pitch tilt)
+	Airborne          bool
+	UnderConstruction bool
+	BuildProgress     float64 // 0..1 construction height progress for turrets
 }
 
 // tankPartMeshes holds modular GPU meshes for one tank chassis class (5 core parts + breakup tiers).
@@ -93,9 +97,17 @@ type UnitRenderer struct {
 	scrapShard [3]rl.Mesh // Tier-3 small jagged scrap shards
 	rockShapes  [3]rl.Mesh // 3 irregular fractured stone shapes (crag, slab, weathered boulder)
 	rockShard   rl.Mesh    // Tier-3 small angular stone/gravel shard
-	buildingBox rl.Mesh    // Rectangular architectural building block with rooftop parapet & HVAC unit
+	buildingBox    rl.Mesh // Rectangular architectural building block with rooftop parapet & HVAC unit
+	cameraPitchDeg float64
 
 	lit litShader
+}
+
+// SetCameraPitch updates the camera pitch (degrees) used for building/turret tilt compensation.
+func (ur *UnitRenderer) SetCameraPitch(pitchDeg float64) {
+	if ur != nil {
+		ur.cameraPitchDeg = pitchDeg
+	}
 }
 
 // NewUnitRenderer compiles the unified unit/prop lit+shadowed shader and uploads all modular GPU meshes.
@@ -214,10 +226,22 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 			}
 		} else {
 			scorched := isItemScorched(it)
-			if lastMode != 0 || it.Team != lastTeam || scorched != lastScorched {
+			mode := 0
+			if it.UnderConstruction {
+				mode = 4
+			}
+			if lastMode != mode || it.Team != lastTeam || scorched != lastScorched {
 				hullRGB, accentRGB := unitPalette(it.Team, scorched)
+				if it.UnderConstruction {
+					hullRGB = [3]float32{
+						hullRGB[0]*0.55 + 0.25,
+						hullRGB[1]*0.55 + 0.36,
+						hullRGB[2]*0.55 + 0.42,
+					}
+					accentRGB = [3]float32{0.42, 0.88, 1.0}
+				}
 				ur.lit.setPalette(hullRGB, accentRGB)
-				lastMode = 0
+				lastMode = mode
 				lastTeam = it.Team
 				lastScorched = scorched
 			}
@@ -249,6 +273,8 @@ func chassisForKind(kind UnitKind) chassisClass {
 		return chassisMedium
 	case UnitArtillery, UnitWreckArtillery:
 		return chassisArtillery
+	case UnitGunTurret:
+		return chassisGunTurret
 	default:
 		return chassisHeavy
 	}
@@ -279,20 +305,29 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 	case sim.PartAssembled, sim.PartWreckHull:
 		origin, fwd, up, right := computeChassisPose(ter, it, cls)
 
-		// Tracks stay planted firmly on the terrain surface (unsprung running gear)
-		if parts.Has(sim.MaskTrackLeft) {
-			lOrig := origin.Sub(right.Scale(pm.trackOffZ))
-			rl.DrawMesh(pm.track, mat, BasisMatrix(lOrig, fwd, up, right))
-		}
-		if parts.Has(sim.MaskTrackRight) {
-			rOrig := origin.Add(right.Scale(pm.trackOffZ))
-			rl.DrawMesh(pm.track, mat, BasisMatrix(rOrig, fwd, up, right))
+		// Tracks stay planted firmly on the terrain surface (unsprung running gear); static turrets have no tracks
+		if cls != chassisGunTurret {
+			if parts.Has(sim.MaskTrackLeft) {
+				lOrig := origin.Sub(right.Scale(pm.trackOffZ))
+				rl.DrawMesh(pm.track, mat, BasisMatrix(lOrig, fwd, up, right))
+			}
+			if parts.Has(sim.MaskTrackRight) {
+				rOrig := origin.Add(right.Scale(pm.trackOffZ))
+				rl.DrawMesh(pm.track, mat, BasisMatrix(rOrig, fwd, up, right))
+			}
 		}
 
 		// Sprung upper body (Hull + Turret + Gun) bounces & rocks on suspension springs!
 		sOrig := origin
 		sFwd, sUp, sRight := fwd, up, right
-		if partKind == sim.PartAssembled && (it.SuspZ != 0 || it.SuspPitch != 0 || it.SuspRoll != 0) {
+		if cls == chassisGunTurret {
+			k := BuildingShearFactor(ur.cameraPitchDeg)
+			sUp = up.Add(vec.V3(0, 0, -k))
+			if it.UnderConstruction {
+				hScale := 0.24 + 0.76*vec.Clamp(it.BuildProgress, 0, 1)
+				sUp = sUp.Scale(hScale)
+			}
+		} else if partKind == sim.PartAssembled && (it.SuspZ != 0 || it.SuspPitch != 0 || it.SuspRoll != 0) {
 			sOrig = origin.Add(up.Scale(it.SuspZ))
 			sFwd, sUp, sRight = tiltBasis(fwd, up, right, it.SuspPitch, it.SuspRoll)
 		}
@@ -454,7 +489,7 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			}
 		}
 		fwd := vec.V3(1, 0, 0)
-		up := vec.V3(0, 1, 0)
+		up := vec.V3(0, 1, -BuildingShearFactor(ur.cameraPitchDeg))
 		right := vec.V3(0, 0, 1)
 		origin := vec.V3(it.Pos.X, th-0.35, it.Pos.Y)
 		rl.DrawMesh(ur.buildingBox, mat, BasisMatrixScaled3(origin, fwd, up, right, hx, h+0.35, hz))
@@ -515,6 +550,8 @@ func chassisDims(cls chassisClass) (hullLen, hullW, hullH, trackW, turR, barrelL
 		return 3.7, 2.6, 1.12, 0.56, 0.96, 2.65, 0.25
 	case chassisArtillery:
 		return 4.35, 2.35, 0.96, 0.50, 0.92, 3.65, 0.31
+	case chassisGunTurret:
+		return 3.6, 3.6, 1.32, 0.0, 1.12, 2.30, 0.27
 	default:
 		return 5.5, 4.1, 1.48, 0.85, 1.46, 3.85, 0.35
 	}
@@ -545,13 +582,23 @@ func buildChassisPartMeshes(cls chassisClass) tankPartMeshes {
 	pm.turretOffY = deckTop
 
 	var hb MeshBuilder
-	hb.AddBox(0, (hullBot+hullTop)*0.5, 0, hullLen, hullTop-hullBot, hullW, hullCol)
-	if cls == chassisArtillery {
-		// Forward armored driver/engine cab + recessed rear gun deck + heavy rear recoil spade
-		hb.AddBox(hullLen*0.24, hullTop+deckH*0.95, 0, hullLen*0.38, deckH*1.9, hullW*0.86, deckCol)
-		hb.AddBox(-hullLen*0.54, hullBot+hullH*0.28, 0, 0.34, hullH*0.52, hullW*0.94, trackCol)
+	if cls == chassisGunTurret {
+		// Armored concrete pillbox foundation pad + stepped turret ring pedestal (no tracks)
+		concreteCol := rl.NewColor(92, 96, 102, 0)
+		rimCol := rl.NewColor(64, 68, 74, 0)
+		hb.AddBox(0, 0.25, 0, hullLen*1.04, 1.15, hullW*1.04, concreteCol)
+		hb.AddBox(0, 0.95, 0, hullLen*0.78, 0.45, hullW*0.78, rimCol)
+		hb.AddCylinder(0, 1.05, 1.48, 0, turR*1.12, turR*1.04, 8, hullCol)
+		pm.turretOffY = 1.46
 	} else {
-		hb.AddBox(-hullLen*0.10, hullTop+deckH*0.5, 0, hullLen*0.64, deckH, hullW*0.74, deckCol)
+		hb.AddBox(0, (hullBot+hullTop)*0.5, 0, hullLen, hullTop-hullBot, hullW, hullCol)
+		if cls == chassisArtillery {
+			// Forward armored driver/engine cab + recessed rear gun deck + heavy rear recoil spade
+			hb.AddBox(hullLen*0.24, hullTop+deckH*0.95, 0, hullLen*0.38, deckH*1.9, hullW*0.86, deckCol)
+			hb.AddBox(-hullLen*0.54, hullBot+hullH*0.28, 0, 0.34, hullH*0.52, hullW*0.94, trackCol)
+		} else {
+			hb.AddBox(-hullLen*0.10, hullTop+deckH*0.5, 0, hullLen*0.64, deckH, hullW*0.74, deckCol)
+		}
 	}
 	pm.hullIntact = hb.Upload()
 

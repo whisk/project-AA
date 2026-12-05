@@ -8,7 +8,7 @@ import (
 	"path"
 )
 
-//go:embed files/*.json files/maps/phase1_main/* files/maps/phase1_tiny/*
+//go:embed files/*.json files/maps/phase1_main/* files/maps/phase1_tiny/* files/maps/phase1_huge/*
 var embeddedFiles embed.FS
 
 // EmbeddedFS exposes the embedded data/files filesystem (JSON definitions and built-in maps).

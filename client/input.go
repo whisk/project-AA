@@ -128,13 +128,24 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 		cam.Pan(v.X*speed, v.Y*speed)
 	}
 
-	// 2. Keyboard zoom (+/-) works in both mouse and trackpad modes
+	// 2. Keyboard zoom (+/-) and camera pitch tilt (V cycles presets; Q/E or PgDn/PgUp tilt smoothly 60..90 deg)
 	if rl.IsKeyPressed(rl.KeyEqual) || rl.IsKeyPressed(rl.KeyKpAdd) {
 		cam.ZoomAt(0.84, 0.5, 0.5, aspect)
 	}
 	if rl.IsKeyPressed(rl.KeyMinus) || rl.IsKeyPressed(rl.KeyKpSubtract) {
 		cam.ZoomAt(1.19, 0.5, 0.5, aspect)
 	}
+	if rl.IsKeyPressed(rl.KeyV) {
+		cam.CyclePitch()
+	}
+	const pitchRate = 28.0
+	if rl.IsKeyDown(rl.KeyQ) || rl.IsKeyDown(rl.KeyPageDown) {
+		cam.TargetPitchDeg = vec.Clamp(cam.TargetPitchDeg-pitchRate*dt, MinCameraPitchDeg, MaxCameraPitchDeg)
+	}
+	if rl.IsKeyDown(rl.KeyE) || rl.IsKeyDown(rl.KeyPageUp) {
+		cam.TargetPitchDeg = vec.Clamp(cam.TargetPitchDeg+pitchRate*dt, MinCameraPitchDeg, MaxCameraPitchDeg)
+	}
+	cam.StepPitch(dt)
 
 	// 3. Scroll wheel / two-finger scroll handling + auto trackpad detection
 	wheel := rl.GetMouseWheelMoveV()
@@ -179,7 +190,8 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 		if in.dragging {
 			delta := cur.Sub(in.lastMouse)
 			worldPerPx := cam.OrthoHeight / math.Max(1, fbH)
-			cam.Pan(-delta.X*worldPerPx, -delta.Y*worldPerPx)
+			sinP := math.Max(0.5, math.Sin(cam.PitchDeg*math.Pi/180.0))
+			cam.Pan(-delta.X*worldPerPx, -delta.Y*worldPerPx/sinP)
 		}
 		in.dragging = true
 		in.lastMouse = cur

@@ -10,7 +10,7 @@ import (
 
 // unitWeaponDef returns a unit's weapon definition and true if it is an armed living entity.
 func (w *World) unitWeaponDef(u *Unit) (data.WeaponDef, string, bool) {
-	if u == nil || !u.Kind.IsAlive() || u.HP <= 0 || u.Sinking {
+	if u == nil || !u.Kind.IsAlive() || u.HP <= 0 || u.Sinking || u.UnderConstruction {
 		return data.WeaponDef{}, "", false
 	}
 	uDef, ok := w.gd.Units.Units[u.TypeKey]
@@ -48,8 +48,10 @@ func (w *World) unitMuzzleDims(u *Unit) (tipDist, muzzleH float64) {
 		return 7.60, 2.85
 	case "artillery":
 		return 2.60, 3.68 // rear-mounted 36 deg elevated howitzer muzzle brake tip
-	case "medium_tank", "gun_turret":
+	case "medium_tank":
 		return 3.71, 1.60
+	case "gun_turret":
+		return 3.15, 2.05
 	case "scout_buggy":
 		return 2.10, 1.05
 	default: // light_tank
@@ -396,7 +398,7 @@ func (w *World) stepCombat(dt float64) {
 						continue
 					}
 					o := w.units[oid]
-					if !o.Kind.IsAlive() || o.HP <= 0 || o.Team < 0 || o.Team == u.Team {
+					if !o.Kind.IsAlive() || o.HP <= 0 || o.Indestructible || o.Team < 0 || o.Team == u.Team {
 						continue
 					}
 					dSq := u.Pos.DistSq(o.Pos)
@@ -686,8 +688,8 @@ func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult
 	var directID uint32
 	if hit.Kind == combat.HitEntity && hit.EntityID != 0 {
 		directID = hit.EntityID
-		if u, ok := w.units[directID]; ok {
-			u.HP -= p.Damage
+		if u, ok := w.units[directID]; ok && !u.Indestructible {
+			w.applyStructureOrUnitDamage(u, p.Damage)
 			u.lastBlastPos = hit.Pos
 			u.hasBlastPos = true
 			u.lastBreakCause = BreakInternalCookOff
@@ -736,8 +738,8 @@ func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult
 		if !exists {
 			continue
 		}
-		if uid != directID {
-			u.HP -= h.Damage
+		if uid != directID && !u.Indestructible {
+			w.applyStructureOrUnitDamage(u, h.Damage)
 			u.lastBlastPos = hit.Pos
 			u.hasBlastPos = true
 			u.lastBreakCause = BreakExternalBlast

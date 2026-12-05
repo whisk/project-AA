@@ -8,7 +8,9 @@ import (
 	"sort"
 
 	"github.com/whisk/project-aa/data"
+	"github.com/whisk/project-aa/sim/capture"
 	"github.com/whisk/project-aa/sim/combat"
+	"github.com/whisk/project-aa/sim/econ"
 	"github.com/whisk/project-aa/sim/path"
 	"github.com/whisk/project-aa/sim/phys"
 	"github.com/whisk/project-aa/sim/phys/box2d"
@@ -32,9 +34,12 @@ type Unit struct {
 	Kind            EntityKind
 	TypeKey         string
 	Team            int // 0 = blue, 1 = red, -1 = neutral/wreck
-	Wreck           bool
-	Static          bool
-	PartKind        PartKind
+	Wreck             bool
+	Static            bool
+	Indestructible    bool
+	UnderConstruction bool
+	SectorID          int // associated sector ID for HQ / sector factory (-1 otherwise)
+	PartKind          PartKind
 	Parts           PartMask // attached modular sub-parts (Hull, TrackLeft, TrackRight, Turret, Gun)
 	BreakTier       uint8    // 0 = living vehicle/outcrop, 1 = major wreck/boulder, 2 = medium chunk, 3 = small fading scrap
 	ShapeVariant    uint8    // 0..2 for irregular fractured rock shapes / building palettes
@@ -122,6 +127,16 @@ type Unit struct {
 	zeroShooterPos  vec.Vec2
 	zeroTargetPos   vec.Vec2
 	zeroShots       int
+
+	// Factory production & defence construction state
+	buildQueue      []string
+	buildSpent      float64
+	buildCost       float64
+	buildDrawRate   float64
+	buildStallTimer float64 // pauses construction & flow draw while an under-construction defence takes fire
+	repeatQueue     bool
+	rallyPos        vec.Vec2
+	hasRally        bool
 }
 
 // World owns the authoritative headless simulation state, running deterministically at TickRate (30 Hz).
@@ -133,7 +148,8 @@ type World struct {
 	phys       *phys.World
 	nav        *terrain.NavGrid
 	pathfinder path.Pathfinder
-	owners     []int
+	capture    *capture.Manager
+	econ       *econ.Manager
 
 	units      map[uint32]*Unit
 	bodyToUnit map[phys.BodyID]uint32
@@ -149,6 +165,8 @@ type World struct {
 	blasts        []BlastEvent
 	shots         []ShotEvent
 	disableCombat bool
+	hasHQs        bool
+	winner        int            // -1 ongoing, 0 blue wins, 1 red wins, 2 draw
 	onTickHook    func(w *World) // optional deterministic scene script hook (used by sandbox scenes)
 }
 
@@ -158,28 +176,43 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 	if factory == nil {
 		factory = box2d.New
 	}
-	owners := make([]int, len(ter.Meta.Sectors))
-	for i, s := range ter.Meta.Sectors {
-		owners[i] = s.HomePlayer
-	}
+	capMgr := capture.NewManager(ter.Meta.Sectors, capture.Config{
+		CaptureRadius:  gd.Economy.FlagCaptureRadius,
+		CaptureSeconds: gd.Economy.FlagCaptureSeconds,
+	})
+	econMgr := econ.NewManager(econ.Config{
+		NumPlayers:  2,
+		StartStored: gd.Economy.StartStored,
+		StorageCap:  gd.Economy.StorageCap,
+	})
 	seed := uint64(cfg.Seed)
 	if seed == 0 {
 		seed = 0x9e3779b97f4a7c15
 	}
 	w := &World{
-		rng:        seed,
-		ter:        ter,
-		gd:         gd,
-		phys:       phys.NewWorldWithOptions(factory(), ter, gd, false),
-		owners:     owners,
-		units:      make(map[uint32]*Unit, 128),
+		rng:           seed,
+		ter:           ter,
+		gd:            gd,
+		phys:          phys.NewWorldWithOptions(factory(), ter, gd, false),
+		capture:       capMgr,
+		econ:          econMgr,
+		units:         make(map[uint32]*Unit, 128),
 		bodyToUnit:    make(map[phys.BodyID]uint32, 128),
 		nextUnitID:    1,
 		nextProjID:    1,
 		disableCombat: cfg.DisableCombat,
+		winner:        -1,
 	}
 	w.spawnMapObstacles()
+	w.spawnMapStructures()
 	w.initNavigation()
+	// Refine default factory rally points now that NavGrid is initialized
+	for _, id := range w.order {
+		u := w.units[id]
+		if u.Kind == EntityStructure && u.hasRally {
+			u.rallyPos = w.defaultRallyPos(u.Pos, u.Radius)
+		}
+	}
 	return w
 }
 
@@ -203,10 +236,16 @@ func (w *World) BackendName() string {
 }
 
 func (w *World) SectorOwner(sectorID int) int {
-	if sectorID < 0 || sectorID >= len(w.owners) {
+	if w.capture == nil {
 		return -1
 	}
-	return w.owners[sectorID]
+	return w.capture.Owner(sectorID)
+}
+
+// Winner returns -1 while the match is ongoing, 0 if player 0 (Blue) won, 1 if player 1 (Red) won,
+// or 2 on a simultaneous draw.
+func (w *World) Winner() int {
+	return w.winner
 }
 
 // Units returns deterministic read-only snapshots of all living units, wrecks, obstacles, and scrap.
@@ -226,53 +265,77 @@ func (w *World) Units() []UnitSnapshot {
 		if len(u.orderQueue) > 0 {
 			oq = append([]Order(nil), u.orderQueue...)
 		}
+		var bq []string
+		if len(u.buildQueue) > 0 {
+			bq = append([]string(nil), u.buildQueue...)
+		}
+		uDef := w.gd.Units.Units[u.TypeKey]
+		buildProg := 0.0
+		if u.UnderConstruction && u.buildCost > 0 {
+			buildProg = vec.Clamp(u.buildSpent/u.buildCost, 0, 1)
+		} else if len(u.buildQueue) > 0 {
+			if itemDef, ok := w.gd.Units.Units[u.buildQueue[0]]; ok && itemDef.Cost > 0 {
+				buildProg = vec.Clamp(u.buildSpent/itemDef.Cost, 0, 1)
+			}
+		}
 		out = append(out, UnitSnapshot{
-			ID:              u.ID,
-			Kind:            u.Kind,
-			TypeKey:         u.TypeKey,
-			Team:            u.Team,
-			Wreck:           u.Wreck,
-			PartKind:        u.PartKind,
-			Parts:           u.Parts,
-			BreakTier:       u.BreakTier,
-			ShapeVariant:    u.ShapeVariant,
-			Height:          u.Height,
-			HalfExtents:     u.HalfExtents,
-			HP:              u.HP,
-			MaxHP:           u.MaxHP,
-			Radius:          u.Radius,
-			Pos:             u.Pos,
-			PrevPos:         u.PrevPos,
-			Z:               u.Z,
-			PrevZ:           u.PrevZ,
-			Angle:           u.Angle,
-			PrevAngle:       u.PrevAngle,
-			TurretAngle:     u.TurretAngle,
-			PrevTurretAngle: u.PrevTurretAngle,
-			Pitch:           u.Pitch,
-			PrevPitch:       u.PrevPitch,
-			Roll:            u.Roll,
-			PrevRoll:        u.PrevRoll,
-			SuspZ:           u.SuspZ,
-			PrevSuspZ:       u.PrevSuspZ,
-			SuspPitch:       u.SuspPitch,
-			PrevSuspPitch:   u.PrevSuspPitch,
-			SuspRoll:        u.SuspRoll,
-			PrevSuspRoll:    u.PrevSuspRoll,
-			Scale:           u.Scale,
-			PrevScale:       u.PrevScale,
-			Recoil:          u.Recoil,
-			PrevRecoil:      u.PrevRecoil,
-			Recoil2:         u.Recoil2,
-			PrevRecoil2:     u.PrevRecoil2,
-			VZ:              u.VZ,
-			Airborne:        u.Airborne,
-			Sinking:         u.Sinking,
-			SinkProgress:    vec.Clamp(u.SinkTimer/sinkMax, 0, 1),
-			WaterDepth:      u.WaterDepth,
-			Order:           u.order,
-			Waypoints:       wps,
-			OrderQueue:      oq,
+			ID:                u.ID,
+			Kind:              u.Kind,
+			TypeKey:           u.TypeKey,
+			Team:              u.Team,
+			Wreck:             u.Wreck,
+			PartKind:          u.PartKind,
+			Parts:             u.Parts,
+			BreakTier:         u.BreakTier,
+			ShapeVariant:      u.ShapeVariant,
+			Height:            u.Height,
+			HalfExtents:       u.HalfExtents,
+			HP:                u.HP,
+			MaxHP:             u.MaxHP,
+			Radius:            u.Radius,
+			Pos:               u.Pos,
+			PrevPos:           u.PrevPos,
+			Z:                 u.Z,
+			PrevZ:             u.PrevZ,
+			Angle:             u.Angle,
+			PrevAngle:         u.PrevAngle,
+			TurretAngle:       u.TurretAngle,
+			PrevTurretAngle:   u.PrevTurretAngle,
+			Pitch:             u.Pitch,
+			PrevPitch:         u.PrevPitch,
+			Roll:              u.Roll,
+			PrevRoll:          u.PrevRoll,
+			SuspZ:             u.SuspZ,
+			PrevSuspZ:         u.PrevSuspZ,
+			SuspPitch:         u.SuspPitch,
+			PrevSuspPitch:     u.PrevSuspPitch,
+			SuspRoll:          u.SuspRoll,
+			PrevSuspRoll:      u.PrevSuspRoll,
+			Scale:             u.Scale,
+			PrevScale:         u.PrevScale,
+			Recoil:            u.Recoil,
+			PrevRecoil:        u.PrevRecoil,
+			Recoil2:           u.Recoil2,
+			PrevRecoil2:       u.PrevRecoil2,
+			VZ:                u.VZ,
+			Airborne:          u.Airborne,
+			Sinking:           u.Sinking,
+			SinkProgress:      vec.Clamp(u.SinkTimer/sinkMax, 0, 1),
+			WaterDepth:        u.WaterDepth,
+			Order:             u.order,
+			Waypoints:         wps,
+			OrderQueue:        oq,
+			UnderConstruction: u.UnderConstruction,
+			BuildProgress:     buildProg,
+			IsFactory:         uDef.IsFactory,
+			IsHQ:              uDef.IsHQ,
+			Indestructible:    u.Indestructible,
+			SectorID:          u.SectorID,
+			BuildQueue:        bq,
+			RepeatQueue:       u.repeatQueue,
+			BuildDrawRate:     u.buildDrawRate,
+			RallyPos:          u.rallyPos,
+			HasRally:          u.hasRally,
 		})
 	}
 	return out
@@ -482,8 +545,8 @@ func (w *World) Explode(pos vec.Vec2, radius, maxImpulse, upwardRatio, maxDamage
 	})
 	for _, h := range hits {
 		if uid, ok := w.bodyToUnit[h.ID]; ok {
-			if u, exists := w.units[uid]; exists {
-				u.HP -= h.Damage
+			if u, exists := w.units[uid]; exists && !u.Indestructible {
+				w.applyStructureOrUnitDamage(u, h.Damage)
 				u.lastBlastPos = pos
 				u.hasBlastPos = true
 				u.lastBreakCause = BreakExternalBlast
@@ -642,10 +705,17 @@ func (w *World) Step() {
 	// 7b. Turret aiming, nearest-target auto-targeting, ballistic firing & projectile impacts
 	w.stepCombat(dt)
 
+	// 7c. Flag capture, flow economy with proportional slowdown, factory production & turret building
+	w.stepCaptureAndEconomy(dt)
+
 	// 8. Progressive multi-stage breakup on HP <= 0
 	var toBreak []uint32
 	for _, id := range w.order {
 		u := w.units[id]
+		if u.Indestructible {
+			u.HP = u.MaxHP
+			continue
+		}
 		if u.HP > 0 {
 			continue
 		}
@@ -668,6 +738,9 @@ func (w *World) Step() {
 	for _, id := range toRemove {
 		w.removeUnit(id)
 	}
+
+	// 8b. Evaluate Phase 1 HQ destruction win condition
+	w.updateMatchWinner()
 
 	// 9. Expire old blast flash events (> 0.6 s old)
 	keep := w.blasts[:0]
@@ -790,6 +863,8 @@ func (w *World) applyCommands() {
 			w.ClearUnits()
 		case CmdMove, CmdAttackMove, CmdAttack, CmdAttackGround, CmdStop, CmdHoldPosition:
 			w.issueOrderCommand(cmd)
+		case CmdQueueUnit, CmdDequeueUnit, CmdSetRally, CmdToggleRepeat, CmdBuildDefence:
+			w.applyStructureCommand(cmd)
 		}
 	}
 }
@@ -881,6 +956,17 @@ func (w *World) StateHash() string {
 		writeF64(u.reloadTimer)
 		writeU64(uint64(u.salvoLeft))
 		writeU64(uint64(u.zeroShots))
+		writeF64(u.buildSpent)
+		writeF64(u.buildStallTimer)
+		writeU64(uint64(len(u.buildQueue)))
+		for _, qk := range u.buildQueue {
+			h.Write([]byte(qk))
+		}
+		if u.UnderConstruction {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
 		writeF64(u.Pitch)
 		writeF64(u.Roll)
 		writeF64(u.VZ)
@@ -895,6 +981,21 @@ func (w *World) StateHash() string {
 		writeF64(p.Vel.Y)
 		writeF64(p.VZ)
 	}
+	if w.capture != nil {
+		for _, s := range w.capture.Sectors() {
+			writeU64(uint64(int64(s.Owner)))
+			writeU64(uint64(int64(s.CapturingTeam)))
+			writeF64(s.Progress)
+		}
+	}
+	if w.econ != nil {
+		for p := 0; p < 2; p++ {
+			st := w.econ.Player(p)
+			writeF64(st.Stored)
+			writeF64(st.Efficiency)
+		}
+	}
+	writeU64(uint64(int64(w.winner)))
 	h.Write([]byte(w.phys.StateHash()))
 	return hex.EncodeToString(h.Sum(nil))
 }

@@ -5,22 +5,34 @@ import (
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/mapfmt"
+	"github.com/whisk/project-aa/sim"
 	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
-// sectorPolyline is a pre-draped 3D polyline (in raylib Y-up coordinates) with a 2D world AABB
-// for fast culling.
-type sectorPolyline struct {
-	pts        []rl.Vector3
+// sectorBorderStrip is a GPU-resident pair of alternating border-post stripe meshes draped tightly
+// onto the 3D terrain surface along the boundary between sectors (secA, secB).
+type sectorBorderStrip struct {
+	secA, secB int
+	evenMesh   rl.Mesh // stripes 0, 2, 4, ...
+	oddMesh    rl.Mesh // stripes 1, 3, 5, ...
 	minX, minY float64
 	maxX, maxY float64
 }
 
-// buildSectorBorderPolylines extracts the dual border graph from the 2-unit SectorGrid,
-// chains edges between anchor junctions (degree != 2), smooths stair-steps while locking
-// junction points, and drapes the resulting polylines onto the heightmap.
-func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
+func (s *sectorBorderStrip) unload() {
+	if s.evenMesh.VertexCount > 0 {
+		rl.UnloadMesh(&s.evenMesh)
+	}
+	if s.oddMesh.VertexCount > 0 {
+		rl.UnloadMesh(&s.oddMesh)
+	}
+}
+
+// buildSectorBorderStrips extracts the dual border graph from the 2-unit SectorGrid, tracks the
+// adjacent (secA, secB) pair for every boundary chain, smooths grid zigzags while locking junctions,
+// and builds tightly terrain-draped alternating border-post stripe GPU meshes.
+func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 	sw, sh := ter.SurfCols, ter.SurfRows
 	grid := ter.SectorGrid
 	if len(grid) != sw*sh || sw < 2 || sh < 2 {
@@ -28,13 +40,25 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 	}
 
 	type gridPt struct{ x, y int }
-	type edge struct{ a, b gridPt }
+	type secPair struct{ a, b int }
+	type edge struct {
+		a, b gridPt
+		pair secPair
+	}
+
+	normPair := func(s0, s1 int16) secPair {
+		a, b := int(s0), int(s1)
+		if a > b {
+			a, b = b, a
+		}
+		return secPair{a: a, b: b}
+	}
 
 	var edges []edge
 	adj := make(map[gridPt][]int)
-	addEdge := func(a, b gridPt) {
+	addEdge := func(a, b gridPt, s0, s1 int16) {
 		idx := len(edges)
-		edges = append(edges, edge{a: a, b: b})
+		edges = append(edges, edge{a: a, b: b, pair: normPair(s0, s1)})
 		adj[a] = append(adj[a], idx)
 		adj[b] = append(adj[b], idx)
 	}
@@ -42,16 +66,18 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 	// Vertical cell boundaries between (cx, cy) and (cx+1, cy)
 	for cy := 0; cy < sh; cy++ {
 		for cx := 0; cx+1 < sw; cx++ {
-			if grid[cy*sw+cx] != grid[cy*sw+cx+1] {
-				addEdge(gridPt{cx + 1, cy}, gridPt{cx + 1, cy + 1})
+			s0, s1 := grid[cy*sw+cx], grid[cy*sw+cx+1]
+			if s0 != s1 {
+				addEdge(gridPt{cx + 1, cy}, gridPt{cx + 1, cy + 1}, s0, s1)
 			}
 		}
 	}
 	// Horizontal cell boundaries between (cx, cy) and (cx, cy+1)
 	for cy := 0; cy+1 < sh; cy++ {
 		for cx := 0; cx < sw; cx++ {
-			if grid[cy*sw+cx] != grid[(cy+1)*sw+cx] {
-				addEdge(gridPt{cx, cy + 1}, gridPt{cx + 1, cy + 1})
+			s0, s1 := grid[cy*sw+cx], grid[(cy+1)*sw+cx]
+			if s0 != s1 {
+				addEdge(gridPt{cx, cy + 1}, gridPt{cx + 1, cy + 1}, s0, s1)
 			}
 		}
 	}
@@ -61,8 +87,12 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 	}
 
 	used := make([]bool, len(edges))
-	var chains [][]gridPt
-	var isLoop []bool
+	type rawChain struct {
+		pts    []gridPt
+		pair   secPair
+		closed bool
+	}
+	var chains []rawChain
 
 	otherEnd := func(e edge, p gridPt) gridPt {
 		if e.a == p {
@@ -72,7 +102,6 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 	}
 
 	// 1. Trace all open chains starting at anchor vertices (degree != 2: map borders or triple junctions).
-	// Iterate in deterministic grid order so output is stable.
 	for vy := 0; vy <= sh; vy++ {
 		for vx := 0; vx <= sw; vx++ {
 			start := gridPt{vx, vy}
@@ -85,6 +114,7 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 					continue
 				}
 				used[eIdx] = true
+				pair := edges[eIdx].pair
 				chain := []gridPt{start}
 				cur := otherEnd(edges[eIdx], start)
 				chain = append(chain, cur)
@@ -92,7 +122,7 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 				for len(adj[cur]) == 2 {
 					nextEdge := -1
 					for _, cand := range adj[cur] {
-						if !used[cand] {
+						if !used[cand] && edges[cand].pair == pair {
 							nextEdge = cand
 							break
 						}
@@ -104,8 +134,7 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 					cur = otherEnd(edges[nextEdge], cur)
 					chain = append(chain, cur)
 				}
-				chains = append(chains, chain)
-				isLoop = append(isLoop, false)
+				chains = append(chains, rawChain{pts: chain, pair: pair, closed: false})
 			}
 		}
 	}
@@ -116,12 +145,13 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 			continue
 		}
 		used[i] = true
+		pair := e.pair
 		chain := []gridPt{e.a, e.b}
 		cur := e.b
 		for {
 			nextEdge := -1
 			for _, cand := range adj[cur] {
-				if !used[cand] {
+				if !used[cand] && edges[cand].pair == pair {
 					nextEdge = cand
 					break
 				}
@@ -133,53 +163,194 @@ func buildSectorBorderPolylines(ter *terrain.Terrain) []sectorPolyline {
 			cur = otherEnd(edges[nextEdge], cur)
 			chain = append(chain, cur)
 		}
-		chains = append(chains, chain)
-		isLoop = append(isLoop, true)
+		chains = append(chains, rawChain{pts: chain, pair: pair, closed: true})
 	}
 
-	// Convert chains to world coordinates, smooth stair-steps while preserving junctions, and drape on heightmap.
+	// 3. Smooth, simplify, resample tightly along terrain slopes, and emit alternating stripe quads.
 	cs := float64(mapfmt.SurfaceCellSize)
-	out := make([]sectorPolyline, 0, len(chains))
-	for ci, ch := range chains {
-		if len(ch) < 2 {
+	const (
+		halfWidth = 0.22 // sleek ~0.44u thin tactical ribbon
+		stripeLen = 3.0  // crisp alternating border-post stripe band length
+		drapeStep = 1.2  // dense terrain height sampling so border hugs hills & cliffs cleanly
+		liftY     = 0.16 // tiny vertical offset above terrain/water to eliminate z-fighting
+	)
+
+	out := make([]sectorBorderStrip, 0, len(chains))
+	for _, ch := range chains {
+		if len(ch.pts) < 2 {
 			continue
 		}
-		pts := make([]vec.Vec2, len(ch))
-		for i, p := range ch {
+		pts := make([]vec.Vec2, len(ch.pts))
+		for i, p := range ch.pts {
 			pts[i] = vec.V2(float64(p.x)*cs, float64(p.y)*cs)
 		}
 
-		// Laplacian smoothing removes 2-unit grid zigzags while keeping anchor endpoints exact.
-		pts = smoothPolyline(pts, isLoop[ci], 4, 0.5)
+		pts = smoothPolyline(pts, ch.closed, 4, 0.5)
 		pts = simplifyPolyline(pts, 0.35)
-		pts = resamplePolyline(pts, 4.0)
+		pts = resamplePolyline(pts, drapeStep)
+		if len(pts) < 2 {
+			continue
+		}
 
-		pl := sectorPolyline{
-			pts:  make([]rl.Vector3, len(pts)),
+		strip := sectorBorderStrip{
+			secA: ch.pair.a,
+			secB: ch.pair.b,
 			minX: math.Inf(1),
 			minY: math.Inf(1),
 			maxX: math.Inf(-1),
 			maxY: math.Inf(-1),
 		}
-		for i, p := range pts {
-			if p.X < pl.minX {
-				pl.minX = p.X
+		for _, p := range pts {
+			if p.X < strip.minX {
+				strip.minX = p.X
 			}
-			if p.X > pl.maxX {
-				pl.maxX = p.X
+			if p.X > strip.maxX {
+				strip.maxX = p.X
 			}
-			if p.Y < pl.minY {
-				pl.minY = p.Y
+			if p.Y < strip.minY {
+				strip.minY = p.Y
 			}
-			if p.Y > pl.maxY {
-				pl.maxY = p.Y
+			if p.Y > strip.maxY {
+				strip.maxY = p.Y
 			}
-			h := math.Max(ter.HeightAt(p.X, p.Y), ter.WaterLevel) + 0.20
-			pl.pts[i] = rl.NewVector3(float32(p.X), float32(h), float32(p.Y))
 		}
-		out = append(out, pl)
+
+		var evenMB, oddMB MeshBuilder
+		sampleVert := func(p vec.Vec2) vec.Vec3 {
+			y := math.Max(ter.HeightAt(p.X, p.Y), ter.WaterLevel) + liftY
+			return vec.V3(p.X, y, p.Y)
+		}
+
+		// Compute smooth mitered perpendicular normals along the polyline
+		norms := make([]vec.Vec2, len(pts))
+		for i := range pts {
+			var dir vec.Vec2
+			if i == 0 {
+				dir = pts[1].Sub(pts[0])
+			} else if i == len(pts)-1 {
+				dir = pts[i].Sub(pts[i-1])
+			} else {
+				d0 := pts[i].Sub(pts[i-1])
+				d1 := pts[i+1].Sub(pts[i])
+				if d0.LenSq() > 1e-8 {
+					d0 = d0.Norm()
+				}
+				if d1.LenSq() > 1e-8 {
+					d1 = d1.Norm()
+				}
+				dir = d0.Add(d1)
+			}
+			if dir.LenSq() < 1e-8 {
+				norms[i] = vec.V2(0, 1)
+			} else {
+				norms[i] = dir.Norm().Perp()
+			}
+		}
+
+		// Walk segments and split cleanly at exact stripeLen boundaries for razor-sharp alternating bands
+		cumDist := 0.0
+		for i := 0; i+1 < len(pts); i++ {
+			a, b := pts[i], pts[i+1]
+			na, nb := norms[i], norms[i+1]
+			segLen := a.Dist(b)
+			if segLen < 1e-4 {
+				continue
+			}
+
+			pos := 0.0
+			for pos < segLen-1e-5 {
+				bandIdx := int(math.Floor((cumDist + pos) / stripeLen))
+				nextBoundary := float64(bandIdx+1)*stripeLen - cumDist
+				endPos := math.Min(segLen, nextBoundary)
+				if endPos <= pos+1e-5 {
+					endPos = math.Min(segLen, pos+0.01)
+				}
+
+				t0 := pos / segLen
+				t1 := endPos / segLen
+				p0 := a.Lerp(b, t0)
+				p1 := a.Lerp(b, t1)
+				n0 := na.Lerp(nb, t0)
+				if n0.LenSq() > 1e-8 {
+					n0 = n0.Norm()
+				}
+				n1 := na.Lerp(nb, t1)
+				if n1.LenSq() > 1e-8 {
+					n1 = n1.Norm()
+				}
+
+				l0 := sampleVert(p0.Sub(n0.Scale(halfWidth)))
+				r0 := sampleVert(p0.Add(n0.Scale(halfWidth)))
+				r1 := sampleVert(p1.Add(n1.Scale(halfWidth)))
+				l1 := sampleVert(p1.Sub(n1.Scale(halfWidth)))
+
+				// Winding (l0, r0, r1, l1) faces +Y up toward the top-down camera
+				if bandIdx%2 == 0 {
+					evenMB.AddQuad(l0, r0, r1, l1, rl.White)
+				} else {
+					oddMB.AddQuad(l0, r0, r1, l1, rl.White)
+				}
+				pos = endPos
+			}
+			cumDist += segLen
+		}
+
+		strip.evenMesh = evenMB.Upload()
+		strip.oddMesh = oddMB.Upload()
+		out = append(out, strip)
 	}
 	return out
+}
+
+func borderStripeColors(ownerA, ownerB int) (col0, col1 rl.Color) {
+	// Normalize so owned team is checked symmetrically
+	if ownerA > ownerB {
+		ownerA, ownerB = ownerB, ownerA
+	}
+	// Soft translucent border-post stripes so tactical boundaries read clearly without overpowering terrain
+	blue := rl.NewColor(56, 138, 224, 126)
+	red := rl.NewColor(214, 72, 68, 126)
+	white := rl.NewColor(214, 220, 226, 104)
+
+	switch {
+	case ownerA == 0 && ownerB == 1:
+		// Contested rival frontline: translucent alternating Blue / Red border-post stripes
+		return rl.NewColor(56, 138, 224, 142), rl.NewColor(214, 72, 68, 142)
+	case ownerA == -1 && ownerB == 0:
+		// Blue outer border against neutral
+		return blue, white
+	case ownerA == -1 && ownerB == 1:
+		// Red outer border against neutral
+		return red, white
+	case ownerA == 0 && ownerB == 0:
+		// Internal Blue-Blue border: extra subtle
+		return rl.NewColor(56, 138, 224, 88), rl.NewColor(208, 214, 220, 72)
+	case ownerA == 1 && ownerB == 1:
+		// Internal Red-Red border: extra subtle
+		return rl.NewColor(214, 72, 68, 88), rl.NewColor(208, 214, 220, 72)
+	default:
+		// Neutral-Neutral border: gentle muted slate / off-white dashes
+		return rl.NewColor(76, 84, 92, 92), rl.NewColor(192, 198, 204, 82)
+	}
+}
+
+func drawSectorBorders(strips []sectorBorderStrip, mat rl.Material, view sim.View, minX, minY, maxX, maxY float64) {
+	ident := rl.MatrixIdentity()
+	for i := range strips {
+		s := &strips[i]
+		if s.maxX < minX || s.minX > maxX || s.maxY < minY || s.minY > maxY {
+			continue
+		}
+		c0, c1 := borderStripeColors(view.SectorOwner(s.secA), view.SectorOwner(s.secB))
+		if s.evenMesh.VertexCount > 0 {
+			mat.GetMap(rl.MapDiffuse).Color = c0
+			rl.DrawMesh(s.evenMesh, mat, ident)
+		}
+		if s.oddMesh.VertexCount > 0 {
+			mat.GetMap(rl.MapDiffuse).Color = c1
+			rl.DrawMesh(s.oddMesh, mat, ident)
+		}
+	}
 }
 
 func smoothPolyline(pts []vec.Vec2, closed bool, iters int, alpha float64) []vec.Vec2 {
@@ -192,7 +363,6 @@ func smoothPolyline(pts []vec.Vec2, closed bool, iters int, alpha float64) []vec
 	for it := 0; it < iters; it++ {
 		copy(next, cur)
 		if closed {
-			// Last point duplicates first point in closed chains
 			m := n - 1
 			for i := 0; i < m; i++ {
 				prev := cur[(i+m-1)%m]
@@ -266,17 +436,4 @@ func resamplePolyline(pts []vec.Vec2, maxStep float64) []vec.Vec2 {
 		}
 	}
 	return out
-}
-
-func drawSectorBorders(lines []sectorPolyline, minX, minY, maxX, maxY float64) {
-	col := rl.NewColor(246, 242, 206, 175)
-	for i := range lines {
-		pl := &lines[i]
-		if pl.maxX < minX || pl.minX > maxX || pl.maxY < minY || pl.minY > maxY {
-			continue
-		}
-		for j := 0; j+1 < len(pl.pts); j++ {
-			rl.DrawLine3D(pl.pts[j], pl.pts[j+1], col)
-		}
-	}
 }

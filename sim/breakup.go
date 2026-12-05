@@ -304,7 +304,7 @@ func (w *World) breakApart(unitID uint32, cause BreakCause) {
 	right := fwd.Perp()
 	scaleR := uDef.Radius / 1.5 // 1.0 for light, 1.33 for med, 2.0 for heavy
 
-	if u.PartKind.IsRockPart() || u.PartKind == PartBuilding {
+	if u.PartKind.IsRockPart() || u.PartKind == PartBuilding || u.Kind == EntityStructure {
 		w.breakApartRock(u, cause, baseVel, baseVZ, parentPos, parentRadius, hasBlastPos, blastPos, hitPow)
 		return
 	}

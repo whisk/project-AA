@@ -157,6 +157,7 @@ func (s *selectionState) handleInput(
 	playerTeam int,
 	dt float64,
 	escConsumed bool,
+	uiBlocked bool,
 ) {
 	if s.ping.timer > 0 {
 		s.ping.timer -= dt
@@ -253,7 +254,7 @@ func (s *selectionState) handleInput(
 	}
 
 	// 4. Armed Attack-Move or Attack-Ground left-click
-	if s.attackMoveArmed || s.attackGroundArmed {
+	if !uiBlocked && (s.attackMoveArmed || s.attackGroundArmed) {
 		if act.OrderClick {
 			s.attackMoveArmed = false
 			s.attackGroundArmed = false
@@ -283,7 +284,7 @@ func (s *selectionState) handleInput(
 	}
 
 	// 5. Left-click / instant box-drag selection (trackpad-friendly)
-	if act.SelectClick {
+	if !uiBlocked && act.SelectClick {
 		s.boxDragging = true
 		s.boxStart = rl.NewVector2(act.ClickStartX, act.ClickStartY)
 		s.boxCur = rl.NewVector2(act.MouseScreenX, act.MouseScreenY)
@@ -312,9 +313,19 @@ func (s *selectionState) handleInput(
 		}
 	}
 
-	// 6. Right-click order (Move on ground, Attack on enemy unit)
-	if act.OrderClick && hoverOK && len(s.selected) > 0 {
+	// 6. Right-click order (Set Rally for factories, Move on ground, Attack on enemy unit)
+	if !uiBlocked && act.OrderClick && hoverOK && len(s.selected) > 0 {
 		selIDs := s.selectedIDs()
+		if selectedOnlyFactories(snaps, s.selected) {
+			world.Enqueue(sim.Command{
+				Kind:    sim.CmdSetRally,
+				Player:  -1,
+				UnitIDs: selIDs,
+				Target:  hoverPos.XY(),
+			})
+			s.setPing(hoverPos, rl.NewColor(84, 224, 248, 255))
+			return
+		}
 		selTeam := primarySelectionTeam(snaps, s.selected)
 		picked := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, act.MouseScreenX, act.MouseScreenY)
 		if picked != nil && picked.Team >= 0 && selTeam >= 0 && picked.Team != selTeam {
@@ -356,6 +367,7 @@ func (s *selectionState) boxHitLists(
 	minY := float32(math.Min(float64(s.boxStart.Y), float64(s.boxCur.Y)))
 	maxY := float32(math.Max(float64(s.boxStart.Y), float64(s.boxCur.Y)))
 
+	var friendlyVehicles []uint32
 	for i := range snaps {
 		u := &snaps[i]
 		if !u.Kind.IsSelectable() {
@@ -366,8 +378,14 @@ func (s *selectionState) boxHitLists(
 			anyTeam = append(anyTeam, u.ID)
 			if u.Team == playerTeam {
 				friendly = append(friendly, u.ID)
+				if u.Kind.IsVehicle() {
+					friendlyVehicles = append(friendlyVehicles, u.ID)
+				}
 			}
 		}
+	}
+	if len(friendlyVehicles) > 0 {
+		friendly = friendlyVehicles
 	}
 	return friendly, anyTeam
 }
@@ -522,6 +540,21 @@ func primarySelectionTeam(snaps []sim.UnitSnapshot, sel map[uint32]bool) int {
 		}
 	}
 	return -1
+}
+
+func selectedOnlyFactories(snaps []sim.UnitSnapshot, sel map[uint32]bool) bool {
+	found := false
+	for i := range snaps {
+		u := &snaps[i]
+		if !sel[u.ID] {
+			continue
+		}
+		found = true
+		if u.Kind != sim.EntityStructure || !u.IsFactory {
+			return false
+		}
+	}
+	return found
 }
 
 func groupCentroid(snaps []sim.UnitSnapshot, ids []uint32) (vec.Vec2, bool) {
@@ -730,10 +763,24 @@ func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, gd *data.GameData,
 		drawWeaponRange2D(ter, gd, sole, alpha, cam, rlCam)
 	}
 
-	// Pass 1: Subtle semi-translucent dashed path & queued order traces starting at each unit's outer bracket border
+	// Pass 1: Subtle semi-translucent dashed path, queued order traces & factory rally lines
 	for i := range snaps {
 		u := &snaps[i]
 		if !s.selected[u.ID] {
+			continue
+		}
+		if u.Kind == sim.EntityStructure && u.IsFactory && u.HasRally {
+			pos := u.Pos
+			rect := unitScreenRect(u, alpha, rlCam, cam, 12.0)
+			centerPt := project(pos.X, pos.Y, math.Max(u.Z, ter.WaterLevel)+0.45)
+			ry := math.Max(ter.HeightAt(u.RallyPos.X, u.RallyPos.Y), ter.WaterLevel) + 0.35
+			rallyPt := project(u.RallyPos.X, u.RallyPos.Y, ry)
+			trimmed := clipPolylineStartToRect([]rl.Vector2{centerPt, rallyPt}, rect, 2.0)
+			if len(trimmed) >= 2 {
+				rallyCol := rl.NewColor(84, 224, 248, 175)
+				drawDashedPolyline2D(trimmed, 1.4, 7.0, 5.0, rallyCol)
+				drawDiamondMarker2D(trimmed[len(trimmed)-1], 4.2, rallyCol)
+			}
 			continue
 		}
 		if u.Order.Kind == sim.OrderNone || u.Order.Kind == sim.OrderHoldPosition {

@@ -148,3 +148,46 @@ func BasisMatrix(origin, fwd, up, right vec.Vec3) rl.Matrix {
 		M3: 0, M7: 0, M11: 0, M15: 1,
 	}
 }
+
+// BuildingShearFactor returns the ground-locked northward shear k = -dz/dy so buildings keep
+// crisp, readable facades across the 60..80 deg camera pitch range:
+//   - 60 deg camera -> 60 deg apparent building pitch (k = 0.000)
+//   - 70 deg camera -> 65 deg apparent building pitch (k = 0.086)
+//   - 80 deg camera -> 70 deg apparent building pitch (k = 0.171)
+func BuildingShearFactor(pitchDeg float64) float64 {
+	if pitchDeg <= 60.0 {
+		return 0
+	}
+	effDeg := 60.0 + 0.5*(pitchDeg-60.0)
+	pRad := vec.Clamp(pitchDeg, 60.0, 89.0) * math.Pi / 180.0
+	eRad := effDeg * math.Pi / 180.0
+	sinP := math.Sin(pRad)
+	if sinP < 0.2 {
+		return 0
+	}
+	return math.Max(0, (math.Cos(eRad)-math.Cos(pRad))/sinP)
+}
+
+// FlagShearFactor returns a slightly stronger northward shear for non-physical capture flags so
+// the flagpole and waving banner read clearly across the entire 60..80 deg range:
+//   - 60 deg camera -> 55 deg apparent flag pitch
+//   - 70 deg camera -> 60 deg apparent flag pitch
+//   - 80 deg camera -> 65 deg apparent flag pitch
+func FlagShearFactor(pitchDeg float64) float64 {
+	effDeg := 55.0 + 0.5*(vec.Clamp(pitchDeg, 60.0, 80.0)-60.0)
+	pRad := vec.Clamp(pitchDeg, 55.0, 89.0) * math.Pi / 180.0
+	eRad := effDeg * math.Pi / 180.0
+	sinP := math.Sin(pRad)
+	if sinP < 0.2 {
+		return 0
+	}
+	return math.Max(0, (math.Cos(eRad)-math.Cos(pRad))/sinP)
+}
+
+// NorthShearMatrix returns a ground-locked shear matrix (z' = z - k*y) that leans vertical
+// building/flag geometry northward (-Z) while keeping ground-level y=0 pads 100% flush on terrain.
+func NorthShearMatrix(k float64) rl.Matrix {
+	m := rl.MatrixIdentity()
+	m.M6 = float32(-k)
+	return m
+}

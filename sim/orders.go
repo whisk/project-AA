@@ -45,7 +45,7 @@ func (w *World) collectStaticObstacleFootprints() []terrain.ObstacleFootprint {
 	var out []terrain.ObstacleFootprint
 	for _, id := range w.order {
 		u := w.units[id]
-		if !u.Static || !u.Kind.IsObstacle() {
+		if !u.Static || (!u.Kind.IsObstacle() && u.Kind != EntityStructure) {
 			continue
 		}
 		// Match original map polygon if this static outcrop came from ter.Meta.Obstacles
@@ -1057,7 +1057,7 @@ func (w *World) retreatFromCloseEnemy(u *Unit, minRange float64) bool {
 			continue
 		}
 		o := w.units[oid]
-		if !o.Kind.IsAlive() || o.HP <= 0 || o.Team < 0 || o.Team == u.Team {
+		if !o.Kind.IsAlive() || o.HP <= 0 || o.Indestructible || o.Team < 0 || o.Team == u.Team {
 			continue
 		}
 		if dSq := u.Pos.DistSq(o.Pos); dSq < bestDistSq {
@@ -1309,13 +1309,13 @@ func (w *World) SpawnStarterSquads() {
 			side  float64
 		}
 		layout := []spec{
-			{"heavy_tank", 17.5, 0.0},
-			{"medium_tank", 14.5, -8.0},
-			{"medium_tank", 14.5, +8.0},
-			{"light_tank", 10.5, -10.0},
-			{"light_tank", 10.5, 0.0},
-			{"light_tank", 10.5, +10.0},
-			{"artillery", 5.5, 0.0},
+			{"heavy_tank", 27.0, 0.0},
+			{"medium_tank", 22.0, -7.5},
+			{"medium_tank", 22.0, +7.5},
+			{"light_tank", 17.0, -11.0},
+			{"light_tank", 17.5, 0.0},
+			{"light_tank", 17.0, +11.0},
+			{"artillery", 11.5, 0.0},
 		}
 		for _, s := range layout {
 			p := anchor.Add(dir.Scale(s.along)).Add(perp.Scale(s.side))
