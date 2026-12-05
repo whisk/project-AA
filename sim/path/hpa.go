@@ -3,6 +3,7 @@ package path
 import (
 	"math"
 	"sort"
+	"sync"
 
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim/terrain"
@@ -50,11 +51,34 @@ type HPAStar struct {
 }
 
 // NewHPAStar creates a hierarchical pathfinder backed by ng.
-// Cluster portal graphs per size class are built on demand (or prebuilt on first use).
+// Cluster portal graphs per size class are built on demand or eagerly via Prebuild.
 func NewHPAStar(ng *terrain.NavGrid) *HPAStar {
 	return &HPAStar{
 		ng: ng,
 	}
+}
+
+// Prebuild eagerly constructs the HPA* cluster graphs for all size classes in parallel
+// during world initialization (for maps larger than 64x64 nav cells), eliminating lazy
+// ~300 ms mid-match freezes on the first long-distance order of each unit class.
+// Deterministic: each class builds its own independent classGraph with its own local scratch.
+func (h *HPAStar) Prebuild() {
+	if h == nil || h.ng == nil || (h.ng.Cols <= 64 && h.ng.Rows <= 64) {
+		return
+	}
+	var wg sync.WaitGroup
+	for ci := 0; ci < numClasses; ci++ {
+		if h.graphs[ci].built {
+			continue
+		}
+		wg.Add(1)
+		go func(classIdx int) {
+			defer wg.Done()
+			var localScratch astarScratch
+			h.buildGraphWithScratch(classIdx, &localScratch)
+		}(ci)
+	}
+	wg.Wait()
 }
 
 // Enqueue schedules a deterministic path request, replacing any already-queued request for req.ID.
@@ -138,13 +162,14 @@ func (h *HPAStar) StepBudget(maxNodes int) []Result {
 		copy(h.queue, h.queue[1:])
 		h.queue = h.queue[:len(h.queue)-1]
 
-		wps, ok, expanded := h.findPath(req.Class, req.Start, req.Goal)
+		wps, ok, expanded, fallback := h.findPath(req.Class, req.Start, req.Goal)
 		used += expanded
 		results = append(results, Result{
 			ID:        req.ID,
 			Waypoints: wps,
 			Reachable: ok,
 			Expanded:  expanded,
+			Fallback:  fallback,
 		})
 	}
 	return results
@@ -152,32 +177,32 @@ func (h *HPAStar) StepBudget(maxNodes int) []Result {
 
 // FindPathImmediate computes a smoothed path immediately without going through the FIFO queue.
 func (h *HPAStar) FindPathImmediate(class data.SizeClass, start, goal vec.Vec2) ([]vec.Vec2, bool) {
-	wps, ok, _ := h.findPath(class, start, goal)
+	wps, ok, _, _ := h.findPath(class, start, goal)
 	return wps, ok
 }
 
-func (h *HPAStar) findPath(class data.SizeClass, start, goal vec.Vec2) ([]vec.Vec2, bool, int) {
+func (h *HPAStar) findPath(class data.SizeClass, start, goal vec.Vec2) ([]vec.Vec2, bool, int, bool) {
 	ci := terrain.ClassIndex(class)
 	ng := h.ng
 
 	sx, sy, okS := ng.NearestPassable(ci, start, 18)
 	if !okS {
-		return nil, false, 1
+		return nil, false, 1, false
 	}
 	startComp := ng.ComponentAt(ci, sx, sy)
 	gx, gy, okG := ng.NearestInComponent(ci, goal, startComp, 40)
 	if !okG {
-		return nil, false, 1
+		return nil, false, 1, false
 	}
 	if sx == gx && sy == gy {
-		return []vec.Vec2{ng.CellCenter(gx, gy)}, true, 1
+		return []vec.Vec2{ng.CellCenter(gx, gy)}, true, 1, false
 	}
 
 	// Fast line-of-sight check: if completely clear, return straight 2-point path in O(dist)
 	startPt := ng.CellCenter(sx, sy)
 	goalPt := ng.CellCenter(gx, gy)
 	if ng.HasLineOfSight(ci, startPt, goalPt) {
-		return []vec.Vec2{goalPt}, true, 1
+		return []vec.Vec2{goalPt}, true, 1, false
 	}
 
 	// Short / medium local queries: direct bounded A* on the 2-unit grid is exact and ultra-fast
@@ -198,24 +223,24 @@ func (h *HPAStar) findPath(class data.SizeClass, start, goal vec.Vec2) ([]vec.Ve
 			cells = cells2
 		}
 		if !ok {
-			return nil, false, exp
+			return nil, false, exp, false
 		}
-		return cellsToSmoothedWaypoints(ng, ci, cells, goalPt), true, exp
+		return cellsToSmoothedWaypoints(ng, ci, cells, goalPt), true, exp, false
 	}
 
 	// Long-distance cross-map queries (up to 2048x2048): HPA* cluster-portal search + corridor refinement
 	h.ensureGraph(ci)
 	wps, ok, exp := h.findPathHPA(ci, sx, sy, gx, gy, goalPt)
 	if ok {
-		return wps, true, exp
+		return wps, true, exp, false
 	}
 
 	// Fallback to full-grid A* if abstract portals ever fail on a narrow dynamic detour
 	cells, _, exp2, ok2 := astarGrid(ng, &h.scratch, ci, sx, sy, gx, gy, 0, 0, ng.Cols-1, ng.Rows-1, 20000, true)
 	if !ok2 {
-		return nil, false, exp + exp2
+		return nil, false, exp + exp2, true
 	}
-	return cellsToSmoothedWaypoints(ng, ci, cells, goalPt), true, exp + exp2
+	return cellsToSmoothedWaypoints(ng, ci, cells, goalPt), true, exp + exp2, true
 }
 
 func (h *HPAStar) ensureGraph(ci int) {
@@ -226,6 +251,11 @@ func (h *HPAStar) ensureGraph(ci int) {
 		}
 		return
 	}
+	h.buildGraphWithScratch(ci, &h.scratch)
+}
+
+func (h *HPAStar) buildGraphWithScratch(ci int, scratch *astarScratch) {
+	g := &h.graphs[ci]
 	ng := h.ng
 	cCols := (ng.Cols + clusterCells - 1) / clusterCells
 	cRows := (ng.Rows + clusterCells - 1) / clusterCells
@@ -328,7 +358,7 @@ func (h *HPAStar) ensureGraph(ci int) {
 					if !ng.SameComponent(ci, pA.cellX, pA.cellY, pB.cellX, pB.cellY) {
 						continue
 					}
-					_, cost, _, ok := astarGrid(ng, &h.scratch, ci,
+					_, cost, _, ok := astarGrid(ng, scratch, ci,
 						pA.cellX, pA.cellY, pB.cellX, pB.cellY,
 						minX, minY, maxX, maxY, 0, true)
 					if ok {

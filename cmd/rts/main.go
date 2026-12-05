@@ -4,9 +4,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/whisk/project-aa/ai"
@@ -20,15 +23,20 @@ import (
 	"github.com/whisk/project-aa/sim/phys/box2d"
 	"github.com/whisk/project-aa/sim/phys/chipmunk"
 	"github.com/whisk/project-aa/sim/terrain"
+	"github.com/whisk/project-aa/telemetry"
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() (exitCode int) {
 	mapFlag := flag.String("map", "phase1_huge", "built-in map name (phase1_huge, phase1_main, phase1_tiny) or path to map package dir / sketch .txt")
 	seedFlag := flag.Int64("seed", 42, "seed (used for simulation and raw sketches)")
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
 	screenshotFlag := flag.String("screenshot", "", "render one frame to PNG and exit")
-	ticksFlag := flag.Int("ticks", 0, "simulation ticks to step before taking -screenshot")
+	ticksFlag := flag.Int("ticks", 0, "simulation ticks to step before taking -screenshot or stopping -headless")
 	cameraFlag := flag.String("camera", "", "optional camera override x,y,zoom")
 	widthFlag := flag.Int("width", 1280, "window/screenshot width")
 	heightFlag := flag.Int("height", 720, "window/screenshot height")
@@ -41,37 +49,60 @@ func main() {
 	noAIFlag := flag.Bool("no-ai", false, "disable the default Red Basic AI opponent in match mode")
 	aiMasteryFlag := flag.String("ai-mastery", "", "AI mastery level: novice | standard | veteran (default: novice vs human, veteran for -ai-vs-ai)")
 	aiAggressionFlag := flag.String("ai-aggression", "", "AI aggression level: coward | calm | aggressive (default: calm vs human, aggressive for -ai-vs-ai)")
+	logDirFlag := flag.String("log-dir", ".rts-logs", "directory for session telemetry dumps (latest.json & F9 snapshots)")
+	noLogFlag := flag.Bool("no-log", false, "disable default telemetry/debug log dumping")
+	replayFlag := flag.String("replay", "", "replay a saved telemetry dump (.rts-logs/latest.json or snapshot-*.json)")
+	statsIntervalFlag := flag.Int("stats-interval", 0, "in -headless mode, print periodic match stats every N ticks (e.g. 1800 = 60s)")
 	flag.Parse()
+
+	var replayDump *telemetry.SessionDump
+	if *replayFlag != "" {
+		d, err := telemetry.LoadDump(*replayFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load -replay: %v\n", err)
+			return 2
+		}
+		replayDump = d
+		if replayDump.Meta.MapName != "" {
+			*mapFlag = replayDump.Meta.MapName
+		}
+		*seedFlag = replayDump.Meta.Seed
+		if replayDump.Meta.PhysBackend != "" && replayDump.Meta.PhysBackend != "none" {
+			*physFlag = replayDump.Meta.PhysBackend
+		}
+	}
 
 	gd, err := data.LoadEmbedded()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load data: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	factory, err := parsePhysBackend(*physFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(2)
+		return 2
 	}
 
-	isSandbox := *sandboxFlag || *sceneFlag != ""
+	isSandbox := (*sandboxFlag || *sceneFlag != "") && replayDump == nil
 
 	var view sim.View
 	var world *sim.World
 	var resetFn func() (*sim.World, error)
 	var title string
+	var mapName string
 	var defaultCam sim.SandboxCamHint
 	var hasDefaultCam bool
 
-	if *sceneFlag != "" {
+	if *sceneFlag != "" && replayDump == nil {
 		w, hint, err := sim.BuildSandboxScene(*sceneFlag, *seedFlag, gd, factory)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sandbox scene %q: %v\n", *sceneFlag, err)
-			os.Exit(1)
+			return 1
 		}
 		world = w
 		view = w
+		mapName = "scene:" + *sceneFlag
 		defaultCam = hint
 		hasDefaultCam = true
 		title = fmt.Sprintf("rts-demo — sandbox:%s (%s)", *sceneFlag, w.BackendName())
@@ -85,10 +116,11 @@ func main() {
 		pkg, err := loadMap(*mapFlag, *seedFlag, gd)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "load map %q: %v\n", *mapFlag, err)
-			os.Exit(1)
+			return 1
 		}
 		ter := terrain.New(pkg, gd)
-		if *staticFlag && !isSandbox {
+		mapName = pkg.Meta.Name
+		if *staticFlag && !isSandbox && replayDump == nil {
 			view = sim.NewStaticView(ter, gd)
 			title = fmt.Sprintf("rts-demo — %s (%dx%d)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height)
 		} else if isSandbox {
@@ -123,16 +155,28 @@ func main() {
 	}()
 
 	var aiPlayers []ai.Player
-	if world != nil && !isSandbox && !*staticFlag {
+	var aiProfileNames []string
+	modeLabel := "match"
+	if replayDump != nil {
+		modeLabel = "replay"
+		aiPlayers = buildReplayPlayers(replayDump.Commands)
+		aiProfileNames = []string{"replay"}
+		title += " [REPLAY]"
+	} else if isSandbox {
+		modeLabel = "sandbox"
+	} else if *staticFlag {
+		modeLabel = "static"
+	} else if world != nil {
 		profile := basic.DefaultMatchProfile
 		if *aiVsAIFlag {
 			profile = basic.DefaultAIvsAIProfile
+			modeLabel = "ai-vs-ai"
 		}
 		if *aiMasteryFlag != "" {
 			m, err := basic.ParseMastery(*aiMasteryFlag)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "invalid -ai-mastery: %v\n", err)
-				os.Exit(2)
+				return 2
 			}
 			profile.Mastery = m
 		}
@@ -140,36 +184,96 @@ func main() {
 			ag, err := basic.ParseAggression(*aiAggressionFlag)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "invalid -ai-aggression: %v\n", err)
-				os.Exit(2)
+				return 2
 			}
 			profile.Aggression = ag
 		}
 
 		if *aiVsAIFlag {
-			aiPlayers = []ai.Player{
-				basic.NewWithProfile(0, *seedFlag, profile),
-				basic.NewWithProfile(1, *seedFlag, profile),
-			}
+			p0 := basic.NewWithProfile(0, *seedFlag, profile)
+			p1 := basic.NewWithProfile(1, *seedFlag, profile)
+			aiPlayers = []ai.Player{p0, p1}
+			aiProfileNames = []string{"P0:" + p0.Name(), "P1:" + p1.Name()}
 			title += fmt.Sprintf(" [AI vs AI: %s/%s]", profile.Mastery, profile.Aggression)
 		} else if !*noAIFlag {
-			aiPlayers = []ai.Player{
-				basic.NewWithProfile(1, *seedFlag, profile),
-			}
+			p1 := basic.NewWithProfile(1, *seedFlag, profile)
+			aiPlayers = []ai.Player{p1}
+			aiProfileNames = []string{"P1:" + p1.Name()}
 			title += fmt.Sprintf(" [vs AI: %s/%s]", profile.Mastery, profile.Aggression)
 		}
+	}
+	if *headlessFlag && modeLabel != "replay" {
+		modeLabel = "headless:" + modeLabel
+	}
+
+	// Default always-on telemetry session (in-memory ring buffers + periodic atomic disk dumps + exit/signal/panic dump).
+	// Disabled only when -no-log or -screenshot is set.
+	var sess *telemetry.Session
+	if !*noLogFlag && *screenshotFlag == "" && view != nil {
+		ter := view.Terrain()
+		sess = telemetry.NewSession(telemetry.SessionConfig{
+			Enabled:       true,
+			Dir:           *logDirFlag,
+			LatestFile:    "latest.json",
+			FlushInterval: 15 * time.Second,
+			MapName:       mapName,
+			MapWidth:      ter.Width,
+			MapHeight:     ter.Height,
+			Seed:          *seedFlag,
+			Mode:          modeLabel,
+			PhysBackend:   view.BackendName(),
+			AIProfiles:    aiProfileNames,
+		})
+
+		// Dump synchronously on normal exit OR panic (capturing full stack trace!)
+		defer func() {
+			if r := recover(); r != nil {
+				stack := string(debug.Stack())
+				if world != nil {
+					sess.SetFinalState(world)
+				}
+				if p, err := sess.FlushSync(fmt.Sprintf("panic: %v", r), stack); err == nil {
+					fmt.Fprintf(os.Stderr, "[telemetry] panic dump written to %s\n", p)
+				}
+				panic(r)
+			}
+			if world != nil {
+				sess.SetFinalState(world)
+			}
+			_, _ = sess.FlushSync("normal_exit", "")
+		}()
+
+		// Dump synchronously on Ctrl-C / SIGTERM abort
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			sig, ok := <-sigCh
+			if !ok {
+				return
+			}
+			if p, err := sess.FlushSync("signal:"+sig.String(), ""); err == nil {
+				fmt.Fprintf(os.Stderr, "\n[telemetry] abort dump written to %s\n", p)
+			}
+			os.Exit(130)
+		}()
+		defer signal.Stop(sigCh)
 	}
 
 	if *headlessFlag {
 		if world == nil {
 			fmt.Fprintln(os.Stderr, "-headless requires a simulation world (cannot be combined with -static)")
-			os.Exit(2)
+			return 2
 		}
 		maxTicks := *ticksFlag
 		if maxTicks <= 0 {
-			maxTicks = 54000
+			if replayDump != nil && replayDump.Meta.FinalTick > 0 {
+				maxTicks = int(replayDump.Meta.FinalTick)
+			} else {
+				maxTicks = 54000
+			}
 		}
-		runHeadless(world, aiPlayers, maxTicks)
-		return
+		runHeadless(world, aiPlayers, sess, maxTicks, *statsIntervalFlag, replayDump)
+		return 0
 	}
 
 	var onBeforeStep func(w *sim.World) float64
@@ -192,6 +296,7 @@ func main() {
 		}
 	}
 
+	spectator := *aiVsAIFlag || replayDump != nil
 	cfg := client.AppConfig{
 		Title:           title,
 		Width:           int32(*widthFlag),
@@ -202,12 +307,13 @@ func main() {
 		ScreenshotTicks: *ticksFlag,
 		World:           world,
 		Sandbox:         isSandbox,
-		Spectator:       *aiVsAIFlag,
-		StartPaused:     world != nil && !isSandbox && !*aiVsAIFlag && !*staticFlag && *screenshotFlag == "",
+		Spectator:       spectator,
+		StartPaused:     world != nil && !isSandbox && !spectator && !*staticFlag && *screenshotFlag == "",
 		SceneName:       *sceneFlag,
 		ResetWorld:      resetFn,
 		OnBeforeStep:    onBeforeStep,
 		OnReset:         onReset,
+		Telemetry:       sess,
 	}
 
 	if hasDefaultCam {
@@ -218,7 +324,7 @@ func main() {
 		x, y, z, err := parseCamera(*cameraFlag)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid -camera %q: %v\n", *cameraFlag, err)
-			os.Exit(2)
+			return 2
 		}
 		cfg.HasCamOverride = true
 		cfg.CamX, cfg.CamY, cfg.CamZoom = x, y, z
@@ -226,14 +332,39 @@ func main() {
 
 	if err := client.Run(view, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "run client: %v\n", err)
-		os.Exit(1)
+		return 1
+	}
+	return 0
+}
+
+func buildReplayPlayers(cmds []sim.Command) []ai.Player {
+	var p0, p1 []sim.Command
+	for _, c := range cmds {
+		if c.Player == 1 {
+			p1 = append(p1, c)
+		} else {
+			p0 = append(p0, c)
+		}
+	}
+	return []ai.Player{
+		ai.NewScriptPlayer("replay-blue", 0, p0),
+		ai.NewScriptPlayer("replay-red", 1, p1),
 	}
 }
 
-func runHeadless(world *sim.World, aiPlayers []ai.Player, maxTicks int) {
+func runHeadless(
+	world *sim.World,
+	aiPlayers []ai.Player,
+	sess *telemetry.Session,
+	maxTicks int,
+	statsInterval int,
+	replayDump *telemetry.SessionDump,
+) {
 	var totalSimNS, totalAINS int64
 	ticksRun := 0
-	for t := 0; t < maxTicks && world.Winner() < 0; t++ {
+	stopOnWinner := replayDump == nil
+	for t := 0; t < maxTicks && (!stopOnWinner || world.Winner() < 0); t++ {
+		var aiMS float64
 		if len(aiPlayers) > 0 {
 			tAI := time.Now()
 			for _, p := range aiPlayers {
@@ -241,12 +372,37 @@ func runHeadless(world *sim.World, aiPlayers []ai.Player, maxTicks int) {
 					world.Enqueue(cmd)
 				}
 			}
-			totalAINS += time.Since(tAI).Nanoseconds()
+			aiNS := time.Since(tAI).Nanoseconds()
+			totalAINS += aiNS
+			aiMS = float64(aiNS) / 1e6
 		}
 		tSim := time.Now()
 		world.Step()
 		totalSimNS += time.Since(tSim).Nanoseconds()
 		ticksRun++
+
+		if sess != nil {
+			sess.RecordSimTick(world, aiMS)
+		}
+		if statsInterval > 0 && ticksRun%statsInterval == 0 {
+			tickRate := world.GameData().Physics.TickRate
+			if tickRate <= 0 {
+				tickRate = 30
+			}
+			sec := int(world.Tick()) / tickRate
+			ec0 := world.PlayerEconomy(0)
+			ec1 := world.PlayerEconomy(1)
+			living, wrecks := world.UnitCount()
+			if sess != nil {
+				sum := sess.LiveSummary()
+				fmt.Printf("  [t=%6d %02d:%02d] sec=%d:%d units=%d wrecks=%d sim_avg=%.2fms p95=%.2fms max=%.1fms(%s) anom=%d\n",
+					world.Tick(), sec/60, sec%60, ec0.SectorsOwned, ec1.SectorsOwned, living, wrecks,
+					sum.SimAvgMS, sum.SimP95MS, sum.SimMaxMS, sum.SimMaxCulprit, sum.AnomalyCount)
+			} else {
+				fmt.Printf("  [t=%6d %02d:%02d] sec=%d:%d units=%d wrecks=%d\n",
+					world.Tick(), sec/60, sec%60, ec0.SectorsOwned, ec1.SectorsOwned, living, wrecks)
+			}
+		}
 	}
 
 	winnerStr := "Timeout"
@@ -272,9 +428,22 @@ func runHeadless(world *sim.World, aiPlayers []ai.Player, maxTicks int) {
 		avgAIMS = float64(totalAINS) / float64(ticksRun) / 1e6
 	}
 	living, wrecks := world.UnitCount()
-	fmt.Printf("winner=%s tick=%d time=%02d:%02d sectors=%d:%d units=%d wrecks=%d sim_ms=%.3f ai_ms=%.3f hash=%s\n",
+	finalHash := world.StateHash()
+	extra := ""
+	if sess != nil {
+		sum := sess.LiveSummary()
+		extra = fmt.Sprintf(" p95_ms=%.2f max_ms=%.2f anom=%d", sum.SimP95MS, sum.SimMaxMS, sum.AnomalyCount)
+	}
+	if replayDump != nil && replayDump.Meta.FinalHash != "" && int(world.Tick()) == int(replayDump.Meta.FinalTick) {
+		if finalHash == replayDump.Meta.FinalHash {
+			extra += " replay_hash=MATCH"
+		} else {
+			extra += fmt.Sprintf(" replay_hash=MISMATCH(want=%s)", replayDump.Meta.FinalHash)
+		}
+	}
+	fmt.Printf("winner=%s tick=%d time=%02d:%02d sectors=%d:%d units=%d wrecks=%d sim_ms=%.3f ai_ms=%.3f%s hash=%s\n",
 		winnerStr, world.Tick(), totalSec/60, totalSec%60,
-		ec0.SectorsOwned, ec1.SectorsOwned, living, wrecks, avgSimMS, avgAIMS, world.StateHash())
+		ec0.SectorsOwned, ec1.SectorsOwned, living, wrecks, avgSimMS, avgAIMS, extra, finalHash)
 }
 
 func parsePhysBackend(name string) (phys.Factory, error) {

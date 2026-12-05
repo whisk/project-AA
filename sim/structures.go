@@ -66,6 +66,9 @@ func (w *World) updateMatchWinner() {
 	case !alive[0]:
 		w.winner = 1
 	}
+	if w.winner >= 0 {
+		w.emitEvent(SeverityInfo, "match_end", w.winner, 0, vec.Vec2{}, fmt.Sprintf("match ended winner=%d", w.winner))
+	}
 }
 
 func (w *World) spawnStaticStructure(
@@ -388,7 +391,9 @@ func (w *World) applyStructureCommand(cmd Command) {
 		if player < 0 {
 			player = 0
 		}
-		if ok, _ := w.CanPlaceDefence(player, typeKey, cmd.Target); !ok {
+		if ok, reason := w.CanPlaceDefence(player, typeKey, cmd.Target); !ok {
+			w.emitEvent(SeverityWarn, "defence_rejected", player, 0, cmd.Target,
+				fmt.Sprintf("rejected %s at (%.1f,%.1f): %s", typeKey, cmd.Target.X, cmd.Target.Y, reason))
 			return
 		}
 		uDef := w.gd.Units.Units[typeKey]
@@ -404,6 +409,8 @@ func (w *World) applyStructureCommand(cmd Command) {
 			u.HP = math.Max(1.0, u.MaxHP*startFrac)
 			u.SectorID = w.ter.SectorAt(u.Pos.X, u.Pos.Y)
 			w.onStaticObstacleChanged(u.Pos, u.Radius)
+			w.emitEvent(SeverityInfo, "turret_started", player, id, u.Pos,
+				fmt.Sprintf("%s started in sector %d", typeKey, u.SectorID))
 		}
 	}
 }
@@ -440,6 +447,15 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 		}
 		flips := w.capture.Step(dt, actors)
 		for _, fl := range flips {
+			var fPos vec.Vec2
+			for _, sec := range w.ter.Meta.Sectors {
+				if sec.ID == fl.SectorID {
+					fPos = sec.FlagPos
+					break
+				}
+			}
+			w.emitEvent(SeverityInfo, "sector_flip", fl.NewOwner, 0, fPos,
+				fmt.Sprintf("sector %d flipped %d -> %d", fl.SectorID, fl.OldOwner, fl.NewOwner))
 			// Flip any factory in the captured sector and clear its queue; turrets keep their owner!
 			for _, id := range w.order {
 				u := w.units[id]
@@ -553,6 +569,8 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 			if u.buildSpent >= u.buildCost-1e-6 {
 				u.buildSpent = u.buildCost
 				u.UnderConstruction = false
+				w.emitEvent(SeverityInfo, "turret_complete", u.Team, u.ID, u.Pos,
+					fmt.Sprintf("%s completed in sector %d", u.TypeKey, u.SectorID))
 			}
 			continue
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/whisk/project-aa/client/ui"
 	"github.com/whisk/project-aa/sim"
 	"github.com/whisk/project-aa/sim/terrain"
+	"github.com/whisk/project-aa/telemetry"
 	"github.com/whisk/project-aa/vec"
 )
 
@@ -83,6 +84,7 @@ type AppConfig struct {
 	ResetWorld   func() (*sim.World, error)
 	OnBeforeStep func(w *sim.World) float64 // runs attached AI players and returns AI step ms
 	OnReset      func()                     // resets attached AI players when match restarts
+	Telemetry    *telemetry.Session         // optional in-memory telemetry & crash/periodic dumper
 }
 
 // sceneRenderer bundles the GPU renderers and executes the shared 2-pass directional-shadow
@@ -221,9 +223,14 @@ func Run(view sim.View, cfg AppConfig) error {
 	sel := newSelectionState()
 	var hud hudState
 	uiHoveredLastFrame := false
-	showPerf := cfg.Sandbox || world == nil // compact telemetry bar; toggleable with F5 (default off in clean match HUD)
+	perfMode := 0 // 0 = off, 1 = compact, 2 = detailed subsystem breakdown (cycled with F5)
+	if cfg.Sandbox || world == nil {
+		perfMode = 1
+	}
 	showHelp := false
 	var perf perfStats
+	var toastText string
+	var toastTimer float64
 
 	paused := cfg.StartPaused
 	awaitingMatchStart := cfg.StartPaused
@@ -238,13 +245,32 @@ func Run(view sim.View, cfg AppConfig) error {
 	tickDt := 1.0 / tickRate
 
 	for !rl.WindowShouldClose() {
+		tFrameStart := time.Now()
 		dt := float64(rl.GetFrameTime())
 		if dt > 0.1 {
 			dt = 0.1
 		}
+		if toastTimer > 0 {
+			toastTimer -= dt
+			if toastTimer < 0 {
+				toastTimer = 0
+			}
+		}
 
 		if rl.IsKeyPressed(rl.KeyF5) {
-			showPerf = !showPerf
+			perfMode = (perfMode + 1) % 3
+		}
+		if rl.IsKeyPressed(rl.KeyF9) && cfg.Telemetry != nil {
+			if world != nil {
+				cfg.Telemetry.SetFinalState(world)
+			}
+			if path, err := cfg.Telemetry.SaveNamedSnapshot("manual_f9"); err == nil {
+				toastText = fmt.Sprintf("Saved debug snapshot: %s", path)
+				toastTimer = 3.2
+			} else {
+				toastText = fmt.Sprintf("Snapshot failed: %v", err)
+				toastTimer = 3.2
+			}
 		}
 		if rl.IsKeyPressed(rl.KeySlash) {
 			showHelp = !showHelp
@@ -281,6 +307,9 @@ func Run(view sim.View, cfg AppConfig) error {
 		// Simulation controls (active pause, game speed, selection/orders, sandbox)
 		stepOnce := false
 		didStep := false
+		frameSimMS := 0.0
+		frameAIMS := 0.0
+		frameSimSteps := 0
 		if world != nil {
 			if rl.IsKeyPressed(rl.KeySpace) || rl.IsKeyPressed(rl.KeyP) {
 				paused = !paused
@@ -380,6 +409,12 @@ func Run(view sim.View, cfg AppConfig) error {
 				world.Step()
 				simMS := float64(time.Since(t0).Microseconds()) / 1000.0
 				perf.recordSim(simMS, aiMS)
+				frameSimMS += simMS
+				frameAIMS += aiMS
+				frameSimSteps++
+				if cfg.Telemetry != nil {
+					cfg.Telemetry.RecordSimTick(world, aiMS)
+				}
 			}
 			if stepOnce {
 				stepSimTick()
@@ -411,10 +446,16 @@ func Run(view sim.View, cfg AppConfig) error {
 
 		animTime := rl.GetTime()
 		rl.BeginDrawing()
+		tShad := time.Now()
 		sr.drawShadowPass(view, ter, cam, renderItems, minX, minY, maxX, maxY, cam.OrthoHeight, animTime)
+		shadowMS := float64(time.Since(tShad).Microseconds()) / 1000.0
+
+		t3D := time.Now()
 		sr.drawScene3D(view, cam, renderItems, minX, minY, maxX, maxY, alpha, animTime)
+		scene3DMS := float64(time.Since(t3D).Microseconds()) / 1000.0
 
 		// Always-on-top 2D screen-space tactical overlays: flag captures, turret ghost, range ring, path/rally traces, brackets, pings
+		tOvl := time.Now()
 		drawFlagCaptureOverlays2D(view, ter, cam)
 		if world != nil && !cfg.Sandbox {
 			hud.drawTurretPlacement2D(view, ter, cam, hoverPos, hoverOK, 0)
@@ -432,7 +473,9 @@ func Run(view sim.View, cfg AppConfig) error {
 			drawUnitStatusBars(snaps, alpha, cam, sel, showAllHP)
 		}
 		sel.drawBoxSelect2D()
+		overlayMS := float64(time.Since(tOvl).Microseconds()) / 1000.0
 
+		tUI := time.Now()
 		uiCtx.BeginFrame(1.0)
 		uiCtx.SyncInput(act.MouseScreenX, act.MouseScreenY, act.SelectClick, act.OrderClick, act.LeftDown)
 		showTopBar := world != nil && !cfg.Sandbox
@@ -456,12 +499,20 @@ func Run(view sim.View, cfg AppConfig) error {
 			uiCtx.Badge(ui.R((uiCtx.ScreenW-pw)*0.5, uiCtx.S(14), pw, ph), "PAUSED", rl.NewColor(210, 62, 54, 225), rl.RayWhite)
 		}
 
-		if showPerf {
+		if perfMode > 0 {
 			perfTopY := int32(10)
 			if showTopBar {
 				perfTopY = int32(topOffset) + 8
 			}
-			drawPerfOverlay(view, world, ter, cam, sr.tr, input, hoverPos, hoverOK, cfg, paused, speedLevels[speedIdx], &sandbox, &perf, perfTopY)
+			drawPerfOverlay(view, world, ter, cam, sr.tr, input, hoverPos, hoverOK, cfg, paused, speedLevels[speedIdx], &sandbox, &perf, perfMode, perfTopY)
+		}
+		if toastTimer > 0 && toastText != "" {
+			sz := ui.MeasureTextBold(toastText, 13)
+			tw := sz.X + uiCtx.S(24)
+			th := uiCtx.S(26)
+			r := ui.R((uiCtx.ScreenW-tw)*0.5, uiCtx.ScreenH-th-uiCtx.S(16), tw, th)
+			uiCtx.Panel(r)
+			uiCtx.CenteredBoldLabel(r, toastText, 13, rl.NewColor(126, 236, 168, 255))
 		}
 		if !showTopBar {
 			drawHelpHintBadge(uiCtx, showHelp)
@@ -475,6 +526,10 @@ func Run(view sim.View, cfg AppConfig) error {
 					ter = view.Terrain()
 					sr.rebuildTerrain(view)
 					minimap.Rebuild(view)
+					if cfg.Telemetry != nil {
+						cfg.Telemetry.SetFinalState(world)
+						cfg.Telemetry.ResetForNewMatch(0)
+					}
 					if cfg.OnReset != nil {
 						cfg.OnReset()
 					}
@@ -495,9 +550,30 @@ func Run(view sim.View, cfg AppConfig) error {
 			drawHelpPanel(uiCtx, cfg.Sandbox)
 		}
 		uiHoveredLastFrame = uiCtx.ConsumedMouse
+		uiMS := float64(time.Since(tUI).Microseconds()) / 1000.0
 		rl.EndDrawing()
+
+		if cfg.Telemetry != nil {
+			totalMS := float64(time.Since(tFrameStart).Microseconds()) / 1000.0
+			cfg.Telemetry.RecordFrame(telemetry.FrameProfile{
+				Tick:         view.Tick(),
+				TotalMS:      totalMS,
+				ShadowMS:     shadowMS,
+				Scene3DMS:    scene3DMS,
+				OverlayMS:    overlayMS,
+				UIMS:         uiMS,
+				SimMS:        frameSimMS,
+				AIMS:         frameAIMS,
+				SimSteps:     frameSimSteps,
+				VisibleItems: len(renderItems),
+				OrthoHeight:  cam.OrthoHeight,
+			})
+		}
 	}
 
+	if cfg.Telemetry != nil && world != nil {
+		cfg.Telemetry.SetFinalState(world)
+	}
 	return nil
 }
 
@@ -730,16 +806,22 @@ func drawPerfOverlay(
 	gameSpeed float64,
 	sandbox *sandboxState,
 	perf *perfStats,
+	perfMode int,
 	topY int32,
 ) {
-	boxW := int32(656)
+	detailed := perfMode >= 2 && cfg.Telemetry != nil
+	boxW := int32(680)
 	boxH := int32(76)
 	if world == nil {
 		boxW = 540
 	} else if cfg.Sandbox {
 		boxW = 730
 	}
-	rl.DrawRectangle(10, topY, boxW, boxH, rl.NewColor(12, 16, 22, 196))
+	if detailed {
+		boxW = 740
+		boxH = 140
+	}
+	rl.DrawRectangle(10, topY, boxW, boxH, rl.NewColor(12, 16, 22, 206))
 	rl.DrawRectangleLines(10, topY, boxW, boxH, rl.NewColor(70, 86, 104, 215))
 
 	fps := perf.displayFPS
@@ -767,6 +849,13 @@ func drawPerfOverlay(
 				teamCol = rl.NewColor(255, 130, 120, 255)
 			}
 			ui.DrawMonoText(fmt.Sprintf("[%s]", sandbox.teamLabel()), 662, y1, 13, teamCol)
+		} else if cfg.Telemetry != nil {
+			sum := cfg.Telemetry.LiveSummary()
+			if sum.AnomalyCount > 0 {
+				ui.DrawMonoText(fmt.Sprintf("ANOM:%d", sum.AnomalyCount), 618, y1, 13, rl.NewColor(255, 118, 92, 255))
+			} else {
+				ui.DrawMonoText("F5:More", 618, y1, 13, rl.NewColor(135, 165, 195, 255))
+			}
 		}
 	} else {
 		ui.DrawMonoText(fmt.Sprintf("| Chunks %3d/%-3d (LOD %d)", tr.VisibleChunks, tr.TotalChunks, tr.ActiveLOD), 166, y1, 13, rl.RayWhite)
@@ -794,6 +883,38 @@ func drawPerfOverlay(
 		ui.DrawMonoText(fmt.Sprintf("| %-7s | %-6s | sec %2d", surf, slope, sec), 278, y3, 13, row3Col)
 	} else {
 		ui.DrawMonoText("Pos: outside map", 18, y3, 13, rl.NewColor(140, 160, 175, 255))
+	}
+
+	// Rows 4-6 (Detailed mode): Subsystem breakdown, p95/max spikes, GC, anomalies & F9 dump hint
+	if detailed {
+		sum := cfg.Telemetry.LiveSummary()
+		y4, y5, y6 := topY+72, topY+93, topY+114
+		rl.DrawLine(16, topY+68, 10+boxW-6, topY+68, rl.NewColor(55, 70, 88, 200))
+		ui.DrawMonoText(
+			fmt.Sprintf("Sim avg:%4.2f p95:%4.2f max:%5.1f[%-6s] | path:%4.2f phys:%4.2f comb:%4.2f econ:%4.2f",
+				sum.SimAvgMS, sum.SimP95MS, sum.SimMaxMS, sum.SimMaxCulprit,
+				sum.PathAvgMS, sum.PhysAvgMS, sum.CombatAvgMS, sum.EconAvgMS),
+			18, y4, 12, rl.NewColor(168, 212, 248, 255),
+		)
+		ui.DrawMonoText(
+			fmt.Sprintf("Frm avg:%4.1f p95:%4.1f max:%5.1f[%-6s] | shad:%4.1f 3D:%4.1f ovl:%4.1f ui:%4.1f",
+				sum.FrameAvgMS, sum.FrameP95MS, sum.FrameMaxMS, sum.FrameMaxCulprit,
+				sum.ShadowAvgMS, sum.Scene3DAvgMS, sum.OverlayAvgMS, sum.UIAvgMS),
+			18, y5, 12, rl.NewColor(214, 214, 162, 255),
+		)
+		row6Col := rl.NewColor(164, 224, 186, 255)
+		row6 := fmt.Sprintf("Heap:%5.1fMB GC:%4d | Spikes:%3d Anom:%3d Cmds:%4d | F9:Snapshot",
+			sum.HeapMB, sum.NumGC, sum.SpikeCount, sum.AnomalyCount, sum.CommandCount)
+		if sum.AnomalyCount > 0 && sum.LastAnomaly != "" {
+			row6Col = rl.NewColor(255, 146, 114, 255)
+			last := sum.LastAnomaly
+			if len(last) > 52 {
+				last = last[:52] + "..."
+			}
+			row6 = fmt.Sprintf("Heap:%4.0fMB GC:%d Anom:%d Spk:%d | %s",
+				sum.HeapMB, sum.NumGC, sum.AnomalyCount, sum.SpikeCount, last)
+		}
+		ui.DrawMonoText(row6, 18, y6, 12, row6Col)
 	}
 }
 
@@ -856,7 +977,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 		{"V / Q, E / M", "Cycle/tilt camera (60°..80°) / Cycle minimap size"},
 		{"Space or P / ;", "Active Pause / Single-step while paused (Sandbox: .)"},
 		{"[ / ]", "Decrease / increase sim speed (0.5x .. 3.0x)"},
-		{"F5 / F6", "Toggle telemetry bar / Switch Mouse vs Trackpad"},
+		{"F5 / F6 / F9", "Cycle telemetry / Mouse vs Trackpad / Save debug log"},
 	})
 
 	if sandbox {

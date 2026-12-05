@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"fmt"
 	"math"
 	"sort"
 
@@ -30,7 +31,9 @@ type pendingGroupPath struct {
 func (w *World) initNavigation() {
 	activeStatic := w.collectStaticObstacleFootprints()
 	w.nav = terrain.NewNavGrid(w.ter, activeStatic)
-	w.pathfinder = path.NewHPAStar(w.nav)
+	hp := path.NewHPAStar(w.nav)
+	hp.Prebuild()
+	w.pathfinder = hp
 	w.pendingGroups = make(map[uint32]*pendingGroupPath, 16)
 	w.nextGroupReqID = groupPathBaseID + 1
 	w.refreshDynamicNavCosts()
@@ -64,6 +67,7 @@ func (w *World) onStaticObstacleChanged(pos vec.Vec2, radius float64) {
 	if w.nav == nil {
 		return
 	}
+	w.tickNavUpdates++
 	pad := radius + 4.0
 	activeStatic := w.collectStaticObstacleFootprints()
 	w.nav.UpdateStaticObstacles(pos.X-pad, pos.Y-pad, pos.X+pad, pos.Y+pad, activeStatic)
@@ -377,6 +381,7 @@ func (w *World) startUnitOrder(u *Unit, ord Order, dest vec.Vec2, inFormation bo
 	u.repathForced = true
 	u.inFormation = inFormation
 	u.stuckTicks = 0
+	u.consecutiveStucks = 0
 	u.waitTicks = 0
 	u.repathCooldown = 0
 	u.progressPos = u.Pos
@@ -392,6 +397,7 @@ func (w *World) startUnitOrder(u *Unit, ord Order, dest vec.Vec2, inFormation bo
 // repathUnit requests an updated path while preserving u.waypoints until the new route arrives
 // (preventing 1-frame straight-line visual flashes and letting bounded hysteresis suppress jitter).
 func (w *World) repathUnit(u *Unit, dest vec.Vec2, forced bool) {
+	w.tickRepaths++
 	u.pathPending = true
 	u.repathForced = forced
 	u.lastPathTick = w.tick
@@ -411,6 +417,7 @@ func (w *World) clearUnitOrder(u *Unit) {
 	u.repathForced = false
 	u.inFormation = false
 	u.stuckTicks = 0
+	u.consecutiveStucks = 0
 	u.waitTicks = 0
 	if w.pathfinder != nil {
 		w.pathfinder.Cancel(u.ID)
@@ -456,6 +463,11 @@ func (w *World) stepPathfindingAndSteering() {
 	// 1. Drain deterministic FIFO path budget for this tick
 	results := w.pathfinder.StepBudget(pathNodesPerTick)
 	for _, res := range results {
+		if res.Fallback {
+			w.tickHPAFallbacks++
+			w.emitEvent(SeverityWarn, "hpa_fallback", -1, res.ID, vec.Vec2{},
+				fmt.Sprintf("HPA* fell back to full-grid A* (req=%d expanded=%d reachable=%v)", res.ID, res.Expanded, res.Reachable))
+		}
 		if res.ID >= groupPathBaseID {
 			gp, ok := w.pendingGroups[res.ID]
 			if !ok {
@@ -470,6 +482,8 @@ func (w *World) stepPathfindingAndSteering() {
 				}
 				u.pathPending = false
 				if !res.Reachable || len(res.Waypoints) == 0 {
+					w.emitEvent(SeverityWarn, "path_unreachable", u.Team, u.ID, u.Pos,
+						fmt.Sprintf("%s group path unreachable to (%.1f,%.1f)", u.TypeKey, u.order.Target.X, u.order.Target.Y))
 					w.advanceOrClearOrder(u)
 					continue
 				}
@@ -513,6 +527,8 @@ func (w *World) stepPathfindingAndSteering() {
 		u.repathForced = false
 		if !res.Reachable || len(res.Waypoints) == 0 {
 			if len(u.waypoints) == 0 {
+				w.emitEvent(SeverityWarn, "path_unreachable", u.Team, u.ID, u.Pos,
+					fmt.Sprintf("%s path unreachable to (%.1f,%.1f)", u.TypeKey, u.order.Target.X, u.order.Target.Y))
 				w.advanceOrClearOrder(u)
 			}
 			continue
@@ -710,6 +726,7 @@ func (w *World) steerUnit(u *Unit) {
 		if u.Pos.Dist(u.progressPos) >= 1.0 {
 			u.progressPos = u.Pos
 			u.stuckTicks = 0
+			u.consecutiveStucks = 0
 		} else {
 			u.stuckTicks++
 			// Crowded arrival tolerance: if already near the destination slot and blocked, settle/advance cleanly
@@ -723,6 +740,12 @@ func (w *World) steerUnit(u *Unit) {
 			}
 			if u.stuckTicks >= 36 && u.repathCooldown == 0 && !u.pathPending {
 				u.stuckTicks = 0
+				u.consecutiveStucks++
+				if u.consecutiveStucks == 4 || (u.consecutiveStucks > 4 && u.consecutiveStucks%4 == 0) {
+					w.emitEvent(SeverityWarn, "unit_stuck", u.Team, u.ID, u.Pos,
+						fmt.Sprintf("%s stuck %d cycles near (%.1f,%.1f) goal=(%.1f,%.1f) slope=%.2f",
+							u.TypeKey, u.consecutiveStucks, u.Pos.X, u.Pos.Y, u.order.Target.X, u.order.Target.Y, w.ter.SlopeAt(u.Pos.X, u.Pos.Y)))
+				}
 				// If wedged on a steep slope / rim OR blocked head-on against a boulder/rock edge,
 				// step first to the highest-clearance nearby passable cell (avoiding overwriting it immediately).
 				if w.ter.SlopeAt(u.Pos.X, u.Pos.Y) > 0.25 || w.hasCloseStaticOrBoulder(u) {

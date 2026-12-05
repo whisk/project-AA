@@ -231,3 +231,21 @@ Both adapters run with `CGO_ENABLED=0` inside `sim/...` and expose zero backend 
 - **Headless AI-vs-AI (`phase1_huge`, 6 seeds, max 54,000 ticks):** 6/6 finished decisively via HQ destruction (`Blue`: seeds 3 & 6; `Red`: seeds 1, 2, 4, 5), durations `08:15`–`21:14` (median ~15 min), average `sim_ms` `1.06–2.01 ms`, `ai_ms` `0.005–0.008 ms`.
 - **Determinism:** `TestHeadlessAIvsAIDeterminism` and `TestHeadlessScriptedCommandDeterminism` verify bit-identical `StateHash()` every 100 ticks; repeated CLI run of `-headless -ai-vs-ai -seed 6` produced identical final tick (`14861`) and SHA-256 hash.
 - **Tests:** `ai/basic/basic_test.go`, `sim/arch_test.go`, `BenchmarkWorldStep_150Units50Wrecks`.
+
+---
+
+## Phase 1 Post-Milestone: Runtime Telemetry, Anomaly Logging & Lossless Replay
+
+### Implemented
+- **Observational Sim Profiling & Anomaly Detection (`sim/events.go`, `sim/world.go`, `sim/orders.go`, `sim/structures.go`, `sim/path/hpa.go`):**
+  - Added `sim.TickProfile` (`TotalUS`, `PathUS`, `PhysUS`, `CombatUS`, `EconUS`, `NavUpdates`, `Repaths`, `HPAFallbacks`, `LivingUnits`, `Wrecks`, `Projectiles`), `sim.SimEvent` (`info`/`warn`/`error`), `World.DrainEvents()`, `World.DrainAppliedCommands()`, and `World.LastTickProfile()`. Strictly excluded from sim decisions and `StateHash()`.
+  - Detects unexpected runtime conditions automatically: `entity_nan`, `entity_oob`, `entity_z_anomaly`, `speed_blowup`, `projectile_nan`, `missing_phys_body`, `econ_invariant`, `unit_stuck` (4+ consecutive repath cycles), `path_unreachable`, `hpa_fallback`, and `defence_rejected`, plus sparse match events (`sector_flip`, `turret_started`, `turret_complete`, `match_end`).
+- **Stdlib `telemetry` Package (`telemetry/telemetry.go`, `telemetry/telemetry_test.go`):**
+  - Always-on by default in `./rts` (disable via `-no-log`, configure directory via `-log-dir`, gitignored `.rts-logs/latest.json` so the last run is always inspectable).
+  - Fixed-size in-memory ring buffers (`300` sim ticks, `300` client frames) computing rolling `avg`/`p95`/`max` + culprit attribution, dedicated `anomalies` and `spikes` logs (`> 8 ms` sim, `> 5 ms` AI, `> 33.3 ms` frame), 5-second `MatchStatsPoint` history, and complete deterministic command stream.
+  - Non-blocking background atomic flushes (`.tmp` → `os.Rename`) every `15 s`, synchronous flushes on normal exit, `SIGINT`/`SIGTERM` abort, and `panic` recovery (capturing full `debug.Stack()`), plus `F9` manual timestamped snapshots (`.rts-logs/snapshot-YYYYMMDD-HHMMSS.json`).
+- **Upgraded `F5` Telemetry HUD & `-replay` (`client/app.go`, `cmd/rts/main.go`):**
+  - `F5` cycles `Off → Compact → Detailed` showing live Sim (`path/phys/comb/econ`, `p95/max[culprit]`), Render (`shad/3D/ovl/ui`, `p95/max[culprit]`), `Heap/GC`, anomaly count, and latest anomaly.
+  - `-replay .rts-logs/latest.json` deterministically restores map, seed, backend, and commands via `ai.ScriptPlayer` and verifies bit-exact `replay_hash=MATCH`.
+- **First Bug Caught by Telemetry (`sim/path/hpa.go`, `sim/orders.go`):**
+  - First telemetry run immediately exposed three `~300 ms` `path` freezes at ticks `0`, `540`, and `1442` from lazy initial HPA* cluster builds for classes `S`, `M`, and `L`. Added parallel `HPAStar.Prebuild()` at world init (for maps `> 64×64` nav cells), dropping `max_ms` across a 3,600-tick match from **`304.5 ms` → `5.92 ms`** (`0` spikes, `0` anomalies).

@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"sort"
+	"time"
 
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim/capture"
@@ -137,6 +139,10 @@ type Unit struct {
 	repeatQueue     bool
 	rallyPos        vec.Vec2
 	hasRally        bool
+
+	// Observational anomaly tracking (never affects sim logic or StateHash)
+	consecutiveStucks int
+	lastAnomalyTick   int64
 }
 
 // World owns the authoritative headless simulation state, running deterministically at TickRate (30 Hz).
@@ -176,6 +182,14 @@ type World struct {
 	hqAlive       [2]bool
 	winner        int            // -1 ongoing, 0 blue wins, 1 red wins, 2 draw
 	onTickHook    func(w *World) // optional deterministic scene script hook (used by sandbox scenes)
+
+	// Observational telemetry/debug state (strictly excluded from sim decisions and StateHash)
+	lastProfile      TickProfile
+	events           []SimEvent
+	appliedCmds      []Command
+	tickNavUpdates   int
+	tickRepaths      int
+	tickHPAFallbacks int
 }
 
 // NewWorld creates a deterministic simulation World over ter using cfg.
@@ -600,6 +614,10 @@ func (w *World) ClearUnits() {
 
 // Step advances the simulation by exactly one fixed tick (1 / TickRate seconds).
 func (w *World) Step() {
+	tStepStart := time.Now()
+	w.tickNavUpdates = 0
+	w.tickRepaths = 0
+	w.tickHPAFallbacks = 0
 	dt := 1.0 / float64(w.gd.Physics.TickRate)
 
 	// 1. Snapshot previous-tick poses for smooth 60+ fps render interpolation
@@ -632,11 +650,15 @@ func (w *World) Step() {
 	}
 
 	// 3b. Budgeted HPA* pathfinding and physics steering for ordered vehicles
+	tPath := time.Now()
 	w.rebuildTrafficCache()
 	w.stepPathfindingAndSteering()
+	pathUS := time.Since(tPath).Microseconds()
 
 	// 4. Advance hybrid 2D+vertical physics
+	tPhys := time.Now()
 	w.phys.StepTick()
+	physUS := time.Since(tPhys).Microseconds()
 
 	// 5. Sync physics poses, update 3D debris tumble, suspension bobbing, and water/Tier-3 lifecycle
 	var toRemove []uint32
@@ -649,6 +671,10 @@ func (w *World) Step() {
 		}
 		st, ok := w.phys.Body(u.BodyID)
 		if !ok {
+			if u.Kind.IsAlive() {
+				w.emitEvent(SeverityError, "missing_phys_body", u.Team, u.ID, u.Pos,
+					fmt.Sprintf("live %s lost its physics body %d", u.TypeKey, u.BodyID))
+			}
 			toRemove = append(toRemove, id)
 			continue
 		}
@@ -741,11 +767,15 @@ func (w *World) Step() {
 	w.applyContactDamage()
 
 	// 7b. Turret aiming, nearest-target auto-targeting, ballistic firing & projectile impacts
+	tCombat := time.Now()
 	w.rebuildCombatCaches()
 	w.stepCombat(dt)
+	combatUS := time.Since(tCombat).Microseconds()
 
 	// 7c. Flag capture, flow economy with proportional slowdown, factory production & turret building
+	tEcon := time.Now()
 	w.stepCaptureAndEconomy(dt)
+	econUS := time.Since(tEcon).Microseconds()
 
 	// 8. Progressive multi-stage breakup on HP <= 0
 	var toBreak []uint32
@@ -789,6 +819,24 @@ func (w *World) Step() {
 		}
 	}
 	w.blasts = keep
+
+	// 9b. Observational anomaly checks & per-tick profiling (never affects StateHash)
+	w.checkStepAnomalies()
+	living, wrecks := w.UnitCount()
+	w.lastProfile = TickProfile{
+		Tick:         w.tick,
+		TotalUS:      time.Since(tStepStart).Microseconds(),
+		PathUS:       pathUS,
+		PhysUS:       physUS,
+		CombatUS:     combatUS,
+		EconUS:       econUS,
+		NavUpdates:   w.tickNavUpdates,
+		Repaths:      w.tickRepaths,
+		HPAFallbacks: w.tickHPAFallbacks,
+		LivingUnits:  living,
+		Wrecks:       wrecks,
+		Projectiles:  len(w.projectiles),
+	}
 
 	w.tick++
 }
@@ -919,6 +967,15 @@ func (w *World) applyCommands() {
 	})
 
 	for _, cmd := range cmds {
+		// Record applied command with exact authoritative tick for lossless command-log replay
+		rec := cmd
+		rec.Tick = w.tick
+		if len(cmd.UnitIDs) > 0 {
+			rec.UnitIDs = append([]uint32(nil), cmd.UnitIDs...)
+		}
+		if len(w.appliedCmds) < 2048 {
+			w.appliedCmds = append(w.appliedCmds, rec)
+		}
 		switch cmd.Kind {
 		case CmdSandboxSpawn:
 			if cmd.Arg == "boulder" {

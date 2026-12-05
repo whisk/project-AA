@@ -18,7 +18,8 @@ type Result struct {
 	ID        uint32
 	Waypoints []vec.Vec2
 	Reachable bool
-	Expanded  int // number of grid/graph nodes expanded (useful for budget telemetry)
+	Expanded  int  // number of grid/graph nodes expanded (useful for budget telemetry)
+	Fallback  bool // true if HPA* had to fall back to full-grid A*
 }
 
 // Pathfinder is the swappable pathfinding interface behind sim (HPA* + budgeted A* now;

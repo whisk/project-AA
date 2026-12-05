@@ -12,6 +12,9 @@
 !data/files/maps/*/height.png
 !data/files/maps/*/surfaces.png
 
+# Runtime telemetry & debug session logs
+.rts-logs/
+
 # OS & editor files
 .DS_Store
 .idea/
