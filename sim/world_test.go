@@ -1278,3 +1278,47 @@ func BenchmarkWorldStep_50Units(b *testing.B) {
 		w.Step()
 	}
 }
+
+// BenchmarkWorldStep_150Units50Wrecks measures per-tick simulation cost for the Phase 1
+// acceptance target (150 living units + 50 wrecks on the 1024x1024 match map, budget < 5 ms/tick).
+func BenchmarkWorldStep_150Units50Wrecks(b *testing.B) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		b.Fatalf("load data: %v", err)
+	}
+	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_huge")
+	if err != nil {
+		b.Fatalf("load phase1_huge: %v", err)
+	}
+	ter := terrain.New(pkg, gd)
+	w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 888, PhysFactory: box2d.New})
+	defer w.Destroy()
+
+	keys := [4]string{"light_tank", "medium_tank", "heavy_tank", "artillery"}
+	var blueIDs, redIDs []uint32
+	for i := 0; i < 75; i++ {
+		bx := 130.0 + float64(i%10)*9.5
+		by := 420.0 + float64(i/10)*9.5
+		blueIDs = append(blueIDs, w.SpawnUnit(keys[i%4], 0, vec.V2(bx, by), 0, false))
+
+		rx := 800.0 + float64(i%10)*9.5
+		ry := 420.0 + float64(i/10)*9.5
+		redIDs = append(redIDs, w.SpawnUnit(keys[i%4], 1, vec.V2(rx, ry), math.Pi, false))
+	}
+	for i := 0; i < 50; i++ {
+		wx := 440.0 + float64(i%10)*15.0
+		wy := 440.0 + float64(i/10)*15.0
+		w.SpawnUnit(keys[i%3], -1, vec.V2(wx, wy), float64(i)*0.4, true)
+	}
+
+	w.Enqueue(sim.Command{Kind: sim.CmdAttackMove, Player: 0, UnitIDs: blueIDs, Target: vec.V2(860, 496)})
+	w.Enqueue(sim.Command{Kind: sim.CmdAttackMove, Player: 1, UnitIDs: redIDs, Target: vec.V2(160, 496)})
+	for i := 0; i < 20; i++ {
+		w.Step()
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w.Step()
+	}
+}

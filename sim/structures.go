@@ -33,6 +33,7 @@ func (w *World) spawnMapStructures() {
 		}
 	}
 	w.hasHQs = spawnedHQ[0] && spawnedHQ[1]
+	w.hqAlive = spawnedHQ
 	for _, fac := range w.ter.Meta.Factories {
 		uDef, ok := w.gd.Units.Units["factory"]
 		if !ok {
@@ -56,6 +57,7 @@ func (w *World) updateMatchWinner() {
 			}
 		}
 	}
+	w.hqAlive = alive
 	switch {
 	case !alive[0] && !alive[1]:
 		w.winner = 2

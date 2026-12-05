@@ -3,6 +3,7 @@ package client
 import (
 	"fmt"
 	"math"
+	"time"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/client/render"
@@ -15,10 +16,20 @@ import (
 type perfStats struct {
 	emaFPS       float64
 	emaMS        float64
+	emaSimMS     float64
+	emaAIMS      float64
 	displayFPS   int
 	displayMS    float64
+	displaySimMS float64
+	displayAIMS  float64
 	accumTime    float64
 	initialized  bool
+}
+
+func (p *perfStats) recordSim(simMS, aiMS float64) {
+	const alpha = 0.15
+	p.emaSimMS += (simMS - p.emaSimMS) * alpha
+	p.emaAIMS += (aiMS - p.emaAIMS) * alpha
 }
 
 func (p *perfStats) update(dt float64) {
@@ -32,6 +43,8 @@ func (p *perfStats) update(dt float64) {
 		p.emaMS = instMS
 		p.displayFPS = int(math.Round(instFPS))
 		p.displayMS = instMS
+		p.displaySimMS = p.emaSimMS
+		p.displayAIMS = p.emaAIMS
 		p.initialized = true
 		return
 	}
@@ -42,6 +55,8 @@ func (p *perfStats) update(dt float64) {
 	if p.accumTime >= 0.25 {
 		p.displayFPS = int(math.Round(p.emaFPS))
 		p.displayMS = p.emaMS
+		p.displaySimMS = p.emaSimMS
+		p.displayAIMS = p.emaAIMS
 		p.accumTime = 0
 	}
 }
@@ -60,10 +75,14 @@ type AppConfig struct {
 	CamZoom         float64
 
 	// Optional authoritative simulation world (nil = static map viewer).
-	World      *sim.World
-	Sandbox    bool
-	SceneName  string
-	ResetWorld func() (*sim.World, error)
+	World        *sim.World
+	Sandbox      bool
+	Spectator    bool // true in -ai-vs-ai windowed mode
+	StartPaused  bool // true for human match mode so player can issue opening orders before clock runs
+	SceneName    string
+	ResetWorld   func() (*sim.World, error)
+	OnBeforeStep func(w *sim.World) float64 // runs attached AI players and returns AI step ms
+	OnReset      func()                     // resets attached AI players when match restarts
 }
 
 // sceneRenderer bundles the GPU renderers and executes the shared 2-pass directional-shadow
@@ -194,6 +213,9 @@ func Run(view sim.View, cfg AppConfig) error {
 	sr := newSceneRenderer(view)
 	defer sr.unload()
 
+	minimap := newMinimapWidget(view)
+	defer minimap.Unload()
+
 	input := NewInputState(cfg.InputMode)
 	uiCtx := ui.NewContext()
 	sel := newSelectionState()
@@ -203,7 +225,8 @@ func Run(view sim.View, cfg AppConfig) error {
 	showHelp := false
 	var perf perfStats
 
-	paused := false
+	paused := cfg.StartPaused
+	awaitingMatchStart := cfg.StartPaused
 	speedLevels := []float64{0.5, 1.0, 1.5, 2.0, 3.0}
 	speedIdx := 1 // default 1.0x
 	var sandbox sandboxState
@@ -257,11 +280,15 @@ func Run(view sim.View, cfg AppConfig) error {
 
 		// Simulation controls (active pause, game speed, selection/orders, sandbox)
 		stepOnce := false
+		didStep := false
 		if world != nil {
 			if rl.IsKeyPressed(rl.KeySpace) || rl.IsKeyPressed(rl.KeyP) {
 				paused = !paused
+				if !paused {
+					awaitingMatchStart = false
+				}
 			}
-			if paused && rl.IsKeyPressed(rl.KeyPeriod) {
+			if paused && ((cfg.Sandbox && rl.IsKeyPressed(rl.KeyPeriod)) || (!cfg.Sandbox && rl.IsKeyPressed(rl.KeySemicolon))) {
 				stepOnce = true
 			}
 			if rl.IsKeyPressed(rl.KeyLeftBracket) && speedIdx > 0 {
@@ -275,12 +302,27 @@ func Run(view sim.View, cfg AppConfig) error {
 			if cfg.Sandbox {
 				playerTeam = sandbox.spawnTeam
 			}
+			if !cfg.Sandbox && !cfg.Spectator {
+				if rl.IsKeyPressed(rl.KeyPeriod) {
+					idleFacs, _ := collectIdleLists(snapsPre, playerTeam)
+					hud.cycleIdleFactory(idleFacs, sel, cam)
+				}
+				if rl.IsKeyPressed(rl.KeyComma) {
+					_, idleUnits := collectIdleLists(snapsPre, playerTeam)
+					shift := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
+					hud.cycleIdleUnit(idleUnits, sel, cam, shift)
+				}
+			}
 			showTopBar := !cfg.Sandbox
 			inTopBar := showTopBar && act.MouseScreenY <= topBarHeightPx
-			uiBlocked := inTopBar || uiHoveredLastFrame
+			minimapBlocked := false
+			if showTopBar {
+				minimapBlocked = minimap.HandleInput(world, snapsPre, sel, cam, act, float32(rl.GetScreenWidth()), topBarHeightPx, playerTeam, cfg.Spectator)
+			}
+			uiBlocked := inTopBar || minimapBlocked || uiHoveredLastFrame
 
-			// Phase 1 Turret placement hotkey (B outside sandbox) & placement click handling
-			if !cfg.Sandbox && rl.IsKeyPressed(rl.KeyB) {
+			// Phase 1 Turret placement hotkey (B outside sandbox/spectator) & placement click handling
+			if !cfg.Sandbox && !cfg.Spectator && rl.IsKeyPressed(rl.KeyB) {
 				hud.buildTurretArmed = !hud.buildTurretArmed
 				if hud.buildTurretArmed {
 					sel.attackMoveArmed = false
@@ -311,7 +353,9 @@ func Run(view sim.View, cfg AppConfig) error {
 			}
 
 			// Handle RTS selection, control groups, and A/G/S/H/right-click orders (works during active pause too!)
-			sel.handleInput(world, snapsPre, 1.0, cam, act, hoverPos, hoverOK, cfg.Sandbox, playerTeam, dt, escConsumed, uiBlocked || placementHandled)
+			if !cfg.Spectator {
+				sel.handleInput(world, snapsPre, 1.0, cam, act, hoverPos, hoverOK, cfg.Sandbox, playerTeam, dt, escConsumed, uiBlocked || placementHandled)
+			}
 
 			if cfg.Sandbox {
 				if nw := sandbox.handleInput(world, act, hoverPos, hoverOK, sel.count() > 0, cfg); nw != nil {
@@ -320,20 +364,33 @@ func Run(view sim.View, cfg AppConfig) error {
 					view = world
 					ter = view.Terrain()
 					sr.rebuildTerrain(view)
+					minimap.Rebuild(view)
 					sel.clear()
 					hud.buildTurretArmed = false
 					accum = 0
 				}
 			}
 
-			if stepOnce {
+			stepSimTick := func() {
+				var aiMS float64
+				if cfg.OnBeforeStep != nil {
+					aiMS = cfg.OnBeforeStep(world)
+				}
+				t0 := time.Now()
 				world.Step()
+				simMS := float64(time.Since(t0).Microseconds()) / 1000.0
+				perf.recordSim(simMS, aiMS)
+			}
+			if stepOnce {
+				stepSimTick()
+				didStep = true
 				accum = 0
 			} else if !paused {
 				accum += dt * speedLevels[speedIdx]
-				// Cap catch-up steps per frame so a momentary pause never spirals (up to 8 at 3x speed)
-				for steps := 0; accum >= tickDt && steps < 8; steps++ {
-					world.Step()
+				// Cap catch-up steps per frame so a momentary pause never spirals (up to 6 at 3x speed)
+				for steps := 0; accum >= tickDt && steps < 6; steps++ {
+					stepSimTick()
+					didStep = true
 					accum -= tickDt
 				}
 			}
@@ -345,8 +402,11 @@ func Run(view sim.View, cfg AppConfig) error {
 		}
 
 		minX, minY, maxX, maxY := cam.VisibleBounds(aspect)
-		snaps := view.Units()
-		sel.prune(snaps)
+		snaps := snapsPre
+		if didStep {
+			snaps = view.Units()
+			sel.prune(snaps)
+		}
 		renderItems := buildRenderItems(snaps, alpha)
 
 		animTime := rl.GetTime()
@@ -378,9 +438,18 @@ func Run(view sim.View, cfg AppConfig) error {
 		showTopBar := world != nil && !cfg.Sandbox
 		topOffset := float32(0)
 		if showTopBar {
-			hud.drawTopBar(uiCtx, view, cam, 0, paused, &showHelp)
+			hud.drawTopBar(uiCtx, view, snaps, sel, cam, 0, paused, cfg.Spectator, &showHelp)
 			topOffset = uiCtx.S(topBarHeightPx)
-			hud.drawFactoryPopup(uiCtx, world, view, snaps, sel, cam, 0, topOffset)
+			if awaitingMatchStart && paused && view.Tick() == 0 {
+				if drawOpeningPauseBanner(uiCtx, topOffset, 0) {
+					paused = false
+					awaitingMatchStart = false
+				}
+			}
+			mmRect := minimap.Draw(uiCtx, view, snaps, cam, aspect, topOffset)
+			if !cfg.Spectator {
+				hud.drawFactoryPopup(uiCtx, world, view, snaps, sel, cam, 0, topOffset, mmRect)
+			}
 		} else if paused && world != nil {
 			pw := uiCtx.S(118)
 			ph := uiCtx.S(28)
@@ -405,9 +474,14 @@ func Run(view sim.View, cfg AppConfig) error {
 					view = world
 					ter = view.Terrain()
 					sr.rebuildTerrain(view)
+					minimap.Rebuild(view)
+					if cfg.OnReset != nil {
+						cfg.OnReset()
+					}
 					sel.clear()
 					hud.buildTurretArmed = false
-					paused = false
+					paused = cfg.StartPaused
+					awaitingMatchStart = cfg.StartPaused
 					accum = 0
 					if len(ter.Meta.HQs) > 0 {
 						cam.X = ter.Meta.HQs[0].Pos.X + 16
@@ -432,6 +506,9 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	if world != nil {
 		view = world
 		for i := 0; i < cfg.ScreenshotTicks; i++ {
+			if cfg.OnBeforeStep != nil {
+				cfg.OnBeforeStep(world)
+			}
 			world.Step()
 		}
 	}
@@ -482,7 +559,10 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 		uiCtx.ScreenH = float32(cfg.Height)
 		var hud hudState
 		showHelp := false
-		hud.drawTopBar(uiCtx, view, cam, 0, false, &showHelp)
+		hud.drawTopBar(uiCtx, view, snaps, nil, cam, 0, false, cfg.Spectator, &showHelp)
+		mm := newMinimapWidget(view)
+		defer mm.Unload()
+		mm.Draw(uiCtx, view, snaps, cam, aspect, uiCtx.S(topBarHeightPx))
 	}
 	rl.EndTextureMode()
 
@@ -693,12 +773,16 @@ func drawPerfOverlay(
 		ui.DrawMonoText(fmt.Sprintf("| Map %dx%d", ter.Width, ter.Height), 392, y1, 13, rl.NewColor(195, 215, 235, 255))
 	}
 
-	// Row 2: Camera & input state at fixed columns
+	// Row 2: Camera, sim/AI tick time & input state at fixed columns
 	row2Col := rl.NewColor(185, 205, 225, 255)
 	ui.DrawMonoText(fmt.Sprintf("Input: %-8s (F6)", in.Active), 18, y2, 13, row2Col)
 	ui.DrawMonoText(fmt.Sprintf("| Zoom %4.0f", cam.OrthoHeight), 208, y2, 13, row2Col)
 	ui.DrawMonoText(fmt.Sprintf("| Pitch %2.0fd", cam.PitchDeg), 316, y2, 13, row2Col)
-	ui.DrawMonoText("| F5:Hide  ?:Help", 430, y2, 13, rl.NewColor(150, 185, 220, 255))
+	if world != nil {
+		ui.DrawMonoText(fmt.Sprintf("| Sim %4.2fms AI %4.2fms", perf.displaySimMS, perf.displayAIMS), 430, y2, 13, rl.NewColor(150, 195, 235, 255))
+	} else {
+		ui.DrawMonoText("| F5:Hide  ?:Help", 430, y2, 13, rl.NewColor(150, 185, 220, 255))
+	}
 
 	// Row 3: Terrain cursor readout at fixed columns
 	row3Col := rl.NewColor(150, 228, 170, 255)
@@ -728,9 +812,9 @@ func drawHelpHintBadge(ctx *ui.Context, showHelp bool) {
 
 func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 	pw := ctx.S(540)
-	ph := ctx.S(372)
+	ph := ctx.S(392)
 	if sandbox {
-		ph = ctx.S(462)
+		ph = ctx.S(482)
 	}
 	panel := ui.R((ctx.ScreenW-pw)*0.5, (ctx.ScreenH-ph)*0.5, pw, ph)
 	ctx.Panel(panel)
@@ -761,6 +845,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 		{"Double-Click Unit", "Select all on-screen units of same type"},
 		{"Right-Click", "Move / Attack enemy / Set factory rally point"},
 		{"A / G / S / H / B", "Attack-Move / Attack-Ground / Stop / Hold / Turret"},
+		{". / , (Shift+,)", "Cycle idle factory / Cycle idle unit (select all idle)"},
 		{"Ctrl+0..9 / 0..9", "Assign / recall control group (double-tap centers)"},
 		{"Alt (hold) / Esc", "Show all HP bars / Cancel or clear selection"},
 	})
@@ -768,8 +853,8 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 	y = drawSection(y, "CAMERA & SIMULATION", []helpRow{
 		{"Arrow Keys / Edge", "Pan camera (Trackpad: 2-finger scroll / Option+drag)"},
 		{"Scroll / + / -", "Zoom around cursor (Trackpad: Option+scroll)"},
-		{"V / Q, E", "Cycle / smoothly tilt camera angle (60° .. 80°)"},
-		{"Space or P / .", "Active Pause / Single-step while paused"},
+		{"V / Q, E / M", "Cycle/tilt camera (60°..80°) / Cycle minimap size"},
+		{"Space or P / ;", "Active Pause / Single-step while paused (Sandbox: .)"},
 		{"[ / ]", "Decrease / increase sim speed (0.5x .. 3.0x)"},
 		{"F5 / F6", "Toggle telemetry bar / Switch Mouse vs Trackpad"},
 	})

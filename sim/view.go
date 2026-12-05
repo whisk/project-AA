@@ -209,6 +209,7 @@ type View interface {
 	SectorStates() []SectorSnapshot
 	PlayerEconomy(player int) EconomySnapshot
 	CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string)
+	HQAlive(player int) bool
 	Winner() int // -1 ongoing, 0 player 0 wins, 1 player 1 wins, 2 draw
 	Units() []UnitSnapshot
 	Projectiles() []ProjectileSnapshot
@@ -272,7 +273,8 @@ func (v *StaticView) PlayerEconomy(player int) EconomySnapshot {
 func (v *StaticView) CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string) {
 	return false, "Static map viewer"
 }
-func (v *StaticView) Winner() int { return -1 }
+func (v *StaticView) HQAlive(player int) bool { return true }
+func (v *StaticView) Winner() int             { return -1 }
 func (v *StaticView) Units() []UnitSnapshot {
 	if v.terrain == nil || len(v.terrain.Meta.Obstacles) == 0 {
 		return nil

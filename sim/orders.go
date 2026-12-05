@@ -876,19 +876,23 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 		return side
 	}
 
-	for _, oid := range w.order {
-		if oid == u.ID {
-			continue
-		}
-		o := w.units[oid]
-		isBoulder := o.PartKind == PartBoulder && !o.Static
-		if !o.Kind.IsVehicle() && !isBoulder {
+	for _, o := range w.trafficUnits {
+		if o.ID == u.ID {
 			continue
 		}
 		combR := u.Radius + o.Radius
 		lookDist := math.Max(8.5, combR*3.4)
-		rel := o.Pos.Sub(u.Pos)
-		dSq := rel.LenSq()
+		dx := o.Pos.X - u.Pos.X
+		if dx > lookDist || dx < -lookDist {
+			continue
+		}
+		dy := o.Pos.Y - u.Pos.Y
+		if dy > lookDist || dy < -lookDist {
+			continue
+		}
+		isBoulder := o.PartKind == PartBoulder && !o.Static
+		rel := vec.V2(dx, dy)
+		dSq := dx*dx + dy*dy
 		if dSq < 1e-4 || dSq > lookDist*lookDist {
 			continue
 		}

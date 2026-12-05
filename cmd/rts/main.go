@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/whisk/project-aa/ai"
+	"github.com/whisk/project-aa/ai/basic"
 	"github.com/whisk/project-aa/client"
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
@@ -33,6 +36,11 @@ func main() {
 	staticFlag := flag.Bool("static", false, "open static map viewer without starting a live simulation world")
 	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension | orders | ballistics | path | path_wild | path_city | path_maze | path_huge (implies -sandbox)")
 	physFlag := flag.String("phys", "box2d", "physics backend: box2d | chipmunk")
+	headlessFlag := flag.Bool("headless", false, "run simulation without opening a window and print winner, tick, and state hash")
+	aiVsAIFlag := flag.Bool("ai-vs-ai", false, "attach Basic AI to both Blue (0) and Red (1) players")
+	noAIFlag := flag.Bool("no-ai", false, "disable the default Red Basic AI opponent in match mode")
+	aiMasteryFlag := flag.String("ai-mastery", "", "AI mastery level: novice | standard | veteran (default: novice vs human, veteran for -ai-vs-ai)")
+	aiAggressionFlag := flag.String("ai-aggression", "", "AI aggression level: coward | calm | aggressive (default: calm vs human, aggressive for -ai-vs-ai)")
 	flag.Parse()
 
 	gd, err := data.LoadEmbedded()
@@ -114,6 +122,76 @@ func main() {
 		}
 	}()
 
+	var aiPlayers []ai.Player
+	if world != nil && !isSandbox && !*staticFlag {
+		profile := basic.DefaultMatchProfile
+		if *aiVsAIFlag {
+			profile = basic.DefaultAIvsAIProfile
+		}
+		if *aiMasteryFlag != "" {
+			m, err := basic.ParseMastery(*aiMasteryFlag)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid -ai-mastery: %v\n", err)
+				os.Exit(2)
+			}
+			profile.Mastery = m
+		}
+		if *aiAggressionFlag != "" {
+			ag, err := basic.ParseAggression(*aiAggressionFlag)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid -ai-aggression: %v\n", err)
+				os.Exit(2)
+			}
+			profile.Aggression = ag
+		}
+
+		if *aiVsAIFlag {
+			aiPlayers = []ai.Player{
+				basic.NewWithProfile(0, *seedFlag, profile),
+				basic.NewWithProfile(1, *seedFlag, profile),
+			}
+			title += fmt.Sprintf(" [AI vs AI: %s/%s]", profile.Mastery, profile.Aggression)
+		} else if !*noAIFlag {
+			aiPlayers = []ai.Player{
+				basic.NewWithProfile(1, *seedFlag, profile),
+			}
+			title += fmt.Sprintf(" [vs AI: %s/%s]", profile.Mastery, profile.Aggression)
+		}
+	}
+
+	if *headlessFlag {
+		if world == nil {
+			fmt.Fprintln(os.Stderr, "-headless requires a simulation world (cannot be combined with -static)")
+			os.Exit(2)
+		}
+		maxTicks := *ticksFlag
+		if maxTicks <= 0 {
+			maxTicks = 54000
+		}
+		runHeadless(world, aiPlayers, maxTicks)
+		return
+	}
+
+	var onBeforeStep func(w *sim.World) float64
+	var onReset func()
+	if len(aiPlayers) > 0 {
+		onBeforeStep = func(w *sim.World) float64 {
+			t0 := time.Now()
+			for _, p := range aiPlayers {
+				for _, cmd := range p.Step(w) {
+					w.Enqueue(cmd)
+				}
+			}
+			return float64(time.Since(t0).Microseconds()) / 1000.0
+		}
+		seedCopy := *seedFlag
+		onReset = func() {
+			for _, p := range aiPlayers {
+				p.Reset(seedCopy)
+			}
+		}
+	}
+
 	cfg := client.AppConfig{
 		Title:           title,
 		Width:           int32(*widthFlag),
@@ -124,8 +202,12 @@ func main() {
 		ScreenshotTicks: *ticksFlag,
 		World:           world,
 		Sandbox:         isSandbox,
+		Spectator:       *aiVsAIFlag,
+		StartPaused:     world != nil && !isSandbox && !*aiVsAIFlag && !*staticFlag && *screenshotFlag == "",
 		SceneName:       *sceneFlag,
 		ResetWorld:      resetFn,
+		OnBeforeStep:    onBeforeStep,
+		OnReset:         onReset,
 	}
 
 	if hasDefaultCam {
@@ -146,6 +228,53 @@ func main() {
 		fmt.Fprintf(os.Stderr, "run client: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func runHeadless(world *sim.World, aiPlayers []ai.Player, maxTicks int) {
+	var totalSimNS, totalAINS int64
+	ticksRun := 0
+	for t := 0; t < maxTicks && world.Winner() < 0; t++ {
+		if len(aiPlayers) > 0 {
+			tAI := time.Now()
+			for _, p := range aiPlayers {
+				for _, cmd := range p.Step(world) {
+					world.Enqueue(cmd)
+				}
+			}
+			totalAINS += time.Since(tAI).Nanoseconds()
+		}
+		tSim := time.Now()
+		world.Step()
+		totalSimNS += time.Since(tSim).Nanoseconds()
+		ticksRun++
+	}
+
+	winnerStr := "Timeout"
+	switch world.Winner() {
+	case 0:
+		winnerStr = "Blue"
+	case 1:
+		winnerStr = "Red"
+	case 2:
+		winnerStr = "Draw"
+	}
+	tickRate := world.GameData().Physics.TickRate
+	if tickRate <= 0 {
+		tickRate = 30
+	}
+	totalSec := int(world.Tick()) / tickRate
+	ec0 := world.PlayerEconomy(0)
+	ec1 := world.PlayerEconomy(1)
+	avgSimMS := 0.0
+	avgAIMS := 0.0
+	if ticksRun > 0 {
+		avgSimMS = float64(totalSimNS) / float64(ticksRun) / 1e6
+		avgAIMS = float64(totalAINS) / float64(ticksRun) / 1e6
+	}
+	living, wrecks := world.UnitCount()
+	fmt.Printf("winner=%s tick=%d time=%02d:%02d sectors=%d:%d units=%d wrecks=%d sim_ms=%.3f ai_ms=%.3f hash=%s\n",
+		winnerStr, world.Tick(), totalSec/60, totalSec%60,
+		ec0.SectorsOwned, ec1.SectorsOwned, living, wrecks, avgSimMS, avgAIMS, world.StateHash())
 }
 
 func parsePhysBackend(name string) (phys.Factory, error) {

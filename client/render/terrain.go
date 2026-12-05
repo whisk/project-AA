@@ -381,11 +381,10 @@ func (tr *TerrainRenderer) DrawShadowPass(view sim.View, sm *ShadowMap, minX, mi
 	// Non-physical translucent capture flags intentionally do not cast solid opaque shadows.
 	sm.SetSolidCasterCulling(true)
 	ter := tr.ter
-	hqAlive, hasLiveWorld := liveHQFlags(view)
 	bShear := NorthShearMatrix(BuildingShearFactor(tr.cameraPitchDeg))
 
 	for _, hq := range ter.Meta.HQs {
-		if hasLiveWorld && hq.Player >= 0 && hq.Player < 2 && !hqAlive[hq.Player] {
+		if !view.HQAlive(hq.Player) {
 			continue
 		}
 		if hq.Pos.X+12 < minX || hq.Pos.X-12 > maxX || hq.Pos.Y+12 < minY || hq.Pos.Y-12 > maxY {
@@ -945,19 +944,6 @@ func buildFlagBannerMesh() rl.Mesh {
 	return mb.Upload()
 }
 
-func liveHQFlags(view sim.View) (alive [2]bool, hasLive bool) {
-	hasLive = view.BackendName() != "none"
-	if !hasLive {
-		return [2]bool{true, true}, false
-	}
-	for _, u := range view.Units() {
-		if u.Kind == sim.EntityStructure && u.IsHQ && u.Team >= 0 && u.Team < 2 {
-			alive[u.Team] = true
-		}
-	}
-	return alive, true
-}
-
 func sectorStateMap(view sim.View) map[int]sim.SectorSnapshot {
 	secs := view.SectorStates()
 	if len(secs) == 0 {
@@ -1017,11 +1003,10 @@ func (tr *TerrainRenderer) drawBuildings(view sim.View, minX, minY, maxX, maxY, 
 		tr.propLit.setPalette(hull, accent)
 	}
 
-	hqAlive, hasLiveWorld := liveHQFlags(view)
 	bShear := NorthShearMatrix(BuildingShearFactor(tr.cameraPitchDeg))
 
 	for _, hq := range ter.Meta.HQs {
-		if hasLiveWorld && hq.Player >= 0 && hq.Player < 2 && !hqAlive[hq.Player] {
+		if !view.HQAlive(hq.Player) {
 			continue
 		}
 		if hq.Pos.X+12 < minX || hq.Pos.X-12 > maxX || hq.Pos.Y+12 < minY || hq.Pos.Y-12 > maxY {

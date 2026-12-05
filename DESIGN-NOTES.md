@@ -196,3 +196,38 @@ Both adapters run with `CGO_ENABLED=0` inside `sim/...` and expose zero backend 
   - **Default Phase 1 Match Map:** Embedded `phase1_huge` (`1024×1024`, 10 sectors: 2 home, 4 factory, 4 plain, mirrored) as the default `./rts` match map (keeping `phase1_main` and `phase1_tiny` for tests & fast skirmishes).
 - **Tests:** `sim/capture/capture_test.go`, `sim/econ/econ_test.go`, and `sim/structures_test.go` (`TestSectorCaptureFlipsFactoryClearsQueueKeepsTurretOwner`, `TestFactoryProductionFlowSlowdownRepeatRallyAndDeterminism`, `TestTurretPlacementValidationConstructionAndFiring`).
 - Pure Milestone 2 physics proving grounds (`push`, `blast`, `cliff`, `wrecks`, `water`, `suspension`) set `WorldConfig.DisableCombat = true` so their Blue/Red visual-contrast units remain isolated physics tests.
+
+---
+
+## Phase 1 — Milestone 6: Basic AI, Minimap & Full Match
+
+### Architecture & Implementation
+- **Swappable AI Interface (`ai/player.go`):**
+  - Defined `ai.Player` (`Name`, `Team`, `Step(sim.View) []sim.Command`, `Reset(seed)`) and `ai.ScriptPlayer` (deterministic tick-scheduled command stream player for tests and future replays).
+  - Strictly preserves `cmd -> client, ai -> sim` modularity (`client` never imports `ai`, receiving AI hooks via `AppConfig.OnBeforeStep` / `OnReset`; `sim/arch_test.go` enforces zero forbidden imports).
+- **Scripted Baseline AI with Two-Axis Personality (`ai/basic/basic.go`, `data/files/ai.json`):**
+  - Strictly deterministic (own SplitMix64 RNG seeded from match seed + team, ascending-ID slices with explicit tie-breakers, zero Go map iteration in logic, read-only `sim.View` input and `sim.Command` output).
+  - Extensible orthogonal personality axes in `data/files/ai.json` (zero cheating — same economy & build rates across all profiles):
+    - **Mastery (`-ai-mastery novice|standard|veteran`):** controls decision cadence (`3.5s` / `2.0s` / `1.0s`), factories queued per tick (`1` / `2` / unlimited), queue depth (`1` / `2` / `2`), turret caps (`1` / `2` / `3`), home defense radius, and unit production mix.
+    - **Aggression (`-ai-aggression coward|calm|aggressive`):**
+      - `coward`: `15s` opening delay, expands slowly (1 squad) only up to 50% of sectors closest to its HQ, never captures enemy sectors, and never launches offensive waves.
+      - `calm`: `10s` opening delay, expands steadily (1 squad), attacks in structured waves **zone by zone** with `75s` consolidation cooldowns between pushes.
+      - `aggressive`: `0s` delay, expands on 3 fronts simultaneously, and launches relentless flank/HQ waves once army value reaches `attackArmyValue` (`2000`).
+  - Human matches (`./rts`) default to `novice`/`calm` and start paused with a non-blocking `[Space] Start Match` banner plus clickable top-bar Idle Factory (`.`) and Idle Army (`,` / `Shift+,`) counters; `-ai-vs-ai` defaults to `veteran`/`aggressive`.
+- **Interactive Phase 1 Minimap (`client/minimap.go`, `client/app.go`, `client/hud.go`):**
+  - Top-right panel below the top bar (`M` cycles `small → large → hidden`), aspect-preserving for arbitrary map dimensions.
+  - Bakes static terrain elevation bands, NW hillshading, cliff outlines, and water once into a GPU texture (`<= 256px`), compositing subtle team territory tint + striped sector borders only when sector ownership changes.
+  - Renders live flag pins (with capture/contested rings), HQs, factories, turrets, class-sized mobile unit dots (`S/M/L/XL`), and pitch-compensated camera viewport rectangle.
+  - Supports left-click / left-drag camera panning and right-click Move / Attack-Move / Factory-Rally orders; factory popup automatically avoids covering the minimap.
+- **CLI Match & Headless Runner (`cmd/rts/main.go`):**
+  - Normal `./rts` matches pit Human Blue (0) against Basic AI Red (1) (`-no-ai` disables Red AI).
+  - Added `-headless` and `-ai-vs-ai` flags (`./rts -headless -ai-vs-ai -seed 1 -ticks 54000`) printing winner, final tick, match clock, sector split, unit/wreck counts, average `sim_ms`/`ai_ms`, and SHA-256 `StateHash()`; `F5` telemetry overlay also reports live `Sim` and `AI` ms/tick.
+- **Sim & Render Performance Optimizations (`sim/world.go`, `sim/combat.go`, `sim/orders.go`, `sim/terrain/nav.go`, `sim/path/hpa.go`, `client/app.go`, `client/render/terrain.go`, `client/render/units.go`):**
+  - Added per-tick deterministic ascending-ID pointer caches (`trafficUnits`, `lofBlockers`, `hittableUnits`, `aliveTeam`) plus 2D segment/AABB pre-filtering in `solveShotToTarget` and projectile substeps (~12× faster AI-vs-AI sim; `BenchmarkWorldStep_150Units50Wrecks` on `phase1_huge` = **`3.14 ms/tick`** on Apple M1 Pro).
+  - Replaced full-map connected-component BFS in `NavGrid.UpdateStaticObstacles` with mathematically exact local window BFS (`updateComponentsLocal`, falling back to full BFS only when topology splits/merges) and replaced full-graph discard in `HPAStar.InvalidateRect` with local 1–4 cluster border/intra-cluster repair (`repairDirtyClusters`), eliminating 50–150 ms hitches when rocks shatter or turrets are built/destroyed.
+  - Added `O(1)` `View.HQAlive(player)` and reused `snapsPre` on non-step frames in `client/app.go`, cutting per-frame `view.Units()` allocations by ~4–8×; skipped tiny Tier-3 scrap in the directional shadow depth pass; added a graceful `maxVehicleWrecks = 220` high-water cap in `sim/world.go` so long matches never pile up 700–900+ stale wreck bodies.
+
+### Phase 1 Acceptance Verification
+- **Headless AI-vs-AI (`phase1_huge`, 6 seeds, max 54,000 ticks):** 6/6 finished decisively via HQ destruction (`Blue`: seeds 3 & 6; `Red`: seeds 1, 2, 4, 5), durations `08:15`–`21:14` (median ~15 min), average `sim_ms` `1.06–2.01 ms`, `ai_ms` `0.005–0.008 ms`.
+- **Determinism:** `TestHeadlessAIvsAIDeterminism` and `TestHeadlessScriptedCommandDeterminism` verify bit-identical `StateHash()` every 100 ticks; repeated CLI run of `-headless -ai-vs-ai -seed 6` produced identical final tick (`14861`) and SHA-256 hash.
+- **Tests:** `ai/basic/basic_test.go`, `sim/arch_test.go`, `BenchmarkWorldStep_150Units50Wrecks`.

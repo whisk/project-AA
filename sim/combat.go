@@ -151,18 +151,61 @@ func (w *World) solveShotToTarget(shooter, target *Unit, wDef data.WeaponDef) (c
 	if !ok {
 		return combat.BallisticSolution{}, false
 	}
+	// Pre-filter blocking rocks/buildings/wrecks once against the 2D shot segment so
+	// CheckLineOfFire only tests the 0..3 nearby blockers instead of scanning the full world at every 0.5u step.
+	endPos := muzzlePos.Add(sol.Vel.Scale(sol.FlightTime))
+	minX := math.Min(muzzlePos.X, endPos.X)
+	maxX := math.Max(muzzlePos.X, endPos.X)
+	minY := math.Min(muzzlePos.Y, endPos.Y)
+	maxY := math.Max(muzzlePos.Y, endPos.Y)
+	seg := endPos.Sub(muzzlePos)
+	segLenSq := seg.LenSq()
+
+	var nearBuf [16]*Unit
+	near := nearBuf[:0]
+	blockers := w.lofBlockers
+	if len(blockers) == 0 && len(w.order) > 0 {
+		// Fallback when called outside stepCombat (e.g. from orders/tests)
+		for _, oid := range w.order {
+			o := w.units[oid]
+			if !o.Kind.IsScrap() && !o.Kind.IsAlive() {
+				blockers = append(blockers, o)
+			}
+		}
+	}
+	for _, o := range blockers {
+		if o.ID == shooter.ID || o.ID == target.ID {
+			continue
+		}
+		br := o.Radius
+		if o.PartKind == PartBuilding {
+			if hr := math.Hypot(o.HalfExtents.X, o.HalfExtents.Y); hr > br {
+				br = hr
+			}
+		}
+		pad := br + 0.5
+		if o.Pos.X < minX-pad || o.Pos.X > maxX+pad || o.Pos.Y < minY-pad || o.Pos.Y > maxY+pad {
+			continue
+		}
+		// Distance from obstacle center to 2D shot segment
+		var dSq float64
+		if segLenSq < 1e-9 {
+			dSq = o.Pos.DistSq(muzzlePos)
+		} else {
+			t := vec.Clamp(o.Pos.Sub(muzzlePos).Dot(seg)/segLenSq, 0, 1)
+			closest := muzzlePos.Add(seg.Scale(t))
+			dSq = o.Pos.DistSq(closest)
+		}
+		if dSq <= pad*pad {
+			near = append(near, o)
+		}
+	}
+
 	blockedAt := func(p vec.Vec2, z float64) bool {
 		if z <= w.ter.HeightAt(p.X, p.Y)+0.08 {
 			return true
 		}
-		for _, oid := range w.order {
-			if oid == shooter.ID || oid == target.ID {
-				continue
-			}
-			o := w.units[oid]
-			if o.Kind.IsScrap() || o.Kind.IsAlive() {
-				continue
-			}
+		for _, o := range near {
 			if w.entityPointHit(o, p, z) {
 				return true
 			}
@@ -388,17 +431,14 @@ func (w *World) stepCombat(dt float64) {
 				}
 			}
 
-			if !canShoot && u.targetScanCD == 0 {
+			if !canShoot && u.targetScanCD == 0 && (u.Team == 0 || u.Team == 1) {
 				u.targetScanCD = 5
 				bestDistSq := 1e18
 				var bestUnit *Unit
 				var bestSol combat.BallisticSolution
-				for _, oid := range w.order {
-					if oid == u.ID {
-						continue
-					}
-					o := w.units[oid]
-					if !o.Kind.IsAlive() || o.HP <= 0 || o.Indestructible || o.Team < 0 || o.Team == u.Team {
+				enemies := w.aliveTeam[1-u.Team]
+				for _, o := range enemies {
+					if o.ID == u.ID || o.HP <= 0 {
 						continue
 					}
 					dSq := u.Pos.DistSq(o.Pos)
@@ -629,28 +669,46 @@ func (w *World) stepCombat(dt float64) {
 		mapH := float64(w.ter.Height - 1)
 		waterLevel := w.ter.WaterLevel
 
-		entityHitAt := func(pos vec.Vec2, z float64, shooterID uint32, age float64) uint32 {
-			for _, oid := range w.order {
-				if oid == shooterID {
-					continue
-				}
-				o := w.units[oid]
-				if o.Kind.IsScrap() {
-					continue
-				}
-				if w.entityPointHit(o, pos, z) {
-					return oid
-				}
-			}
-			return 0
-		}
-
 		active := w.projectiles[:0]
+		var nearHitBuf [16]*Unit
 		for _, p := range w.projectiles {
 			pg := p.Gravity
 			if pg <= 0 {
 				pg = g
 			}
+			// Pre-filter hittable entities once against this projectile's 1-tick horizontal AABB
+			endX := p.Pos.X + p.Vel.X*dt
+			endY := p.Pos.Y + p.Vel.Y*dt
+			pMinX := math.Min(p.Pos.X, endX)
+			pMaxX := math.Max(p.Pos.X, endX)
+			pMinY := math.Min(p.Pos.Y, endY)
+			pMaxY := math.Max(p.Pos.Y, endY)
+			nearHit := nearHitBuf[:0]
+			for _, o := range w.hittableUnits {
+				if o.ID == p.ShooterID {
+					continue
+				}
+				br := o.Radius
+				if o.PartKind == PartBuilding {
+					if hr := math.Hypot(o.HalfExtents.X, o.HalfExtents.Y); hr > br {
+						br = hr
+					}
+				}
+				pad := br + 0.5
+				if o.Pos.X < pMinX-pad || o.Pos.X > pMaxX+pad || o.Pos.Y < pMinY-pad || o.Pos.Y > pMaxY+pad {
+					continue
+				}
+				nearHit = append(nearHit, o)
+			}
+			entityHitAt := func(pos vec.Vec2, z float64, shooterID uint32, age float64) uint32 {
+				for _, o := range nearHit {
+					if w.entityPointHit(o, pos, z) {
+						return o.ID
+					}
+				}
+				return 0
+			}
+
 			var hit combat.HitResult
 			for s := 0; s < substeps && hit.Kind == combat.HitNone; s++ {
 				hit = combat.StepProjectile(p, subDt, pg, mapW, mapH, waterLevel, w.ter.HeightAt, entityHitAt)

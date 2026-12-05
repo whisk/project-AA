@@ -184,6 +184,9 @@ func (ur *UnitRenderer) DrawShadowPass(sm *ShadowMap, ter *terrain.Terrain, item
 	mat := sm.DepthMaterial()
 	for i := range items {
 		it := &items[i]
+		if it.PartKind == sim.PartScrapA || it.PartKind == sim.PartScrapB || it.PartKind == sim.PartScrapC || it.PartKind == sim.PartRockShard {
+			continue // tiny fading Tier-3 fragments don't need depth-map shadow draws
+		}
 		if !itemVisible(it, minX, minY, maxX, maxY) {
 			continue
 		}

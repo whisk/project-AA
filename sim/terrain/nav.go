@@ -74,6 +74,9 @@ type NavGrid struct {
 	IdleUnitCost []uint8
 	stampedIdle  []int
 
+	// Reusable BFS queue scratch buffer to avoid heap allocations during component updates.
+	bfsQueue []int
+
 	Version uint64
 }
 
@@ -260,7 +263,7 @@ func (ng *NavGrid) UpdateStaticObstacles(minX, minY, maxX, maxY float64, activeS
 				ng.Clearance[ci][gy*ng.Cols+gx] = subClr[ly*ww+lx]
 			}
 		}
-		ng.rebuildComponents(ci)
+		ng.updateComponentsLocal(ci, ic0, ir0, ic1, ir1)
 	}
 	ng.Version++
 }
@@ -662,6 +665,140 @@ func (ng *NavGrid) HasLineOfSight(ci int, a, b vec.Vec2) bool {
 	return true
 }
 
+// updateComponentsLocal updates CompID[ci] after Clearance[ci] changed inside [ic0..ic1] x [ir0..ir1].
+// Fast path (~0.01 ms): checks whether all passable cells on the 1-cell border ring share a single
+// component AND remain mutually connected (along with every passable interior cell) via a single
+// local BFS inside the expanded window. If so, global topology is mathematically guaranteed unchanged.
+// Otherwise falls back cleanly to a full rebuildComponents(ci).
+func (ng *NavGrid) updateComponentsLocal(ci, ic0, ir0, ic1, ir1 int) {
+	cols, rows := ng.Cols, ng.Rows
+	comp := ng.CompID[ci]
+	clr := ng.Clearance[ci]
+	minClr := float32(ng.ClassRadii[ci] - 0.05)
+
+	bx0 := clampInt(ic0-1, 0, cols-1)
+	bx1 := clampInt(ic1+1, 0, cols-1)
+	by0 := clampInt(ir0-1, 0, rows-1)
+	by1 := clampInt(ir1+1, 0, rows-1)
+	bw := bx1 - bx0 + 1
+	bh := by1 - by0 + 1
+
+	// 1. Inspect the 1-cell exterior border ring around [ic0..ic1] x [ir0..ir1].
+	var borderComp int32
+	seedIdx := -1
+	passableBorderCount := 0
+	for y := by0; y <= by1; y++ {
+		for x := bx0; x <= bx1; x++ {
+			if x >= ic0 && x <= ic1 && y >= ir0 && y <= ir1 {
+				continue // interior cell (clearance may have changed)
+			}
+			gi := y*cols + x
+			if clr[gi] < minClr {
+				continue
+			}
+			cid := comp[gi]
+			if cid == 0 {
+				ng.rebuildComponents(ci)
+				return
+			}
+			if borderComp == 0 {
+				borderComp = cid
+				seedIdx = (y-by0)*bw + (x - bx0)
+			} else if cid != borderComp {
+				// Multiple components touch this window: obstacle addition/removal may bridge or split them.
+				ng.rebuildComponents(ci)
+				return
+			}
+			passableBorderCount++
+		}
+	}
+
+	if borderComp == 0 {
+		// Entire surrounding border ring is impassable (isolated pocket) -> safe fallback.
+		ng.rebuildComponents(ci)
+		return
+	}
+
+	// 2. Run a single local 4-connected BFS from seedIdx strictly inside [bx0..bx1] x [by0..by1].
+	visited := make([]bool, bw*bh)
+	queue := ng.bfsQueue[:0]
+	visited[seedIdx] = true
+	queue = append(queue, seedIdx)
+	reachedBorder := 0
+	for head := 0; head < len(queue); head++ {
+		li := queue[head]
+		lx := li % bw
+		ly := li / bw
+		gx := bx0 + lx
+		gy := by0 + ly
+		if gx < ic0 || gx > ic1 || gy < ir0 || gy > ir1 {
+			reachedBorder++
+		}
+		if lx > 0 {
+			nl := li - 1
+			if !visited[nl] && clr[gy*cols+(gx-1)] >= minClr {
+				visited[nl] = true
+				queue = append(queue, nl)
+			}
+		}
+		if lx+1 < bw {
+			nl := li + 1
+			if !visited[nl] && clr[gy*cols+(gx+1)] >= minClr {
+				visited[nl] = true
+				queue = append(queue, nl)
+			}
+		}
+		if ly > 0 {
+			nl := li - bw
+			if !visited[nl] && clr[(gy-1)*cols+gx] >= minClr {
+				visited[nl] = true
+				queue = append(queue, nl)
+			}
+		}
+		if ly+1 < bh {
+			nl := li + bw
+			if !visited[nl] && clr[(gy+1)*cols+gx] >= minClr {
+				visited[nl] = true
+				queue = append(queue, nl)
+			}
+		}
+	}
+	ng.bfsQueue = queue[:0]
+
+	if reachedBorder != passableBorderCount {
+		// Some border cell became disconnected locally (e.g. obstacle severed a bridge/chokepoint).
+		ng.rebuildComponents(ci)
+		return
+	}
+
+	// 3. Verify every passable interior cell was reached; if an isolated interior pocket exists, fall back.
+	for y := ir0; y <= ir1; y++ {
+		ly := y - by0
+		rowG := y * cols
+		rowL := ly * bw
+		for x := ic0; x <= ic1; x++ {
+			gi := rowG + x
+			if clr[gi] >= minClr && !visited[rowL+(x-bx0)] {
+				ng.rebuildComponents(ci)
+				return
+			}
+		}
+	}
+
+	// 4. Commit exact updated CompID inside [ic0..ic1] x [ir0..ir1].
+	for y := ir0; y <= ir1; y++ {
+		rowG := y * cols
+		for x := ic0; x <= ic1; x++ {
+			gi := rowG + x
+			if clr[gi] >= minClr {
+				comp[gi] = borderComp
+			} else {
+				comp[gi] = 0
+			}
+		}
+	}
+}
+
 func (ng *NavGrid) rebuildComponents(ci int) {
 	cols, rows := ng.Cols, ng.Rows
 	n := cols * rows
@@ -673,7 +810,7 @@ func (ng *NavGrid) rebuildComponents(ci int) {
 	clr := ng.Clearance[ci]
 
 	// 4-connected BFS is exact for 8-direction no-corner-cutting movement.
-	queue := make([]int, 0, 1024)
+	queue := ng.bfsQueue[:0]
 	var nextComp int32 = 1
 	for i := 0; i < n; i++ {
 		if comp[i] != 0 || clr[i] < minClr {
@@ -717,6 +854,7 @@ func (ng *NavGrid) rebuildComponents(ci int) {
 			}
 		}
 	}
+	ng.bfsQueue = queue[:0]
 }
 
 func computeBoundaryClearanceInto(impassable []bool, sw, sh int, cellSize float64, out []float32) {

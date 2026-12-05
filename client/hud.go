@@ -13,19 +13,90 @@ import (
 
 const topBarHeightPx float32 = 34.0
 
-// hudState tracks transient client-only HUD interaction state (turret placement mode).
+// hudState tracks transient client-only HUD interaction state (turret placement & idle cycling).
 type hudState struct {
 	buildTurretArmed bool
+	idleFacCursor    int
+	idleUnitCursor   int
+}
+
+// collectIdleLists returns deterministic ascending-ID slices of friendly idle factories
+// and idle combat vehicles for top-bar counters and '.' / ',' cycling.
+func collectIdleLists(snaps []sim.UnitSnapshot, playerTeam int) (idleFacs []*sim.UnitSnapshot, idleUnits []*sim.UnitSnapshot) {
+	for i := range snaps {
+		u := &snaps[i]
+		if !u.Kind.IsAlive() || u.Team != playerTeam {
+			continue
+		}
+		if u.Kind == sim.EntityStructure && u.IsFactory && len(u.BuildQueue) == 0 {
+			idleFacs = append(idleFacs, u)
+		} else if u.Kind == sim.EntityVehicle && u.Order.Kind == sim.OrderNone {
+			idleUnits = append(idleUnits, u)
+		}
+	}
+	return idleFacs, idleUnits
+}
+
+func (h *hudState) cycleIdleFactory(idleFacs []*sim.UnitSnapshot, sel *selectionState, cam *Camera) {
+	if len(idleFacs) == 0 || sel == nil {
+		return
+	}
+	idx := h.idleFacCursor % len(idleFacs)
+	h.idleFacCursor = (idx + 1) % len(idleFacs)
+	target := idleFacs[idx]
+	sel.clear()
+	sel.selected[target.ID] = true
+	h.buildTurretArmed = false
+	if cam != nil {
+		cam.X = target.Pos.X
+		cam.Y = target.Pos.Y
+		cam.Clamp()
+	}
+}
+
+func (h *hudState) cycleIdleUnit(idleUnits []*sim.UnitSnapshot, sel *selectionState, cam *Camera, selectAll bool) {
+	if len(idleUnits) == 0 || sel == nil {
+		return
+	}
+	sel.clear()
+	h.buildTurretArmed = false
+	if selectAll {
+		var sum vec.Vec2
+		for _, u := range idleUnits {
+			sel.selected[u.ID] = true
+			sum = sum.Add(u.Pos)
+		}
+		if cam != nil {
+			avg := sum.Scale(1.0 / float64(len(idleUnits)))
+			cam.X = avg.X
+			cam.Y = avg.Y
+			cam.Clamp()
+		}
+		return
+	}
+	idx := h.idleUnitCursor % len(idleUnits)
+	h.idleUnitCursor = (idx + 1) % len(idleUnits)
+	target := idleUnits[idx]
+	sel.selected[target.ID] = true
+	if cam != nil {
+		cam.X = target.Pos.X
+		cam.Y = target.Pos.Y
+		cam.Clamp()
+	}
 }
 
 // drawTopBar renders the thin full-width Phase 1 match HUD bar (stored resources, income/demand,
-// efficiency %, sector ownership count, match clock, Build Turret toggle, and Help button).
+// efficiency %, sector ownership count, match clock, Build Turret toggle, idle factory/unit
+// counters, pitch toggle, and Help button).
 func (h *hudState) drawTopBar(
 	ctx *ui.Context,
 	view sim.View,
+	snaps []sim.UnitSnapshot,
+	sel *selectionState,
 	cam *Camera,
 	playerTeam int,
 	paused bool,
+	spectator bool,
 	showHelp *bool,
 ) {
 	bar := ui.R(0, 0, ctx.ScreenW, ctx.S(topBarHeightPx))
@@ -88,13 +159,33 @@ func (h *hudState) drawTopBar(
 	clockTxt := fmt.Sprintf("%02d:%02d", totalSec/60, totalSec%60)
 	ui.DrawMonoText(clockTxt, int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), ctx.Style.TextPrimary)
 
-	// 5. Phase 1 "Build Turret" button (gun_turret)
-	x += ctx.S(64)
-	turDef := view.GameData().Units.Units["gun_turret"]
-	turLabel := fmt.Sprintf("[B] Turret (%.0f)", turDef.Cost)
-	btnRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(142), ctx.S(26))
-	if ctx.Button(btnRect, turLabel, h.buildTurretArmed, ui.TeamAccent(playerTeam)) {
-		h.buildTurretArmed = !h.buildTurretArmed
+	// 5. Phase 1 "Build Turret" button (gun_turret) + Idle Factory ('.') & Idle Army (',') counters
+	x += ctx.S(58)
+	if !spectator {
+		turDef := view.GameData().Units.Units["gun_turret"]
+		turLabel := fmt.Sprintf("[B] Turret (%.0f)", turDef.Cost)
+		btnRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(136), ctx.S(26))
+		if ctx.Button(btnRect, turLabel, h.buildTurretArmed, ui.TeamAccent(playerTeam)) {
+			h.buildTurretArmed = !h.buildTurretArmed
+		}
+		x += ctx.S(144)
+
+		idleFacs, idleUnits := collectIdleLists(snaps, playerTeam)
+		facAccent := rl.NewColor(246, 186, 68, 255)
+		facActive := len(idleFacs) > 0
+		facRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(86), ctx.S(26))
+		if ctx.Button(facRect, fmt.Sprintf("[.] Fac %d", len(idleFacs)), facActive, facAccent) {
+			h.cycleIdleFactory(idleFacs, sel, cam)
+		}
+		x += ctx.S(92)
+
+		unitAccent := rl.NewColor(96, 206, 248, 255)
+		unitActive := len(idleUnits) > 0
+		unitRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(92), ctx.S(26))
+		if ctx.Button(unitRect, fmt.Sprintf("[,] Idle %d", len(idleUnits)), unitActive, unitAccent) {
+			shift := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
+			h.cycleIdleUnit(idleUnits, sel, cam, shift)
+		}
 	}
 
 	// 6. Right side: PAUSED badge + clickable camera pitch preset button + Help button
@@ -131,6 +222,7 @@ func (h *hudState) drawFactoryPopup(
 	cam *Camera,
 	playerTeam int,
 	topOffset float32,
+	minimapRect ui.Rect,
 ) {
 	if world == nil || len(sel.selected) == 0 {
 		return
@@ -176,6 +268,18 @@ func (h *hudState) drawFactoryPopup(
 	}
 	if py+popH > ctx.ScreenH-ctx.S(10) {
 		py = ctx.ScreenH - popH - ctx.S(10)
+	}
+	// Never cover the minimap in the top-right corner
+	if minimapRect.W > 0 && minimapRect.H > 0 {
+		overlapsX := px < minimapRect.X+minimapRect.W && px+popW > minimapRect.X
+		overlapsY := py < minimapRect.Y+minimapRect.H && py+popH > minimapRect.Y
+		if overlapsX && overlapsY {
+			if minimapRect.X-popW-ctx.S(10) >= ctx.S(10) {
+				px = minimapRect.X - popW - ctx.S(10)
+			} else if minimapRect.Y+minimapRect.H+ctx.S(8)+popH <= ctx.ScreenH-ctx.S(10) {
+				py = minimapRect.Y + minimapRect.H + ctx.S(8)
+			}
+		}
 	}
 
 	panel := ui.R(px, py, popW, popH)
@@ -519,4 +623,21 @@ func drawMatchResultOverlay(ctx *ui.Context, view sim.View, playerTeam int) bool
 	btn := ui.R(panel.X+(panel.W-btnW)*0.5, panel.Y+panel.H-btnH-ctx.S(18), btnW, btnH)
 	clicked := ctx.Button(btn, "[R] Restart Match", false, accent)
 	return clicked || rl.IsKeyPressed(rl.KeyR)
+}
+
+// drawOpeningPauseBanner shows a compact non-blocking banner below the top bar when a human match
+// starts paused so the player can orient, queue units, and issue opening orders before starting.
+// Returns true when the player clicks the Start button.
+func drawOpeningPauseBanner(ctx *ui.Context, topOffset float32, playerTeam int) bool {
+	pw := ctx.S(528)
+	ph := ctx.S(36)
+	panel := ui.R((ctx.ScreenW-pw)*0.5, topOffset+ctx.S(10), pw, ph)
+	ctx.Panel(panel)
+	accent := ui.TeamAccent(playerTeam)
+	rl.DrawRectangle(int32(panel.X), int32(panel.Y), 4, int32(panel.H), accent)
+
+	ctx.Label(panel.X+ctx.S(14), panel.Y+ctx.S(10), "Match paused — queue units & give opening orders", 13, ctx.Style.TextPrimary)
+	btnW := ctx.S(136)
+	btn := ui.R(panel.X+panel.W-btnW-ctx.S(8), panel.Y+ctx.S(5), btnW, ctx.S(26))
+	return ctx.Button(btn, "[Space] Start Match", true, accent)
 }

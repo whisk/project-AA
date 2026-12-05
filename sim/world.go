@@ -156,6 +156,13 @@ type World struct {
 	order      []uint32 // strictly ascending UnitID order; never iterate Go maps in sim logic
 	nextUnitID uint32
 
+	// Per-tick deterministic pointer caches (ascending UnitID order, rebuilt from w.order)
+	// eliminating O(N^2) map lookups across static rocks/scrap in steering, LOF, and projectiles.
+	trafficUnits  []*Unit // living vehicles + dynamic pushable boulders
+	lofBlockers   []*Unit // non-scrap, non-alive entities (rocks, buildings, Tier-1/2 wrecks)
+	hittableUnits []*Unit // all non-scrap entities (living + wrecks + obstacles)
+	aliveTeam     [2][]*Unit
+
 	pendingGroups  map[uint32]*pendingGroupPath
 	nextGroupReqID uint32
 
@@ -166,6 +173,7 @@ type World struct {
 	shots         []ShotEvent
 	disableCombat bool
 	hasHQs        bool
+	hqAlive       [2]bool
 	winner        int            // -1 ongoing, 0 blue wins, 1 red wins, 2 draw
 	onTickHook    func(w *World) // optional deterministic scene script hook (used by sandbox scenes)
 }
@@ -240,6 +248,14 @@ func (w *World) SectorOwner(sectorID int) int {
 		return -1
 	}
 	return w.capture.Owner(sectorID)
+}
+
+// HQAlive reports whether player's HQ is currently standing (O(1), zero allocations).
+func (w *World) HQAlive(player int) bool {
+	if !w.hasHQs || player < 0 || player >= 2 {
+		return true
+	}
+	return w.hqAlive[player]
 }
 
 // Winner returns -1 while the match is ongoing, 0 if player 0 (Blue) won, 1 if player 1 (Red) won,
@@ -616,6 +632,7 @@ func (w *World) Step() {
 	}
 
 	// 3b. Budgeted HPA* pathfinding and physics steering for ordered vehicles
+	w.rebuildTrafficCache()
 	w.stepPathfindingAndSteering()
 
 	// 4. Advance hybrid 2D+vertical physics
@@ -624,6 +641,7 @@ func (w *World) Step() {
 	// 5. Sync physics poses, update 3D debris tumble, suspension bobbing, and water/Tier-3 lifecycle
 	var toRemove []uint32
 	var tier3IDs []uint32
+	var wreckIDs []uint32
 	for _, id := range w.order {
 		u := w.units[id]
 		if u.Static {
@@ -658,9 +676,17 @@ func (w *World) Step() {
 			continue
 		}
 
-		// ONLY Tier-3 small scrap shards gradually shrink & disappear
-		if u.Kind.IsScrap() {
-			tier3IDs = append(tier3IDs, id)
+		// Track Tier-1/2 vehicle wrecks & detached parts for extreme late-game high-water capping
+		if u.Kind == EntityWreck && !u.PartKind.IsRockPart() {
+			wreckIDs = append(wreckIDs, id)
+		}
+
+		// Tier-3 scrap shards (and any oldest excess vehicle wrecks flagged past the high-water cap)
+		// gradually shrink & disappear cleanly over shrinkWindow seconds.
+		if u.Kind.IsScrap() || u.FadeTimer > 0 {
+			if u.Kind.IsScrap() {
+				tier3IDs = append(tier3IDs, id)
+			}
 			u.FadeTimer -= dt
 			const shrinkWindow = 4.0
 			if u.FadeTimer <= 0 {
@@ -678,6 +704,18 @@ func (w *World) Step() {
 		for i := 0; i < excess; i++ {
 			if u := w.units[tier3IDs[i]]; u != nil && u.FadeTimer > 2.5 {
 				u.FadeTimer = 2.5
+			}
+		}
+	}
+
+	// Keep 15-30 minute full-map matches bounded smoothly: Tier-1/2 wrecks persist normally,
+	// and only once total vehicle wrecks/parts exceed 220 do the oldest excess gently fade over 4s.
+	const maxVehicleWrecks = 220
+	if len(wreckIDs) > maxVehicleWrecks {
+		excess := len(wreckIDs) - maxVehicleWrecks
+		for i := 0; i < excess; i++ {
+			if u := w.units[wreckIDs[i]]; u != nil && u.FadeTimer <= 0 {
+				u.FadeTimer = 4.0
 			}
 		}
 	}
@@ -703,6 +741,7 @@ func (w *World) Step() {
 	w.applyContactDamage()
 
 	// 7b. Turret aiming, nearest-target auto-targeting, ballistic firing & projectile impacts
+	w.rebuildCombatCaches()
 	w.stepCombat(dt)
 
 	// 7c. Flag capture, flow economy with proportional slowdown, factory production & turret building
@@ -752,6 +791,41 @@ func (w *World) Step() {
 	w.blasts = keep
 
 	w.tick++
+}
+
+// rebuildTrafficCache builds a compact ascending-ID pointer slice of living vehicles and
+// dynamic pushable boulders for O(1)-lookup local traffic avoidance.
+func (w *World) rebuildTrafficCache() {
+	w.trafficUnits = w.trafficUnits[:0]
+	for _, id := range w.order {
+		u := w.units[id]
+		if u.Kind.IsVehicle() || (u.PartKind == PartBoulder && !u.Static) {
+			w.trafficUnits = append(w.trafficUnits, u)
+		}
+	}
+}
+
+// rebuildCombatCaches builds compact ascending-ID pointer slices for targeting, LOF ray checks,
+// and swept projectile collision tests without scanning unrelated rocks/scrap via map lookups.
+func (w *World) rebuildCombatCaches() {
+	w.lofBlockers = w.lofBlockers[:0]
+	w.hittableUnits = w.hittableUnits[:0]
+	w.aliveTeam[0] = w.aliveTeam[0][:0]
+	w.aliveTeam[1] = w.aliveTeam[1][:0]
+	for _, id := range w.order {
+		u := w.units[id]
+		if u.Kind.IsScrap() {
+			continue
+		}
+		w.hittableUnits = append(w.hittableUnits, u)
+		if u.Kind.IsAlive() {
+			if u.HP > 0 && !u.Indestructible && (u.Team == 0 || u.Team == 1) {
+				w.aliveTeam[u.Team] = append(w.aliveTeam[u.Team], u)
+			}
+		} else {
+			w.lofBlockers = append(w.lofBlockers, u)
+		}
+	}
 }
 
 func (w *World) applyLandingImpacts() {
