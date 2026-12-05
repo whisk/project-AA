@@ -1097,6 +1097,9 @@ func (w *World) blastBlockedByTerrain(p0 vec.Vec2, z0 float64, p1 vec.Vec2, z1 f
 
 // StateHash returns a bit-exact SHA-256 hex digest of all dynamic body states in ID order.
 func (w *World) StateHash() string {
+	if w == nil {
+		return ""
+	}
 	h := sha256.New()
 	var buf [8]byte
 	writeF64 := func(v float64) {

@@ -167,6 +167,10 @@ func (h *hudState) drawTopBar(
 		btnRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(136), ctx.S(26))
 		if ctx.Button(btnRect, turLabel, h.buildTurretArmed, ui.TeamAccent(playerTeam)) {
 			h.buildTurretArmed = !h.buildTurretArmed
+			if h.buildTurretArmed && sel != nil {
+				sel.attackMoveArmed = false
+				sel.attackGroundArmed = false
+			}
 		}
 		x += ctx.S(144)
 
@@ -183,8 +187,7 @@ func (h *hudState) drawTopBar(
 		unitActive := len(idleUnits) > 0
 		unitRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(92), ctx.S(26))
 		if ctx.Button(unitRect, fmt.Sprintf("[,] Idle %d", len(idleUnits)), unitActive, unitAccent) {
-			shift := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
-			h.cycleIdleUnit(idleUnits, sel, cam, shift)
+			h.cycleIdleUnit(idleUnits, sel, cam, ctx.ShiftDown)
 		}
 	}
 

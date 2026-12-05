@@ -1322,3 +1322,113 @@ func BenchmarkWorldStep_150Units50Wrecks(b *testing.B) {
 		w.Step()
 	}
 }
+
+// TestTwoMediumTanksClearNarrowRockGapWithBoulder reproduces the narrow-rock-pass + loose-boulder
+// scenario and verifies two medium tanks clear the bottleneck cleanly without pinching or stalling.
+func TestTwoMediumTanksClearNarrowRockGapWithBoulder(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_tiny")
+	if err != nil {
+		t.Fatalf("load phase1_tiny: %v", err)
+	}
+	// Place two large static rock outcrops flanking a narrow pass along Y=64 (matching real rock-gap geometry)
+	makeOctagon := func(cx, cy, r float64) []vec.Vec2 {
+		pts := make([]vec.Vec2, 8)
+		for i := 0; i < 8; i++ {
+			a := float64(i) * (math.Pi / 4.0)
+			pts[i] = vec.V2(cx+math.Cos(a)*r, cy+math.Sin(a)*r)
+		}
+		return pts
+	}
+	pkg.Meta.Obstacles = []mapfmt.ObstacleSpec{
+		{ID: 1001, Type: "rock", Pos: vec.V2(64, 51), Scale: 6.5, Height: 6.0, Polygon: makeOctagon(64, 51, 6.5)},
+		{ID: 1002, Type: "rock", Pos: vec.V2(64, 77), Scale: 6.5, Height: 6.0, Polygon: makeOctagon(64, 77, 6.5)},
+	}
+	ter := terrain.New(pkg, gd)
+	w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 55, PhysFactory: box2d.New, DisableCombat: true})
+	defer w.Destroy()
+
+	// Loose pushable boulder sitting right in the narrow rock pass
+	w.SpawnBoulder(vec.V2(64, 64), 1.6, 2.2)
+
+	id1 := w.SpawnUnit("medium_tank", 0, vec.V2(42, 61.5), 0, false)
+	id2 := w.SpawnUnit("medium_tank", 0, vec.V2(42, 66.5), 0, false)
+
+	goal := vec.V2(92, 64)
+	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{id1, id2}, Target: goal})
+
+	stuckAnoms := 0
+	for tick := 0; tick < 420; tick++ { // 14s
+		w.Step()
+		for _, ev := range w.DrainEvents() {
+			if ev.Kind == "unit_stuck" {
+				stuckAnoms++
+			}
+		}
+	}
+
+	if stuckAnoms > 0 {
+		t.Fatalf("expected 0 unit_stuck anomalies clearing boulder gap, got %d", stuckAnoms)
+	}
+	for _, u := range w.Units() {
+		if u.ID == id1 || u.ID == id2 {
+			if u.Pos.X < 78.0 {
+				t.Fatalf("medium tank %d failed to clear narrow boulder gap: pos=(%.1f,%.1f)", u.ID, u.Pos.X, u.Pos.Y)
+			}
+		}
+	}
+}
+
+// TestFillUnitsReusesBackingSlice verifies World.FillUnits matches World.Units without
+// reallocating the caller's snapshot slice across steady-state frames.
+func TestFillUnitsReusesBackingSlice(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_main")
+	if err != nil {
+		t.Fatalf("load phase1_main: %v", err)
+	}
+	ter := terrain.New(pkg, gd)
+	w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 9, PhysFactory: box2d.New})
+	defer w.Destroy()
+	w.SpawnStarterSquads()
+
+	ref := w.Units()
+	buf := w.FillUnits(nil)
+	if len(buf) != len(ref) {
+		t.Fatalf("FillUnits len %d != Units len %d", len(buf), len(ref))
+	}
+	origCap := cap(buf)
+	origPtr := &buf[0]
+
+	buf = w.FillUnits(buf[:0])
+	if cap(buf) != origCap || &buf[0] != origPtr {
+		t.Fatalf("expected FillUnits to reuse caller backing array without reallocating")
+	}
+}
+
+// TestWorldStateHashSafeAfterDestroy ensures calling StateHash on a destroyed world
+// (whose physics backend is nil) returns a hash safely instead of panicking.
+func TestWorldStateHashSafeAfterDestroy(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_main")
+	if err != nil {
+		t.Fatalf("load phase1_main: %v", err)
+	}
+	ter := terrain.New(pkg, gd)
+	w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 10, PhysFactory: box2d.New})
+	w.Step()
+	w.Destroy()
+	w.Destroy() // idempotent
+	if h := w.StateHash(); h == "" {
+		t.Fatalf("expected non-empty deterministic hash even after Destroy")
+	}
+}

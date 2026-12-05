@@ -44,7 +44,7 @@ func (sb *sandboxState) handleInput(
 		return nil
 	}
 
-	shiftDown := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
+	shiftDown := act.ShiftDown
 	team := sb.spawnTeam
 	if shiftDown {
 		team = 1 - team

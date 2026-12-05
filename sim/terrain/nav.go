@@ -277,7 +277,7 @@ func (ng *NavGrid) SetWreckFootprints(wrecks []WreckFootprint) {
 
 	cs := float64(NavCellSize)
 	for _, wr := range wrecks {
-		rad := wr.Radius + 0.6
+		rad := wr.Radius + 1.1
 		c0 := clampInt(int(math.Floor((wr.Pos.X-rad)/cs)), 0, ng.Cols-1)
 		c1 := clampInt(int(math.Floor((wr.Pos.X+rad)/cs)), 0, ng.Cols-1)
 		r0 := clampInt(int(math.Floor((wr.Pos.Y-rad)/cs)), 0, ng.Rows-1)

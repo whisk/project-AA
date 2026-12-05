@@ -160,6 +160,13 @@ void main() {
 }
 `
 
+// Standalone pointer-free uniform scratch buffers (cannot be embedded inside structs holding
+// Go pointers or Go 1.24 cgo pointer checks reject passing slices of them to SetShaderValue).
+var (
+	uniformF1   [1]float32
+	uniformVec3 [3]float32
+)
+
 // litShader encapsulates a compiled unitLitVS/unitLitFS shader program, its raylib Material,
 // and its uniform locations (shared by UnitRenderer and TerrainRenderer static map markers).
 type litShader struct {
@@ -209,21 +216,27 @@ func (ls *litShader) bindShadow(sm *ShadowMap) {
 	if sm != nil && sm.Valid() {
 		ls.material.GetMap(rl.MapNormal).Texture = sm.DepthTexture()
 		rl.SetShaderValueMatrix(ls.shader, ls.locLightVP, sm.LightVP())
-		rl.SetShaderValue(ls.shader, ls.locShadowEnabled, []float32{1.0}, rl.ShaderUniformFloat)
-		rl.SetShaderValue(ls.shader, ls.locShadowTexelSize, []float32{1.0 / float32(sm.Size())}, rl.ShaderUniformFloat)
+		uniformF1[0] = 1.0
+		rl.SetShaderValue(ls.shader, ls.locShadowEnabled, uniformF1[:], rl.ShaderUniformFloat)
+		uniformF1[0] = 1.0 / float32(sm.Size())
+		rl.SetShaderValue(ls.shader, ls.locShadowTexelSize, uniformF1[:], rl.ShaderUniformFloat)
 	} else {
 		ls.material.GetMap(rl.MapNormal).Texture = rl.Texture2D{}
-		rl.SetShaderValue(ls.shader, ls.locShadowEnabled, []float32{0.0}, rl.ShaderUniformFloat)
+		uniformF1[0] = 0.0
+		rl.SetShaderValue(ls.shader, ls.locShadowEnabled, uniformF1[:], rl.ShaderUniformFloat)
 	}
 }
 
 func (ls *litShader) setPalette(hull, accent [3]float32) {
-	rl.SetShaderValue(ls.shader, ls.locTeamColor, hull[:], rl.ShaderUniformVec3)
-	rl.SetShaderValue(ls.shader, ls.locTeamAccent, accent[:], rl.ShaderUniformVec3)
+	uniformVec3 = hull
+	rl.SetShaderValue(ls.shader, ls.locTeamColor, uniformVec3[:], rl.ShaderUniformVec3)
+	uniformVec3 = accent
+	rl.SetShaderValue(ls.shader, ls.locTeamAccent, uniformVec3[:], rl.ShaderUniformVec3)
 }
 
 func (ls *litShader) setAlpha(a float32) {
-	rl.SetShaderValue(ls.shader, ls.locAlphaMult, []float32{a}, rl.ShaderUniformFloat)
+	uniformF1[0] = a
+	rl.SetShaderValue(ls.shader, ls.locAlphaMult, uniformF1[:], rl.ShaderUniformFloat)
 }
 
 func (ls *litShader) unload() {

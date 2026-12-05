@@ -377,7 +377,7 @@ func (m *minimapWidget) HandleInput(
 				factories = append(factories, u.ID)
 			}
 		}
-		shiftQueue := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
+		shiftQueue := act.ShiftDown
 		if len(vehicles) > 0 {
 			kind := sim.CmdMove
 			if sel.attackMoveArmed {

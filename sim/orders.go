@@ -882,21 +882,48 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 		return true
 	}
 
-	chooseFlank := func(lat float64) float64 {
-		side := 1.0
+	// chooseFlank picks the clearer, ally-free passable flank around blockerID (+1 starboard,
+	// -1 port), returning 0 when neither side has room (so units don't steer into rock walls).
+	chooseFlank := func(lat float64, blockerID uint32) float64 {
+		preferred := 1.0
 		if lat > 0.15 {
-			side = -1.0 // blocker is to our right -> pass on the left
+			preferred = -1.0 // blocker is to our right -> prefer passing on the left
 		}
-		probe := u.Pos.Add(rightDir.Scale(side * (u.Radius + 2.4)))
-		pcx, pcy := w.nav.WorldToCell(probe)
-		if !w.nav.Passable(ci, pcx, pcy) {
-			altProbe := u.Pos.Add(rightDir.Scale(-side * (u.Radius + 2.4)))
-			acx, acy := w.nav.WorldToCell(altProbe)
-			if w.nav.Passable(ci, acx, acy) {
-				side = -side
+		probeDist := u.Radius + 2.4
+		scoreSide := func(side float64) (float64, bool) {
+			if !flankSafe(side, probeDist) {
+				return -1e9, false
 			}
+			probe := u.Pos.Add(rightDir.Scale(side * probeDist))
+			pcx, pcy := w.nav.WorldToCell(probe)
+			clr := math.Min(12.0, float64(w.nav.Clearance[ci][pcy*w.nav.Cols+pcx]))
+			score := clr
+			if side == preferred {
+				score += 1.6
+			}
+			// Penalize flanks already occupied by another vehicle so allies don't pinch each other
+			for _, other := range w.trafficUnits {
+				if other.ID == u.ID || other.ID == blockerID || !other.Kind.IsVehicle() {
+					continue
+				}
+				minGap := u.Radius + other.Radius + 1.3
+				if probe.DistSq(other.Pos) < minGap*minGap {
+					score -= 9.0
+					break
+				}
+			}
+			return score, true
 		}
-		return side
+
+		sPref, okPref := scoreSide(preferred)
+		sAlt, okAlt := scoreSide(-preferred)
+		if !okPref && !okAlt {
+			return 0
+		}
+		if okPref && (!okAlt || sPref >= sAlt) {
+			return preferred
+		}
+		return -preferred
 	}
 
 	for _, o := range w.trafficUnits {
@@ -933,12 +960,15 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 		d := math.Sqrt(dSq)
 		prox := vec.Clamp(1.0-d/lookDist, 0, 1)
 
-		// 0. Loose pushable boulder directly ahead: S/M tanks curve cleanly around (L/XL can push through)
+		// 0. Loose pushable boulder directly ahead: S/M tanks curve around clear ally-free flank;
+		//    if both flanks are pinched in a narrow rock gap (side == 0), M tanks push straight through.
 		if isBoulder {
 			if ci <= 1 && ahead > 0 && d < combR*2.8 && math.Abs(lat) <= corridorW {
-				side := chooseFlank(lat)
-				strength := (0.60 + 0.85*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
-				deflect += side * strength
+				side := chooseFlank(lat, o.ID)
+				if side != 0 {
+					strength := (0.60 + 0.85*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
+					deflect += side * strength
+				}
 			}
 			continue
 		}
@@ -980,18 +1010,27 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 		// 2. Stationary/parked/holding vehicle directly ahead: sidestep toward clearer passable flank
 		stationary := o.order.Kind == OrderNone || o.order.Kind == OrderHoldPosition || o.Vel.LenSq() < 0.64
 		if stationary && ahead > 0 && d < combR*3.0 && math.Abs(lat) <= corridorW {
-			side := chooseFlank(lat)
-			strength := (0.55 + 0.75*prox) * (1.0 - math.Abs(lat)/(corridorW*1.1))
-			deflect += side * strength
+			side := chooseFlank(lat, o.ID)
+			if side != 0 {
+				strength := (0.55 + 0.75*prox) * (1.0 - math.Abs(lat)/(corridorW*1.1))
+				deflect += side * strength
+			}
 			continue
 		}
 
 		// 3. Slower or heavier moving vehicle blocking/crossing directly ahead: overtake smoothly
 		oFwd := o.Vel.Dot(wantDir)
 		if ahead > 0 && d < combR*2.6 && math.Abs(lat) <= corridorW && (oFwd < maxSpeed*0.72 || o.Mass > u.Mass*1.5) {
-			side := chooseFlank(lat)
-			strength := (0.55 + 0.95*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
-			deflect += side * strength
+			side := chooseFlank(lat, o.ID)
+			if side != 0 {
+				strength := (0.55 + 0.95*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
+				deflect += side * strength
+			} else if spaceFactor < 0.45 && ahead > 0.25 && oFwd >= 0 {
+				// Tight rock bottleneck with no safe passing lane: yield smoothly behind the lead tank
+				if spdScale > 0.30 {
+					spdScale = 0.30
+				}
+			}
 			continue
 		}
 
@@ -1016,8 +1055,11 @@ func (w *World) applyTrafficPassing(u *Unit, ci int, wantDir vec.Vec2, wpDist, m
 			// Gentle convoy tailgating cushion when directly behind a same-direction ally
 			if ahead > 0.2 && ahead < combR+1.35 && math.Abs(lat) < combR*0.85 && oFwd > 0.5 && maxSpeed > 0.1 {
 				gapRatio := vec.Clamp((ahead-combR)/1.35, 0, 1)
-				// Match leader's forward speed smoothly (floored at 0.50 so convoys keep flowing)
-				targetRatio := vec.Clamp((oFwd/maxSpeed)*(0.72+0.28*gapRatio), 0.50, 1.0)
+				floorRatio := 0.50
+				if spaceFactor < 0.45 {
+					floorRatio = 0.25 // tight rock pass: yield cleanly so lead tank clears the gap first
+				}
+				targetRatio := vec.Clamp((oFwd/maxSpeed)*(0.72+0.28*gapRatio), floorRatio, 1.0)
 				if targetRatio < spdScale {
 					spdScale = targetRatio
 				}

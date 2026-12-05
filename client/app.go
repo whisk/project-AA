@@ -196,6 +196,7 @@ func Run(view sim.View, cfg AppConfig) error {
 	rl.SetTraceLogLevel(rl.LogWarning)
 	rl.SetConfigFlags(rl.FlagWindowHighdpi | rl.FlagWindowResizable | rl.FlagMsaa4xHint | rl.FlagVsyncHint)
 	rl.InitWindow(cfg.Width, cfg.Height, cfg.Title)
+	rl.SetExitKey(0) // Esc is used in-game to cancel help/placement/selection, never to silently quit!
 	defer rl.CloseWindow()
 	ui.InitFonts()
 	defer ui.UnloadFonts()
@@ -207,6 +208,9 @@ func Run(view sim.View, cfg AppConfig) error {
 		view = world
 	}
 	defer func() {
+		if cfg.Telemetry != nil && world != nil {
+			cfg.Telemetry.SetFinalState(world)
+		}
 		if world != nil && world != cfg.World {
 			world.Destroy()
 		}
@@ -231,6 +235,19 @@ func Run(view sim.View, cfg AppConfig) error {
 	var perf perfStats
 	var toastText string
 	var toastTimer float64
+
+	// Reusable per-frame buffers eliminating ~15-30 MB/s of GC churn across 60 fps frames.
+	var snapsBuf []sim.UnitSnapshot
+	var renderItemsBuf []render.UnitRenderItem
+	snapsValid := false
+	refreshSnaps := func() {
+		if world != nil {
+			snapsBuf = world.FillUnits(snapsBuf[:0])
+		} else {
+			snapsBuf = view.Units()
+		}
+		snapsValid = true
+	}
 
 	paused := cfg.StartPaused
 	awaitingMatchStart := cfg.StartPaused
@@ -300,8 +317,11 @@ func Run(view sim.View, cfg AppConfig) error {
 
 		hoverPos, hoverOK := cam.PickTerrain(act.MouseFBX, act.MouseFBY, fbW, fbH, ter)
 
-		// Snapshot live units for selection/picking & prune dead entries
-		snapsPre := view.Units()
+		// Reuse cached unit snapshots across non-step frames (60 fps vs 30 Hz sim / pause -> 0 allocs)
+		if !snapsValid {
+			refreshSnaps()
+		}
+		snapsPre := snapsBuf
 		sel.prune(snapsPre)
 
 		// Simulation controls (active pause, game speed, selection/orders, sandbox)
@@ -338,8 +358,7 @@ func Run(view sim.View, cfg AppConfig) error {
 				}
 				if rl.IsKeyPressed(rl.KeyComma) {
 					_, idleUnits := collectIdleLists(snapsPre, playerTeam)
-					shift := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
-					hud.cycleIdleUnit(idleUnits, sel, cam, shift)
+					hud.cycleIdleUnit(idleUnits, sel, cam, act.ShiftDown)
 				}
 			}
 			showTopBar := !cfg.Sandbox
@@ -372,8 +391,7 @@ func Run(view sim.View, cfg AppConfig) error {
 							Target: hoverPos.XY(),
 						})
 						sel.setPing(hoverPos, rl.NewColor(84, 232, 134, 255))
-						shiftDown := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
-						if !shiftDown {
+						if !act.ShiftDown {
 							hud.buildTurretArmed = false
 						}
 					}
@@ -396,6 +414,7 @@ func Run(view sim.View, cfg AppConfig) error {
 					minimap.Rebuild(view)
 					sel.clear()
 					hud.buildTurretArmed = false
+					snapsValid = false
 					accum = 0
 				}
 			}
@@ -437,12 +456,13 @@ func Run(view sim.View, cfg AppConfig) error {
 		}
 
 		minX, minY, maxX, maxY := cam.VisibleBounds(aspect)
-		snaps := snapsPre
-		if didStep {
-			snaps = view.Units()
-			sel.prune(snaps)
+		if didStep || !snapsValid {
+			refreshSnaps()
+			sel.prune(snapsBuf)
 		}
-		renderItems := buildRenderItems(snaps, alpha)
+		snaps := snapsBuf
+		renderItemsBuf = buildRenderItemsInto(renderItemsBuf[:0], snaps, alpha)
+		renderItems := renderItemsBuf
 
 		animTime := rl.GetTime()
 		rl.BeginDrawing()
@@ -468,7 +488,7 @@ func Run(view sim.View, cfg AppConfig) error {
 		}
 
 		// 2D screen-space HP & construction bars (damaged/selected/constructing units; Alt shows all living units)
-		showAllHP := rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt)
+		showAllHP := act.AltDown
 		if len(snaps) > 0 {
 			drawUnitStatusBars(snaps, alpha, cam, sel, showAllHP)
 		}
@@ -478,6 +498,7 @@ func Run(view sim.View, cfg AppConfig) error {
 		tUI := time.Now()
 		uiCtx.BeginFrame(1.0)
 		uiCtx.SyncInput(act.MouseScreenX, act.MouseScreenY, act.SelectClick, act.OrderClick, act.LeftDown)
+		uiCtx.ShiftDown = act.ShiftDown
 		showTopBar := world != nil && !cfg.Sandbox
 		topOffset := float32(0)
 		if showTopBar {
@@ -520,16 +541,16 @@ func Run(view sim.View, cfg AppConfig) error {
 		if showTopBar && view.Winner() >= 0 {
 			if drawMatchResultOverlay(uiCtx, view, 0) && cfg.ResetWorld != nil {
 				if nw, err := cfg.ResetWorld(); err == nil && nw != nil {
+					if cfg.Telemetry != nil {
+						cfg.Telemetry.SetFinalState(world)
+						cfg.Telemetry.ResetForNewMatch(0)
+					}
 					world.Destroy()
 					world = nw
 					view = world
 					ter = view.Terrain()
 					sr.rebuildTerrain(view)
 					minimap.Rebuild(view)
-					if cfg.Telemetry != nil {
-						cfg.Telemetry.SetFinalState(world)
-						cfg.Telemetry.ResetForNewMatch(0)
-					}
 					if cfg.OnReset != nil {
 						cfg.OnReset()
 					}
@@ -537,6 +558,7 @@ func Run(view sim.View, cfg AppConfig) error {
 					hud.buildTurretArmed = false
 					paused = cfg.StartPaused
 					awaitingMatchStart = cfg.StartPaused
+					snapsValid = false
 					accum = 0
 					if len(ter.Meta.HQs) > 0 {
 						cam.X = ter.Meta.HQs[0].Pos.X + 16
@@ -571,9 +593,6 @@ func Run(view sim.View, cfg AppConfig) error {
 		}
 	}
 
-	if cfg.Telemetry != nil && world != nil {
-		cfg.Telemetry.SetFinalState(world)
-	}
 	return nil
 }
 
@@ -664,10 +683,19 @@ func drawAttackMoveReticle2D(mx, my float32, col rl.Color) {
 }
 
 func buildRenderItems(snaps []sim.UnitSnapshot, alpha float64) []render.UnitRenderItem {
+	return buildRenderItemsInto(nil, snaps, alpha)
+}
+
+func buildRenderItemsInto(dst []render.UnitRenderItem, snaps []sim.UnitSnapshot, alpha float64) []render.UnitRenderItem {
 	if len(snaps) == 0 {
-		return nil
+		return dst[:0]
 	}
-	items := make([]render.UnitRenderItem, 0, len(snaps))
+	if cap(dst) < len(snaps) {
+		dst = make([]render.UnitRenderItem, 0, len(snaps))
+	} else {
+		dst = dst[:0]
+	}
+	items := dst
 	for i := range snaps {
 		u := &snaps[i]
 		// HQs and sector factories are rendered via TerrainRenderer.drawMapMarkers with dedicated meshes

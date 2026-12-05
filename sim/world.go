@@ -280,11 +280,22 @@ func (w *World) Winner() int {
 
 // Units returns deterministic read-only snapshots of all living units, wrecks, obstacles, and scrap.
 func (w *World) Units() []UnitSnapshot {
+	return w.FillUnits(nil)
+}
+
+// FillUnits appends deterministic read-only snapshots of all entities into dst (reusing its
+// backing capacity to avoid per-frame allocations in the client render loop).
+func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 	sinkMax := w.gd.Physics.WaterSinkSeconds
 	if sinkMax <= 0 {
 		sinkMax = 3.0
 	}
-	out := make([]UnitSnapshot, 0, len(w.order))
+	if cap(dst) < len(w.order) {
+		dst = make([]UnitSnapshot, 0, len(w.order))
+	} else {
+		dst = dst[:0]
+	}
+	out := dst
 	for _, id := range w.order {
 		u := w.units[id]
 		var wps []vec.Vec2
@@ -1127,6 +1138,8 @@ func (w *World) StateHash() string {
 		}
 	}
 	writeU64(uint64(int64(w.winner)))
-	h.Write([]byte(w.phys.StateHash()))
+	if w.phys != nil {
+		h.Write([]byte(w.phys.StateHash()))
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }

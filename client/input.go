@@ -60,6 +60,10 @@ type FrameActions struct {
 	SelectClick  bool
 	LeftDown     bool
 	LeftReleased bool
+	ShiftDown    bool
+	AltDown      bool
+	CtrlDown     bool
+	CmdDown      bool
 	MouseFBX     float64
 	MouseFBY     float64
 	MouseScreenX float32
@@ -93,22 +97,25 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 	ny := vec.Clamp(fbY/math.Max(1, fbH), 0, 1)
 
 	// 1. Keyboard panning (Arrow keys; A/S/H are dedicated to unit orders)
+	focused := rl.IsWindowFocused()
 	var panX, panY float64
-	if rl.IsKeyDown(rl.KeyUp) {
-		panY -= 1
-	}
-	if rl.IsKeyDown(rl.KeyDown) {
-		panY += 1
-	}
-	if rl.IsKeyDown(rl.KeyLeft) {
-		panX -= 1
-	}
-	if rl.IsKeyDown(rl.KeyRight) {
-		panX += 1
+	if focused {
+		if rl.IsKeyDown(rl.KeyUp) {
+			panY -= 1
+		}
+		if rl.IsKeyDown(rl.KeyDown) {
+			panY += 1
+		}
+		if rl.IsKeyDown(rl.KeyLeft) {
+			panX -= 1
+		}
+		if rl.IsKeyDown(rl.KeyRight) {
+			panX += 1
+		}
 	}
 
 	// Edge scrolling (only when window is focused and mouse is inside window near edges)
-	if in.EdgeScroll && rl.IsWindowFocused() && rl.IsCursorOnScreen() {
+	if in.EdgeScroll && focused && rl.IsCursorOnScreen() {
 		const margin = 12.0
 		if float64(mouse.X) >= 0 && float64(mouse.X) < margin {
 			panX -= 1
@@ -139,11 +146,13 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 		cam.CyclePitch()
 	}
 	const pitchRate = 28.0
-	if rl.IsKeyDown(rl.KeyQ) || rl.IsKeyDown(rl.KeyPageDown) {
-		cam.TargetPitchDeg = vec.Clamp(cam.TargetPitchDeg-pitchRate*dt, MinCameraPitchDeg, MaxCameraPitchDeg)
-	}
-	if rl.IsKeyDown(rl.KeyE) || rl.IsKeyDown(rl.KeyPageUp) {
-		cam.TargetPitchDeg = vec.Clamp(cam.TargetPitchDeg+pitchRate*dt, MinCameraPitchDeg, MaxCameraPitchDeg)
+	if focused {
+		if rl.IsKeyDown(rl.KeyQ) || rl.IsKeyDown(rl.KeyPageDown) {
+			cam.TargetPitchDeg = vec.Clamp(cam.TargetPitchDeg-pitchRate*dt, MinCameraPitchDeg, MaxCameraPitchDeg)
+		}
+		if rl.IsKeyDown(rl.KeyE) || rl.IsKeyDown(rl.KeyPageUp) {
+			cam.TargetPitchDeg = vec.Clamp(cam.TargetPitchDeg+pitchRate*dt, MinCameraPitchDeg, MaxCameraPitchDeg)
+		}
 	}
 	cam.StepPitch(dt)
 
@@ -155,14 +164,15 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 		}
 	}
 
-	altDown := rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt)
-	ctrlDown := rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl)
+	mods := currentModifiers()
+	altDown := mods.alt
+	ctrlDown := mods.ctrl
 	ev := drainTrackpadEvents()
 	tapAlt := altDown || ev.leftDownAlt
 	tapCtrl := ctrlDown || ev.leftDownCtrl
 
-	rawLeftDown := rl.IsMouseButtonDown(rl.MouseButtonLeft) && !altDown && !ctrlDown
-	rawLeftPressed := rl.IsMouseButtonPressed(rl.MouseButtonLeft) && !altDown && !ctrlDown
+	rawLeftDown := focused && rl.IsMouseButtonDown(rl.MouseButtonLeft) && !altDown && !ctrlDown
+	rawLeftPressed := focused && rl.IsMouseButtonPressed(rl.MouseButtonLeft) && !altDown && !ctrlDown
 	rawLeftReleased := rl.IsMouseButtonReleased(rl.MouseButtonLeft)
 	nativeLeftDown := ev.leftDownCount > 0 && !tapAlt && !tapCtrl
 	nativeLeftUp := ev.leftUpCount > 0
@@ -201,6 +211,10 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 
 	// 5. Order / select clicks & same-frame macOS trackpad tap-to-click capture
 	var act FrameActions
+	act.ShiftDown = mods.shift
+	act.AltDown = mods.alt
+	act.CtrlDown = mods.ctrl
+	act.CmdDown = mods.cmd
 	act.MouseFBX = fbX
 	act.MouseFBY = fbY
 	act.MouseScreenX = mouse.X

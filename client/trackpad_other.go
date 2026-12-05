@@ -2,6 +2,15 @@
 
 package client
 
+import rl "github.com/gen2brain/raylib-go/raylib"
+
+type modifierState struct {
+	shift bool
+	alt   bool
+	ctrl  bool
+	cmd   bool
+}
+
 type trackpadTapEvents struct {
 	leftDownCount  int
 	leftUpCount    int
@@ -22,3 +31,15 @@ type trackpadTapEvents struct {
 func installTrackpadMonitor()                {}
 func removeTrackpadMonitor()                 {}
 func drainTrackpadEvents() trackpadTapEvents { return trackpadTapEvents{} }
+
+func currentModifiers() modifierState {
+	if !rl.IsWindowFocused() {
+		return modifierState{}
+	}
+	return modifierState{
+		shift: rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift),
+		alt:   rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt),
+		ctrl:  rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl),
+		cmd:   rl.IsKeyDown(rl.KeyLeftSuper) || rl.IsKeyDown(rl.KeyRightSuper),
+	}
+}

@@ -209,6 +209,7 @@ func run() (exitCode int) {
 	// Default always-on telemetry session (in-memory ring buffers + periodic atomic disk dumps + exit/signal/panic dump).
 	// Disabled only when -no-log or -screenshot is set.
 	var sess *telemetry.Session
+	clientOwnsFinalState := false
 	if !*noLogFlag && *screenshotFlag == "" && view != nil {
 		ter := view.Terrain()
 		sess = telemetry.NewSession(telemetry.SessionConfig{
@@ -229,7 +230,7 @@ func run() (exitCode int) {
 		defer func() {
 			if r := recover(); r != nil {
 				stack := string(debug.Stack())
-				if world != nil {
+				if !clientOwnsFinalState && world != nil {
 					sess.SetFinalState(world)
 				}
 				if p, err := sess.FlushSync(fmt.Sprintf("panic: %v", r), stack); err == nil {
@@ -237,7 +238,7 @@ func run() (exitCode int) {
 				}
 				panic(r)
 			}
-			if world != nil {
+			if !clientOwnsFinalState && world != nil {
 				sess.SetFinalState(world)
 			}
 			_, _ = sess.FlushSync("normal_exit", "")
@@ -330,6 +331,7 @@ func run() (exitCode int) {
 		cfg.CamX, cfg.CamY, cfg.CamZoom = x, y, z
 	}
 
+	clientOwnsFinalState = true
 	if err := client.Run(view, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "run client: %v\n", err)
 		return 1

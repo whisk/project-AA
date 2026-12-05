@@ -112,6 +112,7 @@ func (s *selectionState) prune(snaps []sim.UnitSnapshot) {
 	}
 	if len(s.selected) == 0 {
 		s.attackMoveArmed = false
+		s.attackGroundArmed = false
 	}
 }
 
@@ -164,10 +165,9 @@ func (s *selectionState) handleInput(
 	}
 
 	now := rl.GetTime()
-	shiftDown := rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
-	ctrlOrCmd := rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl) ||
-		rl.IsKeyDown(rl.KeyLeftSuper) || rl.IsKeyDown(rl.KeyRightSuper)
-	altDown := rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt)
+	shiftDown := act.ShiftDown
+	ctrlOrCmd := act.CtrlDown || act.CmdDown
+	altDown := act.AltDown
 	rlCam := cam.RaylibCamera()
 
 	// 1. Escape cancels armed attack modes first, then clears selection (unless Help panel already consumed Esc)

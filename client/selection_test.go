@@ -94,6 +94,14 @@ func TestSelectionPruneAndGroupCentroid(t *testing.T) {
 	if !ok || math.Abs(c.X-20) > 1e-6 || math.Abs(c.Y-30) > 1e-6 {
 		t.Fatalf("expected centroid (20, 30), got %v (ok=%v)", c, ok)
 	}
+
+	// Pruning the last selected unit must disarm both Attack-Move and Attack-Ground modes.
+	s.attackMoveArmed = true
+	s.attackGroundArmed = true
+	s.prune(nil)
+	if s.attackMoveArmed || s.attackGroundArmed {
+		t.Fatalf("expected empty prune to clear attackMoveArmed and attackGroundArmed, got move=%v ground=%v", s.attackMoveArmed, s.attackGroundArmed)
+	}
 }
 
 func TestResolveLeftButtonActionsTrackpadTapAndDrag(t *testing.T) {

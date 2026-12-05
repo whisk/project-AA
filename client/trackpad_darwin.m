@@ -18,6 +18,13 @@ typedef struct {
     int leftDownCtrl;
 } TrackpadTapEvents;
 
+typedef struct {
+    int shift;
+    int alt;
+    int ctrl;
+    int cmd;
+} ModifierFlags;
+
 static id g_trackpadMonitor = nil;
 static TrackpadTapEvents g_pendingEvents = {0};
 
@@ -82,5 +89,17 @@ void rtsRemoveTrackpadMonitor(void) {
 TrackpadTapEvents rtsDrainTrackpadEvents(void) {
     TrackpadTapEvents out = g_pendingEvents;
     memset(&g_pendingEvents, 0, sizeof(g_pendingEvents));
+    return out;
+}
+
+ModifierFlags rtsCurrentModifiers(void) {
+    // Query AppKit's live modifier flags directly so GLFW never gets stuck with a
+    // stale Shift/Option/Ctrl/Cmd key-down after Cmd+Shift+4, Cmd+Tab, or focus loss.
+    NSEventModifierFlags flags = [NSEvent modifierFlags];
+    ModifierFlags out = {0};
+    out.shift = (flags & NSEventModifierFlagShift) ? 1 : 0;
+    out.alt   = (flags & NSEventModifierFlagOption) ? 1 : 0;
+    out.ctrl  = (flags & NSEventModifierFlagControl) ? 1 : 0;
+    out.cmd   = (flags & NSEventModifierFlagCommand) ? 1 : 0;
     return out;
 }

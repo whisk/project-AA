@@ -21,11 +21,21 @@ typedef struct {
     int leftDownCtrl;
 } TrackpadTapEvents;
 
+typedef struct {
+    int shift;
+    int alt;
+    int ctrl;
+    int cmd;
+} ModifierFlags;
+
 void rtsInstallTrackpadMonitor(void);
 void rtsRemoveTrackpadMonitor(void);
 TrackpadTapEvents rtsDrainTrackpadEvents(void);
+ModifierFlags rtsCurrentModifiers(void);
 */
 import "C"
+
+import rl "github.com/gen2brain/raylib-go/raylib"
 
 type trackpadTapEvents struct {
 	leftDownCount  int
@@ -50,6 +60,26 @@ func installTrackpadMonitor() {
 
 func removeTrackpadMonitor() {
 	C.rtsRemoveTrackpadMonitor()
+}
+
+type modifierState struct {
+	shift bool
+	alt   bool
+	ctrl  bool
+	cmd   bool
+}
+
+func currentModifiers() modifierState {
+	if !rl.IsWindowFocused() {
+		return modifierState{}
+	}
+	m := C.rtsCurrentModifiers()
+	return modifierState{
+		shift: m.shift != 0,
+		alt:   m.alt != 0,
+		ctrl:  m.ctrl != 0,
+		cmd:   m.cmd != 0,
+	}
 }
 
 func drainTrackpadEvents() trackpadTapEvents {
