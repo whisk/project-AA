@@ -3,6 +3,7 @@
 /physbench
 /tourney
 /bin/
+/tools/git-*/
 *.test
 *.out
 *.prof
