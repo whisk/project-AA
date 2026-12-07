@@ -79,7 +79,7 @@ func findStructureByType(w *sim.World, typeKey string, sectorID int) *sim.UnitSn
 }
 
 func TestSectorCaptureFlipsFactoryClearsQueueKeepsTurretOwner(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestSectorCaptureFlipsFactoryClearsQueueKeepsTurretOwner(t *testing.T) {
 }
 
 func TestFactoryProductionFlowSlowdownRepeatRallyAndDeterminism(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestFactoryProductionFlowSlowdownRepeatRallyAndDeterminism(t *testing.T) {
 }
 
 func TestTurretPlacementValidationConstructionAndFiring(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestTurretPlacementValidationConstructionAndFiring(t *testing.T) {
 }
 
 func TestHQDestructionTriggersWinCondition(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -349,7 +349,7 @@ func TestHQDestructionTriggersWinCondition(t *testing.T) {
 }
 
 func TestUnderConstructionTurretDestroyedByHeavyTank(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}

@@ -17,7 +17,7 @@ import (
 
 func loadTestTerrain(t *testing.T, sketchSrc string) (*terrain.Terrain, *data.GameData) {
 	t.Helper()
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}

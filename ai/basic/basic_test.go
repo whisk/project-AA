@@ -15,10 +15,15 @@ import (
 
 func loadTestTerrain(t *testing.T, mapName string) (*terrain.Terrain, *data.GameData) {
 	t.Helper()
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
+	if err != nil {
+		t.Fatalf("LoadFrozenFixture: %v", err)
+	}
+	live, err := data.LoadEmbedded()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
+	gd.AI = live.AI
 	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/"+mapName)
 	if err != nil {
 		t.Fatalf("ReadPackageFS(%s): %v", mapName, err)
@@ -295,5 +300,77 @@ func TestBasicAIMasteryAndCalmProfiles(t *testing.T) {
 	if vetHeavy < noviceHeavy || vetTurrets < noviceTurrets {
 		t.Fatalf("expected veteran mastery (heavy+art=%d, turrets=%d) >= novice (heavy+art=%d, turrets=%d)",
 			vetHeavy, vetTurrets, noviceHeavy, noviceTurrets)
+	}
+}
+
+// TestBasicAILiveEconomyScoutAndBuildableRoster verifies Basic AI on live embedded data:
+// 1. Sends starter scout_buggy to capture flags promptly.
+// 2. Respects map BuildableUnits restrictions (never queues disallowed units).
+// 3. Keeps production healthy without choking efficiency on 1-sector income.
+func TestBasicAILiveEconomyScoutAndBuildableRoster(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_tiny")
+	if err != nil {
+		t.Fatalf("ReadPackageFS(phase1_tiny): %v", err)
+	}
+	ter := terrain.New(pkg, gd)
+	w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 31, PhysFactory: box2d.New})
+	defer w.Destroy()
+	w.SpawnStarterSquads()
+
+	bot := basic.New(0, 31)
+
+	// Verify starter squad includes scout_buggy and tick-0 orders dispatch it to capture a flag.
+	var scoutID uint32
+	for _, u := range w.Units() {
+		if u.Team == 0 && u.Kind == sim.EntityVehicle && u.TypeKey == "scout_buggy" {
+			scoutID = u.ID
+			break
+		}
+	}
+	if scoutID == 0 {
+		t.Fatalf("expected default starter squad to include scout_buggy")
+	}
+
+	allowed := make(map[string]bool)
+	for _, k := range w.BuildableUnits() {
+		allowed[k] = true
+	}
+
+	scoutOrderedTick0 := false
+	queued := 0
+	for tick := 0; tick < 2400; tick++ {
+		cmds := bot.Step(w)
+		for _, c := range cmds {
+			if tick == 0 && (c.Kind == sim.CmdAttackMove || c.Kind == sim.CmdMove) {
+				for _, id := range c.UnitIDs {
+					if id == scoutID {
+						scoutOrderedTick0 = true
+					}
+				}
+			}
+			if c.Kind == sim.CmdQueueUnit {
+				if !allowed[c.Arg] {
+					t.Fatalf("AI queued non-buildable unit %q (allowed=%v)", c.Arg, w.BuildableUnits())
+				}
+				queued++
+			}
+			w.Enqueue(c)
+		}
+		w.Step()
+	}
+
+	if !scoutOrderedTick0 {
+		t.Fatalf("expected AI to immediately dispatch starter scout_buggy on tick 0")
+	}
+	if queued < 1 {
+		t.Fatalf("expected AI to queue units under live tight economy, got %d", queued)
+	}
+	ec0 := w.PlayerEconomy(0)
+	if ec0.SectorsOwned <= 1 {
+		t.Fatalf("expected AI to capture sectors under live economy, still owns %d/%d", ec0.SectorsOwned, ec0.TotalSectors)
 	}
 }

@@ -13,16 +13,16 @@ import (
 
 const topBarHeightPx float32 = 34.0
 
-// hudState tracks transient client-only HUD interaction state (turret placement & idle cycling).
+// hudState tracks transient client-only HUD interaction state (turret placement & idle factory cycling).
 type hudState struct {
 	buildTurretArmed bool
 	idleFacCursor    int
-	idleUnitCursor   int
 }
 
-// collectIdleLists returns deterministic ascending-ID slices of friendly idle factories
-// and idle combat vehicles for top-bar counters and '.' / ',' cycling.
-func collectIdleLists(snaps []sim.UnitSnapshot, playerTeam int) (idleFacs []*sim.UnitSnapshot, idleUnits []*sim.UnitSnapshot) {
+// collectIdleFactories returns a deterministic ascending-ID slice of friendly idle factories
+// for the top-bar counter and '.' cycling.
+func collectIdleFactories(snaps []sim.UnitSnapshot, playerTeam int) []*sim.UnitSnapshot {
+	var idleFacs []*sim.UnitSnapshot
 	for i := range snaps {
 		u := &snaps[i]
 		if !u.Kind.IsAlive() || u.Team != playerTeam {
@@ -30,11 +30,9 @@ func collectIdleLists(snaps []sim.UnitSnapshot, playerTeam int) (idleFacs []*sim
 		}
 		if u.Kind == sim.EntityStructure && u.IsFactory && len(u.BuildQueue) == 0 {
 			idleFacs = append(idleFacs, u)
-		} else if u.Kind == sim.EntityVehicle && u.Order.Kind == sim.OrderNone {
-			idleUnits = append(idleUnits, u)
 		}
 	}
-	return idleFacs, idleUnits
+	return idleFacs
 }
 
 func (h *hudState) cycleIdleFactory(idleFacs []*sim.UnitSnapshot, sel *selectionState, cam *Camera) {
@@ -54,40 +52,9 @@ func (h *hudState) cycleIdleFactory(idleFacs []*sim.UnitSnapshot, sel *selection
 	}
 }
 
-func (h *hudState) cycleIdleUnit(idleUnits []*sim.UnitSnapshot, sel *selectionState, cam *Camera, selectAll bool) {
-	if len(idleUnits) == 0 || sel == nil {
-		return
-	}
-	sel.clear()
-	h.buildTurretArmed = false
-	if selectAll {
-		var sum vec.Vec2
-		for _, u := range idleUnits {
-			sel.selected[u.ID] = true
-			sum = sum.Add(u.Pos)
-		}
-		if cam != nil {
-			avg := sum.Scale(1.0 / float64(len(idleUnits)))
-			cam.X = avg.X
-			cam.Y = avg.Y
-			cam.Clamp()
-		}
-		return
-	}
-	idx := h.idleUnitCursor % len(idleUnits)
-	h.idleUnitCursor = (idx + 1) % len(idleUnits)
-	target := idleUnits[idx]
-	sel.selected[target.ID] = true
-	if cam != nil {
-		cam.X = target.Pos.X
-		cam.Y = target.Pos.Y
-		cam.Clamp()
-	}
-}
-
 // drawTopBar renders the thin full-width Phase 1 match HUD bar (stored resources, income/demand,
-// efficiency %, sector ownership count, match clock, Build Turret toggle, idle factory/unit
-// counters, pitch toggle, and Help button).
+// efficiency %, sector ownership count, match clock, Build Turret toggle, idle factory counter,
+// pitch toggle, and Help button).
 func (h *hudState) drawTopBar(
 	ctx *ui.Context,
 	view sim.View,
@@ -159,7 +126,7 @@ func (h *hudState) drawTopBar(
 	clockTxt := fmt.Sprintf("%02d:%02d", totalSec/60, totalSec%60)
 	ui.DrawMonoText(clockTxt, int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), ctx.Style.TextPrimary)
 
-	// 5. Phase 1 "Build Turret" button (gun_turret) + Idle Factory ('.') & Idle Army (',') counters
+	// 5. Phase 1 "Build Turret" button (gun_turret) + Idle Factory ('.') counter
 	x += ctx.S(58)
 	if !spectator {
 		turDef := view.GameData().Units.Units["gun_turret"]
@@ -174,20 +141,12 @@ func (h *hudState) drawTopBar(
 		}
 		x += ctx.S(144)
 
-		idleFacs, idleUnits := collectIdleLists(snaps, playerTeam)
+		idleFacs := collectIdleFactories(snaps, playerTeam)
 		facAccent := rl.NewColor(246, 186, 68, 255)
 		facActive := len(idleFacs) > 0
 		facRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(86), ctx.S(26))
 		if ctx.Button(facRect, fmt.Sprintf("[.] Fac %d", len(idleFacs)), facActive, facAccent) {
 			h.cycleIdleFactory(idleFacs, sel, cam)
-		}
-		x += ctx.S(92)
-
-		unitAccent := rl.NewColor(96, 206, 248, 255)
-		unitActive := len(idleUnits) > 0
-		unitRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(92), ctx.S(26))
-		if ctx.Button(unitRect, fmt.Sprintf("[,] Idle %d", len(idleUnits)), unitActive, unitAccent) {
-			h.cycleIdleUnit(idleUnits, sel, cam, ctx.ShiftDown)
 		}
 	}
 
@@ -256,8 +215,16 @@ func (h *hudState) drawFactoryPopup(
 	rlCam := cam.RaylibCamera()
 	anchorRect := unitScreenRect(primary, 1.0, rlCam, cam, 14.0)
 
+	buildable := view.BuildableUnits()
+	rows := factoryPopupRowCount(len(buildable))
+	cellW := ctx.S(124)
+	cellH := ctx.S(48)
+	gapX := ctx.S(8)
+	gapY := ctx.S(8)
+	slotH := ctx.S(34)
+
 	popW := ctx.S(276)
-	popH := ctx.S(222)
+	popH := ctx.S(38) + float32(rows)*(cellH+gapY) + ctx.S(4) + ctx.S(16) + slotH + ctx.S(24)
 	px := anchorRect.X + anchorRect.W + ctx.S(14)
 	if px+popW > ctx.ScreenW-ctx.S(10) {
 		px = anchorRect.X - popW - ctx.S(14)
@@ -320,28 +287,40 @@ func (h *hudState) drawFactoryPopup(
 
 	rl.DrawLine(int32(panel.X+ctx.S(8)), int32(panel.Y+ctx.S(30)), int32(panel.X+panel.W-ctx.S(8)), int32(panel.Y+ctx.S(30)), ctx.Style.PanelBorder)
 
-	// 2x2 Grid of Phase 1 playable unit build buttons
+	// 2-column grid of Phase 1 playable unit build buttons
 	gd := view.GameData()
 	gridX := panel.X + ctx.S(10)
 	gridY := panel.Y + ctx.S(38)
-	cellW := ctx.S(124)
-	cellH := ctx.S(48)
-	gapX := ctx.S(8)
-	gapY := ctx.S(8)
 
-	for idx, key := range sim.Phase1BuildableUnits {
+	for idx, key := range buildable {
 		uDef, ok := gd.Units.Units[key]
 		if !ok {
 			continue
 		}
+		canBuild, unlockRem, _ := view.CanBuildUnit(playerTeam, key)
 		colIdx := idx % 2
 		rowIdx := idx / 2
 		r := ui.R(gridX+float32(colIdx)*(cellW+gapX), gridY+float32(rowIdx)*(cellH+gapY), cellW, cellH)
-		clicked, _ := ctx.Card(r, accent, false)
-		ctx.UnitIcon(ui.R(r.X+ctx.S(5), r.Y+ctx.S(8), ctx.S(32), ctx.S(32)), key, accent)
-		ctx.Label(r.X+ctx.S(40), r.Y+ctx.S(9), shortUnitLabel(key, uDef.Name), 12, ctx.Style.TextPrimary)
-		ctx.Label(r.X+ctx.S(40), r.Y+ctx.S(27), fmt.Sprintf("%.0f  %.0fs", uDef.Cost, uDef.BuildSec), 11, ctx.Style.TextMuted)
-		if clicked {
+		cardAccent := accent
+		if !canBuild {
+			cardAccent = ctx.Style.PanelBorder
+		}
+		clicked, _ := ctx.Card(r, cardAccent, false)
+		ctx.UnitIcon(ui.R(r.X+ctx.S(5), r.Y+ctx.S(8), ctx.S(32), ctx.S(32)), key, cardAccent)
+		lblCol := ctx.Style.TextPrimary
+		subTxt := fmt.Sprintf("%.0f  %.0fs", uDef.Cost, uDef.BuildSec)
+		if !canBuild {
+			lblCol = ctx.Style.TextMuted
+			if unlockRem > 0.5 {
+				rem := int(math.Ceil(unlockRem))
+				subTxt = fmt.Sprintf("Unlock %d:%02d", rem/60, rem%60)
+			} else {
+				subTxt = "MAX CAP"
+			}
+		}
+		ctx.Label(r.X+ctx.S(40), r.Y+ctx.S(9), shortUnitLabel(key, uDef.Name), 12, lblCol)
+		ctx.Label(r.X+ctx.S(40), r.Y+ctx.S(27), subTxt, 11, ctx.Style.TextMuted)
+		if clicked && canBuild {
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdQueueUnit,
 				Player:  playerTeam,
@@ -352,7 +331,7 @@ func (h *hudState) drawFactoryPopup(
 	}
 
 	// Queue strip (5 slots, right-click or left-click a filled slot to dequeue)
-	qY := gridY + 2*(cellH+gapY) + ctx.S(4)
+	qY := gridY + float32(rows)*(cellH+gapY) + ctx.S(4)
 	ctx.Label(panel.X+ctx.S(10), qY, "QUEUE (click slot to cancel)", 11, ctx.Style.TextMuted)
 	slotY := qY + ctx.S(16)
 	maxQ := gd.Economy.FactoryMaxQueue
@@ -360,7 +339,6 @@ func (h *hudState) drawFactoryPopup(
 		maxQ = 5
 	}
 	slotW := ctx.S(48)
-	slotH := ctx.S(34)
 	slotGap := ctx.S(4)
 	for s := 0; s < maxQ; s++ {
 		sr := ui.R(panel.X+ctx.S(10)+float32(s)*(slotW+slotGap), slotY, slotW, slotH)
@@ -549,14 +527,24 @@ func drawFlagCaptureOverlays2D(view sim.View, ter *terrain.Terrain, cam *Camera)
 	}
 }
 
+func factoryPopupRowCount(numBuildable int) int {
+	rows := (numBuildable + 1) / 2
+	if rows < 1 {
+		return 1
+	}
+	return rows
+}
+
 func shortUnitLabel(key, fallback string) string {
 	switch key {
+	case "scout_buggy":
+		return "Buggy"
 	case "light_tank":
 		return "Light"
 	case "medium_tank":
-		return "Medium"
+		return "Battle"
 	case "heavy_tank":
-		return "Heavy"
+		return "Assault"
 	case "artillery":
 		return "Artillery"
 	default:
@@ -566,12 +554,14 @@ func shortUnitLabel(key, fallback string) string {
 
 func queueAbbrev(key string) string {
 	switch key {
+	case "scout_buggy":
+		return "BG"
 	case "light_tank":
 		return "LT"
 	case "medium_tank":
-		return "MT"
+		return "BT"
 	case "heavy_tank":
-		return "HT"
+		return "AT"
 	case "artillery":
 		return "ART"
 	default:

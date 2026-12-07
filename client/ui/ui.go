@@ -4,6 +4,7 @@ import (
 	"math"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/client/render/models"
 )
 
 // Rect is an axis-aligned rectangle in logical screen pixels.
@@ -296,7 +297,8 @@ func (c *Context) Badge(r Rect, text string, bg, fg rl.Color) {
 	c.CenteredBoldLabel(r, text, 12, fg)
 }
 
-// UnitIcon draws a clean flat top-down tank silhouette inside r matching the unit's chassis class.
+// UnitIcon draws a clean flat top-down tank/structure silhouette inside r using the 2D icon
+// descriptor registered alongside the model in client/render/models.
 func (c *Context) UnitIcon(r Rect, typeKey string, accent rl.Color) {
 	cx := r.X + r.W*0.5
 	cy := r.Y + r.H*0.5
@@ -307,46 +309,42 @@ func (c *Context) UnitIcon(r Rect, typeKey string, accent rl.Color) {
 	trackCol := rl.NewColor(48, 54, 62, 255)
 	gunCol := rl.NewColor(215, 224, 232, 255)
 
-	hullW := sz * 0.44
-	hullH := sz * 0.56
-	trackW := sz * 0.13
-	turR := sz * 0.16
-	twinGun := false
+	ic := models.IconFor(typeKey)
+	hullW := sz * ic.HullW
+	hullH := sz * ic.HullH
+	trackW := sz * ic.TrackW
+	turR := sz * ic.TurretR
 
-	switch typeKey {
-	case "heavy_tank", "super_heavy_tank":
-		hullW = sz * 0.56
-		hullH = sz * 0.68
-		trackW = sz * 0.16
-		turR = sz * 0.21
-		twinGun = true
-	case "medium_tank", "artillery":
-		hullW = sz * 0.48
-		hullH = sz * 0.60
-		trackW = sz * 0.14
-		turR = sz * 0.18
+	if trackW > 0 {
+		if ic.Wheeled {
+			wH := hullH * 0.34
+			rl.DrawRectangle(int32(cx-hullW*0.5-trackW*0.75), int32(cy-hullH*0.46), int32(trackW), int32(wH), trackCol)
+			rl.DrawRectangle(int32(cx-hullW*0.5-trackW*0.75), int32(cy+hullH*0.46-wH), int32(trackW), int32(wH), trackCol)
+			rl.DrawRectangle(int32(cx+hullW*0.5-trackW*0.25), int32(cy-hullH*0.46), int32(trackW), int32(wH), trackCol)
+			rl.DrawRectangle(int32(cx+hullW*0.5-trackW*0.25), int32(cy+hullH*0.46-wH), int32(trackW), int32(wH), trackCol)
+		} else {
+			rl.DrawRectangle(int32(cx-hullW*0.5-trackW*0.7), int32(cy-hullH*0.52), int32(trackW), int32(hullH*1.04), trackCol)
+			rl.DrawRectangle(int32(cx+hullW*0.5-trackW*0.3), int32(cy-hullH*0.52), int32(trackW), int32(hullH*1.04), trackCol)
+		}
 	}
-
-	// Left & right tracks
-	rl.DrawRectangle(int32(cx-hullW*0.5-trackW*0.7), int32(cy-hullH*0.52), int32(trackW), int32(hullH*1.04), trackCol)
-	rl.DrawRectangle(int32(cx+hullW*0.5-trackW*0.3), int32(cy-hullH*0.52), int32(trackW), int32(hullH*1.04), trackCol)
-	// Hull body
 	rl.DrawRectangle(int32(cx-hullW*0.5), int32(cy-hullH*0.5), int32(hullW), int32(hullH), accent)
-	// Turret
-	turCol := rl.NewColor(
-		uint8(minInt32(255, int32(accent.R)+36)),
-		uint8(minInt32(255, int32(accent.G)+36)),
-		uint8(minInt32(255, int32(accent.B)+36)),
-		255,
-	)
-	rl.DrawRectangle(int32(cx-turR), int32(cy-turR), int32(turR*2), int32(turR*2), turCol)
-	// Gun barrel(s) pointing north
-	gunLen := sz * 0.34
-	if twinGun {
-		rl.DrawRectangle(int32(cx-turR*0.48-1), int32(cy-turR-gunLen*0.75), 3, int32(gunLen), gunCol)
-		rl.DrawRectangle(int32(cx+turR*0.48-1), int32(cy-turR-gunLen*0.75), 3, int32(gunLen), gunCol)
-	} else {
-		rl.DrawRectangle(int32(cx-1), int32(cy-turR-gunLen*0.75), 3, int32(gunLen), gunCol)
+	if turR > 0 {
+		turCol := rl.NewColor(
+			uint8(minInt32(255, int32(accent.R)+36)),
+			uint8(minInt32(255, int32(accent.G)+36)),
+			uint8(minInt32(255, int32(accent.B)+36)),
+			255,
+		)
+		rl.DrawRectangle(int32(cx-turR), int32(cy-turR), int32(turR*2), int32(turR*2), turCol)
+		if ic.GunLen > 0 {
+			gunLen := sz * ic.GunLen
+			if ic.TwinGun {
+				rl.DrawRectangle(int32(cx-turR*0.48-1), int32(cy-turR-gunLen*0.75), 3, int32(gunLen), gunCol)
+				rl.DrawRectangle(int32(cx+turR*0.48-1), int32(cy-turR-gunLen*0.75), 3, int32(gunLen), gunCol)
+			} else {
+				rl.DrawRectangle(int32(cx-1), int32(cy-turR-gunLen*0.75), 3, int32(gunLen), gunCol)
+			}
+		}
 	}
 }
 

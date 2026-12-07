@@ -282,8 +282,11 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 		w, hint, _, err := BuildPathHugeGauntlet(seed+133, gd, factory)
 		return w, hint, err
 
+	case "factory":
+		return buildFactoryRolloutScene(seed+144, gd, factory)
+
 	default:
-		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, ballistics, path, path_wild, path_city, path_maze, path_huge)", sceneName)
+		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, ballistics, factory, path, path_wild, path_city, path_maze, path_huge)", sceneName)
 	}
 }
 

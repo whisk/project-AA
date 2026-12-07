@@ -10,7 +10,7 @@ import (
 )
 
 func TestTerrainLoadAndCliffs(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestTerrainLoadAndCliffs(t *testing.T) {
 }
 
 func TestTerrainTinyMap(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}

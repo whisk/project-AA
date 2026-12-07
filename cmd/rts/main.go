@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/whisk/project-aa/ai"
-	"github.com/whisk/project-aa/ai/basic"
+	_ "github.com/whisk/project-aa/ai/basic"
 	"github.com/whisk/project-aa/client"
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
@@ -47,8 +47,11 @@ func run() (exitCode int) {
 	headlessFlag := flag.Bool("headless", false, "run simulation without opening a window and print winner, tick, and state hash")
 	aiVsAIFlag := flag.Bool("ai-vs-ai", false, "attach Basic AI to both Blue (0) and Red (1) players")
 	noAIFlag := flag.Bool("no-ai", false, "disable the default Red Basic AI opponent in match mode")
+	aiFlag := flag.String("ai", "basic", "AI implementation spec from registry (e.g. basic or basic:veteran/aggressive)")
 	aiMasteryFlag := flag.String("ai-mastery", "", "AI mastery level: novice | standard | veteran (default: novice vs human, veteran for -ai-vs-ai)")
 	aiAggressionFlag := flag.String("ai-aggression", "", "AI aggression level: coward | calm | aggressive (default: calm vs human, aggressive for -ai-vs-ai)")
+	modelSheetFlag := flag.String("model-sheet", "", "render headless contact sheet PNG of all registered 3D models and exit")
+	modelFilterFlag := flag.String("model-filter", "", "optional substring filter for -model-sheet (e.g. tank, hq, factory)")
 	logDirFlag := flag.String("log-dir", ".rts-logs", "directory for session telemetry dumps (latest.json & F9 snapshots)")
 	noLogFlag := flag.Bool("no-log", false, "disable default telemetry/debug log dumping")
 	replayFlag := flag.String("replay", "", "replay a saved telemetry dump (.rts-logs/latest.json or snapshot-*.json)")
@@ -76,6 +79,14 @@ func run() (exitCode int) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load data: %v\n", err)
 		return 1
+	}
+
+	if *modelSheetFlag != "" {
+		if err := client.RunModelSheet(*modelSheetFlag, *modelFilterFlag, int32(*widthFlag), int32(*heightFlag), gd); err != nil {
+			fmt.Fprintf(os.Stderr, "model-sheet: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	factory, err := parsePhysBackend(*physFlag)
@@ -167,39 +178,48 @@ func run() (exitCode int) {
 	} else if *staticFlag {
 		modeLabel = "static"
 	} else if world != nil {
-		profile := basic.DefaultMatchProfile
 		if *aiVsAIFlag {
-			profile = basic.DefaultAIvsAIProfile
 			modeLabel = "ai-vs-ai"
-		}
-		if *aiMasteryFlag != "" {
-			m, err := basic.ParseMastery(*aiMasteryFlag)
+			p0, err := ai.Create(*aiFlag, ai.BuildOptions{
+				Team:       0,
+				Seed:       *seedFlag,
+				Mastery:    *aiMasteryFlag,
+				Aggression: *aiAggressionFlag,
+				AIvsAI:     true,
+			})
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "invalid -ai-mastery: %v\n", err)
+				fmt.Fprintf(os.Stderr, "create AI P0: %v\n", err)
 				return 2
 			}
-			profile.Mastery = m
-		}
-		if *aiAggressionFlag != "" {
-			ag, err := basic.ParseAggression(*aiAggressionFlag)
+			p1, err := ai.Create(*aiFlag, ai.BuildOptions{
+				Team:       1,
+				Seed:       *seedFlag,
+				Mastery:    *aiMasteryFlag,
+				Aggression: *aiAggressionFlag,
+				AIvsAI:     true,
+			})
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "invalid -ai-aggression: %v\n", err)
+				fmt.Fprintf(os.Stderr, "create AI P1: %v\n", err)
 				return 2
 			}
-			profile.Aggression = ag
-		}
-
-		if *aiVsAIFlag {
-			p0 := basic.NewWithProfile(0, *seedFlag, profile)
-			p1 := basic.NewWithProfile(1, *seedFlag, profile)
 			aiPlayers = []ai.Player{p0, p1}
 			aiProfileNames = []string{"P0:" + p0.Name(), "P1:" + p1.Name()}
-			title += fmt.Sprintf(" [AI vs AI: %s/%s]", profile.Mastery, profile.Aggression)
+			title += fmt.Sprintf(" [AI vs AI: %s]", p0.Name())
 		} else if !*noAIFlag {
-			p1 := basic.NewWithProfile(1, *seedFlag, profile)
+			p1, err := ai.Create(*aiFlag, ai.BuildOptions{
+				Team:       1,
+				Seed:       *seedFlag,
+				Mastery:    *aiMasteryFlag,
+				Aggression: *aiAggressionFlag,
+				AIvsAI:     false,
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "create AI P1: %v\n", err)
+				return 2
+			}
 			aiPlayers = []ai.Player{p1}
 			aiProfileNames = []string{"P1:" + p1.Name()}
-			title += fmt.Sprintf(" [vs AI: %s/%s]", profile.Mastery, profile.Aggression)
+			title += fmt.Sprintf(" [vs AI: %s]", p1.Name())
 		}
 	}
 	if *headlessFlag && modeLabel != "replay" {
@@ -297,24 +317,32 @@ func run() (exitCode int) {
 		}
 	}
 
+	var debugProviders []ai.DebugProvider
+	for _, p := range aiPlayers {
+		if dp, ok := p.(ai.DebugProvider); ok {
+			debugProviders = append(debugProviders, dp)
+		}
+	}
+
 	spectator := *aiVsAIFlag || replayDump != nil
 	cfg := client.AppConfig{
-		Title:           title,
-		Width:           int32(*widthFlag),
-		Height:          int32(*heightFlag),
-		InputMode:       parseInputMode(*inputFlag),
-		PitchDeg:        *pitchFlag,
-		ScreenshotPath:  *screenshotFlag,
-		ScreenshotTicks: *ticksFlag,
-		World:           world,
-		Sandbox:         isSandbox,
-		Spectator:       spectator,
-		StartPaused:     world != nil && !isSandbox && !spectator && !*staticFlag && *screenshotFlag == "",
-		SceneName:       *sceneFlag,
-		ResetWorld:      resetFn,
-		OnBeforeStep:    onBeforeStep,
-		OnReset:         onReset,
-		Telemetry:       sess,
+		Title:            title,
+		Width:            int32(*widthFlag),
+		Height:           int32(*heightFlag),
+		InputMode:        parseInputMode(*inputFlag),
+		PitchDeg:         *pitchFlag,
+		ScreenshotPath:   *screenshotFlag,
+		ScreenshotTicks:  *ticksFlag,
+		World:            world,
+		Sandbox:          isSandbox,
+		Spectator:        spectator,
+		StartPaused:      world != nil && !isSandbox && !spectator && !*staticFlag && *screenshotFlag == "",
+		SceneName:        *sceneFlag,
+		ResetWorld:       resetFn,
+		OnBeforeStep:     onBeforeStep,
+		OnReset:          onReset,
+		Telemetry:        sess,
+		AIDebugProviders: debugProviders,
 	}
 
 	if hasDefaultCam {
@@ -474,12 +502,30 @@ func loadMap(spec string, seed int64, gd *data.GameData) (*mapfmt.MapPackage, er
 		return mapfmt.ReadPackage(localPkg)
 	}
 
-	// 3. Check embedded built-in maps (phase1_main, phase1_tiny, phase1_huge)
+	// 3. Check auto-discovered embedded built-in maps
 	if pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/"+spec); err == nil {
 		return pkg, nil
 	}
 
-	return nil, fmt.Errorf("map not found on disk or in embedded maps")
+	// 4. Check auto-discovered embedded built-in sketches (maps/sketches/<spec>.txt)
+	if f, err := data.EmbeddedFS().Open("maps/sketches/" + strings.TrimSuffix(spec, ".txt") + ".txt"); err == nil {
+		defer f.Close()
+		sk, err := mapfmt.ParseSketch(f)
+		if err != nil {
+			return nil, err
+		}
+		cfg := mapgen.DefaultRefineConfig(strings.TrimSuffix(spec, ".txt"), seed)
+		cfg.LevelHeight = gd.Physics.HeightLevelUnits
+		cfg.WaterLevel = gd.Physics.WaterLevel
+		cfg.GentleMaxSlope = gd.Physics.GentleMaxSlope
+		cfg.MaxSlope = gd.Physics.MaxSlope
+		cfg.HomeSectorIncome = gd.Economy.HomeSectorIncome
+		cfg.SectorIncome = gd.Economy.SectorIncome
+		pkg, _, err := mapgen.Refine(sk, cfg)
+		return pkg, err
+	}
+
+	return nil, fmt.Errorf("map %q not found on disk or in embedded maps (%s)", spec, strings.Join(data.ListEmbeddedMaps(), ", "))
 }
 
 func loadSketchFile(path string, seed int64, gd *data.GameData) (*mapfmt.MapPackage, error) {

@@ -12,7 +12,7 @@ import (
 )
 
 func TestHPAStarCrossMapPhase1MainAndBudget(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestHPAStarCrossMapPhase1MainAndBudget(t *testing.T) {
 }
 
 func TestHPAStarLarge2048PerformanceAndDeterminism(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestHPAStarLarge2048PerformanceAndDeterminism(t *testing.T) {
 
 // BenchmarkHPAStarCrossMap benchmarks warmed cross-map 1024x1024 HPA* + SmoothPath queries.
 func BenchmarkHPAStarCrossMap(b *testing.B) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		b.Fatalf("load data: %v", err)
 	}

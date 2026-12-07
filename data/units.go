@@ -1,0 +1,95 @@
+package data
+
+import "fmt"
+
+// MovementClass is an extensible enum for unit movement layers (Ground now, Air later).
+type MovementClass string
+
+const (
+	MovementGround MovementClass = "ground"
+	MovementAir    MovementClass = "air"
+)
+
+// SizeClass classifies unit physical footprint and clearance rules.
+type SizeClass string
+
+const (
+	SizeS  SizeClass = "S"
+	SizeM  SizeClass = "M"
+	SizeL  SizeClass = "L"
+	SizeXL SizeClass = "XL"
+)
+
+// AllSizeClasses returns size classes in stable ascending order.
+var AllSizeClasses = []SizeClass{SizeS, SizeM, SizeL, SizeXL}
+
+// SuspensionDef configures a vehicle's spring-damper suspension feel.
+// Higher stiffness reduces bobbing amplitude and speeds up oscillation; higher damping settles faster.
+type SuspensionDef struct {
+	Stiffness float64 `json:"stiffness"` // spring stiffness multiplier (~0.6 soft .. ~2.4 ultra-stiff)
+	Damping   float64 `json:"damping"`   // damping ratio zeta (~0.20 bouncy .. ~0.50 firm)
+	Travel    float64 `json:"travel"`    // max vertical/angular travel scale (~0.4 .. ~1.3)
+}
+
+// UnitDef describes a unit or structure type.
+type UnitDef struct {
+	Name            string        `json:"name"`
+	Class           SizeClass     `json:"class"`
+	Movement        MovementClass `json:"movement"`
+	Wheeled         bool          `json:"wheeled"`
+	Static          bool          `json:"static"`
+	IsEngineer      bool          `json:"isEngineer"`
+	IsDefence       bool          `json:"isDefence"`
+	IsHQ            bool          `json:"isHQ"`
+	IsFactory       bool          `json:"isFactory"`
+	FireWhenStopped bool          `json:"fireWhenStopped"`
+	Cost            float64       `json:"cost"`
+	BuildSec        float64       `json:"buildSec"`
+	HP              float64       `json:"hp"`
+	Mass            float64       `json:"mass"`
+	Radius          float64       `json:"radius"`
+	Speed           float64       `json:"speed"`
+	Accel           float64       `json:"accel"`    // longitudinal drive acceleration (u/s^2)
+	Brake           float64       `json:"brake"`    // longitudinal braking deceleration (u/s^2)
+	TurnRate        float64       `json:"turnRate"` // max hull pivot rate (rad/s)
+	Sight           float64       `json:"sight"`
+	Weapon          string        `json:"weapon"`
+	UnlockSec       float64       `json:"unlockSec"`
+	MaxPerPlayer    int           `json:"maxPerPlayer"`
+	WadeDepth       float64       `json:"wadeDepth"` // max water depth (world units) before engine floods
+	ModelKey        string        `json:"modelKey,omitempty"`
+	Suspension      SuspensionDef `json:"suspension"`
+}
+
+// EffectiveModelKey returns ModelKey if explicitly specified in units.json, otherwise fallbackTypeKey.
+func (u UnitDef) EffectiveModelKey(fallbackTypeKey string) string {
+	if u.ModelKey != "" {
+		return u.ModelKey
+	}
+	return fallbackTypeKey
+}
+
+// UnitsConfig holds size-class radii and unit definitions.
+type UnitsConfig struct {
+	SizeClasses map[SizeClass]float64 `json:"sizeClasses"`
+	Units       map[string]UnitDef    `json:"units"`
+}
+
+func (gd *GameData) validateUnits() error {
+	for _, sc := range AllSizeClasses {
+		if gd.Units.SizeClasses[sc] <= 0 {
+			return fmt.Errorf("units: missing size class radius for %s", sc)
+		}
+	}
+	for uKey, u := range gd.Units.Units {
+		if u.HP <= 0 || u.Radius <= 0 {
+			return fmt.Errorf("unit %q: hp and radius must be positive", uKey)
+		}
+		if u.Weapon != "" {
+			if _, ok := gd.Weapons.Weapons[u.Weapon]; !ok {
+				return fmt.Errorf("unit %q: unknown weapon %q", uKey, u.Weapon)
+			}
+		}
+	}
+	return nil
+}

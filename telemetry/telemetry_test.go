@@ -18,7 +18,7 @@ import (
 )
 
 func TestTelemetryRecordFlushReloadAndBitExactReplay(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}

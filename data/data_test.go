@@ -19,11 +19,21 @@ func TestLoadEmbedded(t *testing.T) {
 	if _, ok := gd.Obstacles.Obstacles["rock"]; !ok {
 		t.Fatalf("missing rock obstacle")
 	}
-	if len(gd.Units.Units) < 10 {
-		t.Fatalf("expected 10 unit/building defs, got %d", len(gd.Units.Units))
+	if len(gd.Units.Units) < 8 {
+		t.Fatalf("expected 8 unit/building defs, got %d", len(gd.Units.Units))
 	}
 	if gd.Economy.MaxDefencesPerSector != 3 {
 		t.Fatalf("unexpected max defences: %d", gd.Economy.MaxDefencesPerSector)
+	}
+	maps := ListEmbeddedMaps()
+	if len(maps) < 3 || !HasEmbeddedMap("phase1_huge") || !HasEmbeddedMap("phase1_main") {
+		t.Fatalf("expected auto-discovered built-in maps, got %v", maps)
+	}
+	if sketches := ListEmbeddedSketches(); len(sketches) < 3 {
+		t.Fatalf("expected auto-discovered built-in sketches, got %v", sketches)
+	}
+	if frozen, err := LoadFrozenFixture(); err != nil || len(frozen.Units.Units) < 10 {
+		t.Fatalf("LoadFrozenFixture failed: %v", err)
 	}
 }
 

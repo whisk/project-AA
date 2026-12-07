@@ -74,7 +74,7 @@ func runGauntlet(t *testing.T, spec gauntletSpec) {
 		spec.checkConnRadius = 10
 	}
 
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}

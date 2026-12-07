@@ -188,6 +188,7 @@ type worldSurvey struct {
 	enemyStructs []*sim.UnitSnapshot
 
 	armyValue             float64
+	scoutCount            int
 	lightCount            int
 	turretsUnderConstruct int
 	turretsPerSector      map[int]int
@@ -242,9 +243,9 @@ func (a *AI) Step(view sim.View) []sim.Command {
 	}
 
 	var cmds []sim.Command
-	cmds = append(cmds, a.planProduction(tick, &survey, ter, gd, econ, mCfg)...)
+	cmds = append(cmds, a.planProduction(tick, &survey, sectors, view, ter, gd, econ, mCfg)...)
 	cmds = append(cmds, a.planTurrets(tick, &survey, sectors, view, ter, mCfg, econ)...)
-	cmds = append(cmds, a.planArmyOrders(tick, &survey, sectors, ter, tickRate, mCfg, aCfg)...)
+	cmds = append(cmds, a.planArmyOrders(tick, &survey, sectors, ter, gd, tickRate, mCfg, aCfg)...)
 	return cmds
 }
 
@@ -271,6 +272,13 @@ func (a *AI) buildSurvey(snaps []sim.UnitSnapshot, ter *terrain.Terrain, gd *dat
 				}
 				if u.IsFactory {
 					s.myFactories = append(s.myFactories, u)
+					for _, qk := range u.BuildQueue {
+						if qk == "scout_buggy" {
+							s.scoutCount++
+						} else if qk == "light_tank" {
+							s.lightCount++
+						}
+					}
 				}
 				if uDef.IsDefence {
 					s.myTurrets = append(s.myTurrets, u)
@@ -283,7 +291,10 @@ func (a *AI) buildSurvey(snaps []sim.UnitSnapshot, ter *terrain.Terrain, gd *dat
 			case sim.EntityVehicle:
 				s.myUnits = append(s.myUnits, u)
 				s.armyValue += uDef.Cost
-				if u.TypeKey == "light_tank" {
+				switch u.TypeKey {
+				case "scout_buggy":
+					s.scoutCount++
+				case "light_tank":
 					s.lightCount++
 				}
 			}
@@ -309,6 +320,8 @@ func (a *AI) buildSurvey(snaps []sim.UnitSnapshot, ter *terrain.Terrain, gd *dat
 func (a *AI) planProduction(
 	tick int64,
 	s *worldSurvey,
+	sectors []sim.SectorSnapshot,
+	view sim.View,
 	ter *terrain.Terrain,
 	gd *data.GameData,
 	econ sim.EconomySnapshot,
@@ -318,10 +331,57 @@ func (a *AI) planProduction(
 		return nil
 	}
 
-	cycle := mCfg.ProductionCycle
-	if len(cycle) == 0 {
-		cycle = sim.Phase1BuildableUnits
+	buildable := view.BuildableUnits()
+	if len(buildable) == 0 {
+		return nil
 	}
+	allowedSet := make(map[string]bool, len(buildable))
+	for _, k := range buildable {
+		allowedSet[k] = true
+	}
+	canQueue := func(key string) bool {
+		if !allowedSet[key] {
+			return false
+		}
+		if _, ok := gd.Units.Units[key]; !ok {
+			return false
+		}
+		ok, _, _ := view.CanBuildUnit(a.team, key)
+		return ok
+	}
+	unitDraw := func(key string) float64 {
+		uDef := gd.Units.Units[key]
+		sec := uDef.BuildSec
+		if sec <= 0 {
+			sec = 1.0
+		}
+		return uDef.Cost / sec
+	}
+
+	var cycle []string
+	for _, k := range mCfg.ProductionCycle {
+		if allowedSet[k] {
+			cycle = append(cycle, k)
+		}
+	}
+	if len(cycle) == 0 {
+		cycle = buildable
+	}
+
+	neutralFlags := 0
+	for _, sec := range sectors {
+		if sec.HasFlag && sec.Owner < 0 {
+			neutralFlags++
+		}
+	}
+
+	activeFactories := 0
+	for _, fac := range s.myFactories {
+		if len(fac.BuildQueue) > 0 {
+			activeFactories++
+		}
+	}
+	projectedDemand := econ.DemandRate
 
 	var cmds []sim.Command
 	targetDirPoint := vec.V2(float64(ter.Width)*0.5, float64(ter.Height)*0.5)
@@ -357,24 +417,84 @@ func (a *AI) planProduction(
 		}
 
 		desiredDepth := 1
-		if mCfg.QueueDepth >= 2 && (econ.Efficiency >= 0.85 || econ.Stored >= 150) {
+		if mCfg.QueueDepth >= 2 && (econ.Efficiency >= 0.85 || econ.Stored >= 200) {
 			desiredDepth = mCfg.QueueDepth
 		}
 		if len(fac.BuildQueue) >= desiredDepth {
 			continue
 		}
 
-		// Early opener: build a couple fast light tanks first for quick sector grabs.
+		// Under tight flow economies, do not spin up additional idle factories if existing
+		// production already saturates income (avoids choking every factory down to low efficiency).
+		if len(fac.BuildQueue) == 0 && activeFactories >= 1 {
+			canSupportExtra := projectedDemand < econ.IncomeRate*1.15 || (econ.Stored >= 250 && econ.Efficiency >= 0.80)
+			if !canSupportExtra {
+				continue
+			}
+		}
+
+		// Pick unit: prioritize having a fast scout_buggy while neutral flags exist, then a couple
+		// early light_tanks, then follow the mastery production cycle filtered by buildable roster.
 		var unitKey string
-		if tick < 900 && s.lightCount < 3 {
+		if s.scoutCount == 0 && (neutralFlags > 0 || tick < 1200) && canQueue("scout_buggy") {
+			unitKey = "scout_buggy"
+			s.scoutCount++
+		} else if tick < 900 && s.lightCount < 2 && canQueue("light_tank") {
 			unitKey = "light_tank"
 			s.lightCount++
 		} else {
-			unitKey = cycle[a.prodCursor%len(cycle)]
-			a.prodCursor++
+			for tries := 0; tries < len(cycle); tries++ {
+				cand := cycle[a.prodCursor%len(cycle)]
+				a.prodCursor++
+				if canQueue(cand) {
+					unitKey = cand
+					break
+				}
+			}
 		}
-		if _, ok := gd.Units.Units[unitKey]; !ok {
-			unitKey = "medium_tank"
+		if unitKey == "" {
+			for _, k := range buildable {
+				if canQueue(k) {
+					unitKey = k
+					break
+				}
+			}
+		}
+		if unitKey == "" {
+			continue
+		}
+
+		// Tight-economy affordability check: avoid stalling on high-draw heavy/artillery units
+		// when income is low (e.g. holding only 1 sector with low stored reserve).
+		uDef := gd.Units.Units[unitKey]
+		draw := unitDraw(unitKey)
+		tooHeavyForEcon := (draw > econ.IncomeRate*1.18 && econ.Stored < uDef.Cost*0.45) ||
+			(econ.Efficiency < 0.72 && econ.Stored < uDef.Cost*0.35 && uDef.Cost >= 300)
+		if tooHeavyForEcon {
+			fallbacks := []string{"medium_tank", "light_tank", "scout_buggy"}
+			bestFallback := ""
+			for _, fb := range fallbacks {
+				if !canQueue(fb) {
+					continue
+				}
+				fbDef := gd.Units.Units[fb]
+				if fbDef.Cost >= uDef.Cost {
+					continue
+				}
+				bestFallback = fb
+				fbDraw := unitDraw(fb)
+				if econ.IncomeRate >= fbDraw*0.80 || econ.Stored >= fbDef.Cost*0.35 {
+					break
+				}
+			}
+			if bestFallback != "" {
+				unitKey = bestFallback
+				if unitKey == "scout_buggy" {
+					s.scoutCount++
+				} else if unitKey == "light_tank" {
+					s.lightCount++
+				}
+			}
 		}
 
 		cmds = append(cmds, sim.Command{
@@ -384,6 +504,10 @@ func (a *AI) planProduction(
 			UnitIDs: []uint32{fac.ID},
 			Arg:     unitKey,
 		})
+		if len(fac.BuildQueue) == 0 {
+			activeFactories++
+			projectedDemand += unitDraw(unitKey)
+		}
 		queuedThisTick++
 	}
 	return cmds
@@ -521,6 +645,7 @@ func (a *AI) planArmyOrders(
 	s *worldSurvey,
 	sectors []sim.SectorSnapshot,
 	ter *terrain.Terrain,
+	gd *data.GameData,
 	tickRate int,
 	mCfg data.BasicAIMasteryConfig,
 	aCfg data.BasicAIAggressionConfig,
@@ -679,9 +804,14 @@ func (a *AI) planArmyOrders(
 	enemyHQCritical := s.enemyHQ != nil && s.enemyHQ.MaxHP > 0 && s.enemyHQ.HP < s.enemyHQ.MaxHP*0.40
 	dominant := totalCapturable > 0 && float64(ownedCapturable)/float64(totalCapturable) >= 0.65
 
+	costScale := 1.0
+	if medDef, ok := gd.Units.Units["medium_tank"]; ok && medDef.Cost > 150 {
+		costScale = 1.0 + 0.48*((medDef.Cost/150.0)-1.0)
+	}
+
 	waveCooldownTicks := int64(math.Round(aCfg.WaveCooldownSec * float64(tickRate)))
-	attackVal := aCfg.AttackArmyValue
-	regroupVal := aCfg.RegroupArmyValue
+	attackVal := aCfg.AttackArmyValue * costScale
+	regroupVal := aCfg.RegroupArmyValue * costScale
 
 	switch aCfg.AttackMode {
 	case "never":
@@ -743,7 +873,7 @@ func (a *AI) planArmyOrders(
 				if tick >= 14400 || dominant || enemyHQDamaged {
 					a.waveTargetSector = -1
 				} else {
-					a.waveTargetSector = a.pickWaveStagingSector(sectors, s, homePos, enemyHQPos, ter)
+					a.waveTargetSector = a.pickWaveStagingSector(sectors, s, homePos, enemyHQPos, ter, costScale)
 				}
 			}
 		} else {
@@ -828,15 +958,23 @@ func (a *AI) planArmyOrders(
 			}
 			cands = append(cands, u)
 		}
+		isNeutralUncontested := ct.sec.Owner < 0 && !ct.sec.Contested
+		capBonus := func(typeKey string) float64 {
+			switch typeKey {
+			case "scout_buggy":
+				if isNeutralUncontested {
+					return 220.0
+				}
+				return 60.0
+			case "light_tank":
+				return 120.0
+			default:
+				return 0.0
+			}
+		}
 		sort.Slice(cands, func(i, j int) bool {
-			di := cands[i].Pos.Dist(flagPos)
-			dj := cands[j].Pos.Dist(flagPos)
-			if cands[i].TypeKey == "light_tank" {
-				di -= 120.0
-			}
-			if cands[j].TypeKey == "light_tank" {
-				dj -= 120.0
-			}
+			di := cands[i].Pos.Dist(flagPos) - capBonus(cands[i].TypeKey)
+			dj := cands[j].Pos.Dist(flagPos) - capBonus(cands[j].TypeKey)
 			if math.Abs(di-dj) > 1e-6 {
 				return di < dj
 			}
@@ -966,8 +1104,9 @@ func (a *AI) pickWaveStagingSector(
 	s *worldSurvey,
 	homePos, enemyHQPos vec.Vec2,
 	ter *terrain.Terrain,
+	costScale float64,
 ) int {
-	if a.waveFlank == 0 || s.armyValue >= 2700 {
+	if a.waveFlank == 0 || s.armyValue >= 2700*costScale {
 		return -1
 	}
 	midY := float64(ter.Height) * 0.5

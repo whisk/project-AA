@@ -1,0 +1,103 @@
+{
+  "basic": {
+    "mastery": {
+      "novice": {
+        "decisionIntervalSec": 3.5,
+        "maxFactoriesPerTick": 1,
+        "queueDepth": 1,
+        "maxTurretsTotal": 1,
+        "maxTurretsPerSector": 1,
+        "turretMinStored": 380,
+        "turretMinEfficiency": 0.95,
+        "homeDefenseRadius": 150.0,
+        "productionCycle": [
+          "light_tank",
+          "light_tank",
+          "medium_tank",
+          "light_tank",
+          "medium_tank",
+          "heavy_tank"
+        ]
+      },
+      "standard": {
+        "decisionIntervalSec": 2.0,
+        "maxFactoriesPerTick": 2,
+        "queueDepth": 2,
+        "maxTurretsTotal": 2,
+        "maxTurretsPerSector": 1,
+        "turretMinStored": 320,
+        "turretMinEfficiency": 0.92,
+        "homeDefenseRadius": 175.0,
+        "productionCycle": [
+          "light_tank",
+          "medium_tank",
+          "medium_tank",
+          "heavy_tank",
+          "medium_tank",
+          "artillery"
+        ]
+      },
+      "veteran": {
+        "decisionIntervalSec": 1.0,
+        "maxFactoriesPerTick": 0,
+        "queueDepth": 2,
+        "maxTurretsTotal": 3,
+        "maxTurretsPerSector": 1,
+        "turretMinStored": 300,
+        "turretMinEfficiency": 0.92,
+        "homeDefenseRadius": 185.0,
+        "productionCycle": [
+          "light_tank",
+          "medium_tank",
+          "medium_tank",
+          "heavy_tank",
+          "medium_tank",
+          "heavy_tank",
+          "artillery",
+          "heavy_tank"
+        ]
+      }
+    },
+    "aggression": {
+      "coward": {
+        "startDelaySec": 15.0,
+        "captureMaxSquads": 1,
+        "maxSectorShare": 0.50,
+        "captureEnemySectors": false,
+        "attackMode": "never",
+        "attackArmyValue": 0,
+        "regroupArmyValue": 0,
+        "waveCooldownSec": 9999.0
+      },
+      "calm": {
+        "startDelaySec": 10.0,
+        "captureMaxSquads": 1,
+        "maxSectorShare": 1.0,
+        "captureEnemySectors": true,
+        "attackMode": "sector_by_sector",
+        "attackArmyValue": 2000,
+        "regroupArmyValue": 950,
+        "waveCooldownSec": 75.0
+      },
+      "aggressive": {
+        "startDelaySec": 0.0,
+        "captureMaxSquads": 3,
+        "maxSectorShare": 1.0,
+        "captureEnemySectors": true,
+        "attackMode": "relentless",
+        "attackArmyValue": 2000,
+        "regroupArmyValue": 900,
+        "waveCooldownSec": 0.0
+      }
+    }
+  },
+  "strong": {
+    "reactionDelayTicks": 8,
+    "apmCap": 150,
+    "strategyIntervalSec": 5.0,
+    "operationsIntervalSec": 1.0,
+    "tacticsIntervalTicks": 3,
+    "analysisIntervalSec": 0.5,
+    "beliefFadeSec": 30.0
+  }
+}

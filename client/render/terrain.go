@@ -182,13 +182,6 @@ type TerrainRenderer struct {
 	borderMat     rl.Material
 	water         *waterRenderer
 
-	// Baked static & animated GPU prop meshes (chunky Z-style HQs, factories, flags; rocks/turrets via UnitRenderer)
-	hqMesh         rl.Mesh
-	hqRadarMesh    rl.Mesh
-	factoryMesh    rl.Mesh
-	flagBaseMesh   rl.Mesh
-	flagBannerMesh rl.Mesh
-
 	shader             rl.Shader
 	material           rl.Material
 	albedoTex          rl.Texture2D
@@ -203,10 +196,7 @@ type TerrainRenderer struct {
 	locLightVP         int32
 	locShadowEnabled   int32
 	locShadowTexelSize int32
-
-	// Lit + shadowed shader for static map markers (HQs, factories, flags)
-	propLit        litShader
-	cameraPitchDeg float64
+	cameraPitchDeg     float64
 
 	VisibleChunks int
 	TotalChunks   int
@@ -270,9 +260,6 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	rl.SetShaderValue(tr.shader, tr.locHighTint, rgbToFloat3(biome.HighTint), rl.ShaderUniformVec3)
 	rl.SetShaderValue(tr.shader, tr.locCliffEdgeCol, rgbToFloat3(biome.CliffEdge), rl.ShaderUniformVec3)
 
-	// 1b. Load unified lit/shadowed prop shader for HQs, factories, flags
-	tr.propLit = newLitShader(sunVec)
-
 	// 2. Build natural terrain albedo texture (no sector color tinting) and shadow/cliff-AO/water cue texture
 	albedoImg := buildBaseAlbedoImage(ter, gd)
 	cueImg := buildCueImage(ter, gd)
@@ -283,8 +270,6 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	rl.SetTextureWrap(tr.albedoTex, rl.WrapClamp)
 	rl.SetTextureFilter(tr.cueTex, rl.FilterBilinear)
 	rl.SetTextureWrap(tr.cueTex, rl.WrapClamp)
-
-	tr.propLit.bindTerrainCue(tr.cueTex, float32(ter.Width-1), float32(ter.Height-1))
 
 	tr.material = rl.LoadMaterialDefault()
 	tr.material.Shader = tr.shader
@@ -318,14 +303,7 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	tr.sectorBorders = buildSectorBorderStrips(ter)
 	tr.borderMat = rl.LoadMaterialDefault()
 
-	// 4. Bake chunky Z-style building & flag archetypes into GPU meshes
-	tr.hqMesh = buildHQMesh()
-	tr.hqRadarMesh = buildHQRadarMesh()
-	tr.factoryMesh = buildFactoryMesh()
-	tr.flagBaseMesh = buildFlagBaseMesh()
-	tr.flagBannerMesh = buildFlagBannerMesh()
-
-	// 5. Build translucent animated water plane chunks over submerged basins
+	// 4. Build translucent animated water plane chunks over submerged basins
 	tr.water = newWaterRenderer(ter, gd, sunVec, tr.albedoTex, tr.cueTex)
 	return tr
 }
@@ -346,66 +324,14 @@ func (tr *TerrainRenderer) Unload() {
 		tr.water.unload()
 		tr.water = nil
 	}
-	if tr.hqMesh.VertexCount > 0 {
-		rl.UnloadMesh(&tr.hqMesh)
-	}
-	if tr.hqRadarMesh.VertexCount > 0 {
-		rl.UnloadMesh(&tr.hqRadarMesh)
-	}
-	if tr.factoryMesh.VertexCount > 0 {
-		rl.UnloadMesh(&tr.factoryMesh)
-	}
-	if tr.flagBaseMesh.VertexCount > 0 {
-		rl.UnloadMesh(&tr.flagBaseMesh)
-	}
-	if tr.flagBannerMesh.VertexCount > 0 {
-		rl.UnloadMesh(&tr.flagBannerMesh)
-	}
 	rl.UnloadTexture(tr.albedoTex)
 	rl.UnloadTexture(tr.cueTex)
 	rl.UnloadShader(tr.shader)
-	tr.propLit.unload()
 }
 
-// DrawShadowPass renders solid 3D map props (rocks, HQs, factories, flags) into the active shadow FBO.
-// Terrain chunks are intentionally excluded because terrain-onto-terrain shadows are prebaked cleanly
-// in cueTex.r — keeping terrain out of the depth map eliminates all slope acne AND Peter Panning!
-func (tr *TerrainRenderer) DrawShadowPass(view sim.View, sm *ShadowMap, minX, minY, maxX, maxY, orthoHeight, timeSec float64) {
-	if tr == nil || sm == nil || !sm.Valid() {
-		return
-	}
-	mat := sm.DepthMaterial()
-	_ = orthoHeight
-
-	// Watertight solid props use front-face culling in the shadow pass so sun-facing facets never self-shadow!
-	// Non-physical translucent capture flags intentionally do not cast solid opaque shadows.
-	sm.SetSolidCasterCulling(true)
-	ter := tr.ter
-	bShear := NorthShearMatrix(BuildingShearFactor(tr.cameraPitchDeg))
-
-	for _, hq := range ter.Meta.HQs {
-		if !view.HQAlive(hq.Player) {
-			continue
-		}
-		if hq.Pos.X+12 < minX || hq.Pos.X-12 > maxX || hq.Pos.Y+12 < minY || hq.Pos.Y-12 > maxY {
-			continue
-		}
-		y := float32(ter.HeightAt(hq.Pos.X, hq.Pos.Y))
-		baseMat := rl.MatrixMultiply(bShear, rl.MatrixTranslate(float32(hq.Pos.X), y, float32(hq.Pos.Y)))
-		rl.DrawMesh(tr.hqMesh, mat, baseMat)
-		radarMat := hqRadarMatrix(baseMat, timeSec, hq.Player)
-		rl.DrawMesh(tr.hqRadarMesh, mat, radarMat)
-	}
-	for _, fac := range ter.Meta.Factories {
-		if fac.Pos.X+12 < minX || fac.Pos.X-12 > maxX || fac.Pos.Y+12 < minY || fac.Pos.Y-12 > maxY {
-			continue
-		}
-		y := float32(ter.HeightAt(fac.Pos.X, fac.Pos.Y))
-		facMat := rl.MatrixMultiply(bShear, rl.MatrixTranslate(float32(fac.Pos.X), y, float32(fac.Pos.Y)))
-		rl.DrawMesh(tr.factoryMesh, mat, facMat)
-	}
-	sm.SetSolidCasterCulling(false)
-}
+// DrawShadowPass is retained as a no-op hook (terrain-onto-terrain shadows are prebaked in cueTex.r,
+// and all 3D models including HQs, factories, vehicles, and rocks cast shadows via UnitRenderer).
+func (tr *TerrainRenderer) DrawShadowPass(_ sim.View, _ *ShadowMap, _, _, _, _, _, _ float64) {}
 
 // Draw renders visible terrain chunks, sector borders, shadowed rock formations, and animated map markers
 // inside an active BeginMode3D block.
@@ -423,7 +349,6 @@ func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, 
 		tr.material.GetMap(rl.MapNormal).Texture = rl.Texture2D{}
 		rl.SetShaderValue(tr.shader, tr.locShadowEnabled, []float32{0.0}, rl.ShaderUniformFloat)
 	}
-	tr.propLit.bindShadow(sm)
 
 	lod := 0
 	if orthoHeight > 720.0 {
@@ -453,10 +378,6 @@ func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, 
 
 	// Draw alternating border-post striped sector boundaries draped tightly onto terrain
 	drawSectorBorders(tr.sectorBorders, tr.borderMat, view, minX, minY, maxX, maxY)
-
-	// Draw opaque chunky Z-style HQs and factories using GPU meshes + shadow shader
-	// (translucent sector flags are drawn after units & water via DrawFlags for clean alpha blending)
-	tr.drawBuildings(view, minX, minY, maxX, maxY, timeSec)
 	_ = ter
 }
 
@@ -765,344 +686,6 @@ func uploadRGBA(img *image.RGBA) rl.Texture2D {
 	return tex
 }
 
-// buildHQMesh builds a chunky retro Z-style fortified Command HQ: heavy concrete pad with
-// hazard-yellow corner bumpers, tiered armored bunker, recessed dark command visor, oversized
-// rear cooling vents, and central radar pedestal mast.
-func buildHQMesh() rl.Mesh {
-	var mb MeshBuilder
-	padCol := rl.NewColor(74, 78, 86, 0)
-	steelDark := rl.NewColor(44, 48, 54, 0)
-	steelMid := rl.NewColor(116, 124, 134, 0)
-	visorCol := rl.NewColor(22, 28, 36, 0)
-	hazardCol := rl.NewColor(238, 192, 42, 0)
-	bodyCol := rl.NewColor(255, 255, 255, 160)
-	roofCol := rl.NewColor(255, 255, 255, 240)
-
-	// Heavy concrete fortress pad extending -0.4 below Y=0 so it plants flush on gentle slopes
-	mb.AddBox(0, 0.35, 0, 11.6, 1.5, 11.6, padCol)
-	// Four chunky corner bumpers with hazard-yellow caps
-	for _, sx := range []float64{-4.9, 4.9} {
-		for _, sz := range []float64{-4.9, 4.9} {
-			mb.AddBox(sx, 1.25, sz, 1.5, 0.9, 1.5, steelDark)
-			mb.AddBox(sx, 1.78, sz, 1.1, 0.22, 1.1, hazardCol)
-		}
-	}
-
-	// Main tiered armored command fortress
-	mb.AddBox(0, 2.35, 0.2, 8.2, 2.6, 7.6, bodyCol)
-	// Bold recessed dark command visor band around front (+Z south) and flanks
-	mb.AddBox(0, 2.75, 4.02, 5.8, 0.65, 0.30, visorCol)
-	mb.AddBox(4.12, 2.75, 0.5, 0.28, 0.60, 4.2, visorCol)
-	mb.AddBox(-4.12, 2.75, 0.5, 0.28, 0.60, 4.2, visorCol)
-	// Armored upper command cupola / bridge deck
-	mb.AddBox(0, 4.10, -0.1, 5.8, 1.0, 5.2, roofCol)
-	mb.AddBox(0, 4.68, 1.65, 4.2, 0.26, 0.85, hazardCol) // bold front bridge stripe
-
-	// Oversized twin industrial cooling vents on the rear (-Z north) corners
-	for _, sx := range []float64{-3.3, 3.3} {
-		mb.AddBox(sx, 2.45, -3.9, 2.2, 2.4, 1.9, steelDark)
-		mb.AddBox(sx, 3.72, -3.9, 1.7, 0.24, 1.4, steelMid)
-		mb.AddBox(sx, 3.92, -3.9, 1.2, 0.18, 0.9, visorCol)
-	}
-
-	// Sturdy central radar tower mast (spinning dish mounts on top at Y=6.0)
-	mb.AddCylinder(0, 4.4, 5.6, -0.5, 0.95, 0.72, 8, steelDark)
-	mb.AddCylinder(0, 5.5, 5.85, -0.5, 0.82, 0.82, 8, hazardCol)
-	mb.AddCylinder(0, 5.8, 6.25, -0.5, 0.42, 0.36, 8, steelMid)
-	return mb.Upload()
-}
-
-// buildHQRadarMesh builds the oversized chunky Z-style spinning radar dish centered at local (0,0,0).
-func buildHQRadarMesh() rl.Mesh {
-	var mb MeshBuilder
-	steelDark := rl.NewColor(44, 48, 54, 0)
-	dishFace := rl.NewColor(232, 238, 244, 0)
-	beaconCol := rl.NewColor(255, 168, 42, 0)
-	accentCol := rl.NewColor(255, 255, 255, 240)
-
-	// Central hub & tilted armored dish backplate + bright inner face
-	mb.AddBox(0, 0.25, 0, 0.9, 0.7, 0.9, steelDark)
-	mb.AddBox(-0.45, 0.95, 0, 0.45, 1.9, 3.4, accentCol) // bold team-colored backplate
-	mb.AddBox(-0.18, 0.95, 0, 0.22, 1.5, 2.9, dishFace)  // bright white dish face
-	// Angled side dish wings
-	mb.AddBox(0.18, 0.95, -1.72, 0.75, 1.7, 0.36, accentCol)
-	mb.AddBox(0.18, 0.95, +1.72, 0.75, 1.7, 0.36, accentCol)
-	// Feed horn boom + bright amber beacon tip
-	mb.AddBox(0.65, 0.95, 0, 1.5, 0.28, 0.28, steelDark)
-	mb.AddBox(1.45, 0.95, 0, 0.46, 0.46, 0.46, beaconCol)
-	return mb.Upload()
-}
-
-// buildFactoryMesh builds a chunky retro Z-style vehicle assembly plant: concrete rollout apron with
-// hazard stripes, 3-bay sawtooth industrial roof, dark open garage doorway, yellow gantry crane,
-// twin tall smokestacks, and oversized industrial vents.
-func buildFactoryMesh() rl.Mesh {
-	var mb MeshBuilder
-	padCol := rl.NewColor(82, 86, 92, 0)
-	steelDark := rl.NewColor(42, 46, 52, 0)
-	steelMid := rl.NewColor(124, 132, 142, 0)
-	bayDark := rl.NewColor(18, 22, 28, 0)
-	skylight := rl.NewColor(214, 232, 246, 0)
-	hazardCol := rl.NewColor(240, 194, 42, 0)
-	bodyCol := rl.NewColor(255, 255, 255, 160)
-	roofCol := rl.NewColor(255, 255, 255, 240)
-
-	// Heavy concrete industrial foundation & rollout apron
-	mb.AddBox(0, 0.25, 0, 10.4, 1.3, 8.8, padCol)
-	// Bold hazard-yellow rollout threshold stripes on the east (+X) exit apron
-	for _, sz := range []float64{-2.1, -0.7, 0.7, 2.1} {
-		mb.AddBox(4.35, 0.96, sz, 1.2, 0.14, 0.55, hazardCol)
-	}
-
-	// Main factory assembly hall (west/center half)
-	mb.AddBox(-1.45, 2.35, 0, 6.2, 3.0, 7.4, bodyCol)
-
-	// Iconic 3-bay industrial sawtooth roof (instantly recognizable from both 65 deg and 90 deg!)
-	for _, sz := range []float64{-2.25, 0.0, 2.25} {
-		mb.AddBox(-1.45, 4.15, sz-0.25, 5.8, 0.70, 1.55, roofCol)
-		mb.AddBox(-1.45, 4.60, sz-0.65, 5.6, 0.55, 0.80, roofCol)
-		// Bright industrial roof skylight strip facing south (+Z)
-		mb.AddBox(-1.45, 4.25, sz+0.55, 5.2, 0.45, 0.34, skylight)
-	}
-
-	// Recessed dark vehicle exit tunnel / open garage bay on the east (+X) facade
-	mb.AddBox(1.85, 2.05, 0, 0.85, 2.35, 4.2, bayDark)
-	// Thick steel doorway pillars + bright hazard-yellow lintel beam
-	mb.AddBox(2.05, 2.15, -2.45, 1.1, 2.6, 0.85, steelDark)
-	mb.AddBox(2.05, 2.15, +2.45, 1.1, 2.6, 0.85, steelDark)
-	mb.AddBox(2.15, 3.55, 0, 1.25, 0.52, 5.8, hazardCol)
-
-	// Chunky yellow overhead gantry crane over the east rollout pad
-	mb.AddBox(3.65, 2.25, -3.55, 0.65, 2.9, 0.65, steelDark)
-	mb.AddBox(3.65, 2.25, +3.55, 0.65, 2.9, 0.65, steelDark)
-	mb.AddBox(3.65, 3.92, 0, 0.72, 0.55, 7.9, hazardCol)
-	mb.AddBox(3.65, 3.45, -0.4, 1.05, 0.65, 1.15, steelMid) // hoist trolley
-
-	// Twin tall chunky industrial smokestacks on the NW corner
-	for _, sx := range []float64{-3.7, -2.1} {
-		mb.AddCylinder(sx, 2.2, 6.4, -3.7, 0.62, 0.48, 8, steelDark)
-		mb.AddCylinder(sx, 5.4, 5.9, -3.7, 0.56, 0.56, 8, hazardCol)
-		mb.AddCylinder(sx, 6.3, 6.65, -3.7, 0.54, 0.54, 8, steelMid)
-	}
-
-	// Chunky exhaust vents along the south (+Z) wall
-	for _, sx := range []float64{-3.1, -1.1, 0.8} {
-		mb.AddBox(sx, 2.15, 3.95, 1.3, 1.6, 0.65, steelDark)
-		mb.AddBox(sx, 2.15, 4.30, 0.95, 1.1, 0.14, steelMid)
-	}
-	return mb.Upload()
-}
-
-// buildFlagBaseMesh builds a chunky Z-style capture pedestal, team collar, tall steel flagpole,
-// and brass finial orb.
-func buildFlagBaseMesh() rl.Mesh {
-	var mb MeshBuilder
-	padCol := rl.NewColor(84, 88, 96, 0)
-	steelDark := rl.NewColor(46, 50, 56, 0)
-	poleCol := rl.NewColor(218, 224, 232, 0)
-	finialCol := rl.NewColor(246, 204, 62, 0)
-	collarCol := rl.NewColor(255, 255, 255, 240)
-
-	// Compact stepped octagonal base socket (slim and unobtrusive)
-	mb.AddCylinder(0, -0.25, 0.30, 0, 1.05, 0.88, 8, padCol)
-	mb.AddCylinder(0, 0.28, 0.54, 0, 0.72, 0.60, 8, steelDark)
-	mb.AddCylinder(0, 0.52, 0.78, 0, 0.56, 0.48, 8, collarCol)
-	// Tall sturdy flagpole (+25% height) + brass top orb
-	mb.AddCylinder(0, 0.70, 10.8, 0, 0.22, 0.16, 8, poleCol)
-	mb.AddCylinder(0, 10.7, 11.30, 0, 0.34, 0.28, 8, finialCol)
-	return mb.Upload()
-}
-
-// buildFlagBannerMesh builds a sleek thin 5-panel waving banner mounted at local (0,0,0).
-func buildFlagBannerMesh() rl.Mesh {
-	var mb MeshBuilder
-	bodyCol := rl.NewColor(255, 255, 255, 160)
-	accentCol := rl.NewColor(255, 255, 255, 240)
-	trimCol := rl.NewColor(242, 246, 250, 0)
-
-	// 5 thin articulated cloth-wave segments extending +X from the pole
-	const (
-		segs      = 5
-		segLen    = 0.62
-		thickness = 0.11
-		trimThick = 0.14
-	)
-	for i := 0; i < segs; i++ {
-		t := float64(i) / float64(segs-1)
-		cx := 0.16 + (float64(i)+0.5)*segLen
-		h := vec.Lerp(2.15, 1.85, t)
-		waveZ := 0.18 * math.Sin(t*math.Pi*2.0+0.35)
-		waveY := 0.06 * math.Cos(t*math.Pi*2.0)
-		col := accentCol
-		if i%2 == 1 {
-			col = bodyCol
-		}
-		mb.AddBox(cx, waveY, waveZ, segLen+0.03, h, thickness, col)
-		// Subtle bright top trim along the flag upper edge
-		mb.AddBox(cx, waveY+h*0.5-0.09, waveZ, segLen+0.03, 0.18, trimThick, trimCol)
-	}
-	return mb.Upload()
-}
-
-func sectorStateMap(view sim.View) map[int]sim.SectorSnapshot {
-	secs := view.SectorStates()
-	if len(secs) == 0 {
-		return nil
-	}
-	m := make(map[int]sim.SectorSnapshot, len(secs))
-	for _, s := range secs {
-		m[s.ID] = s
-	}
-	return m
-}
-
-func hqRadarMatrix(baseMat rl.Matrix, timeSec float64, player int) rl.Matrix {
-	ang := float32(timeSec*1.45 + float64(player)*math.Pi)
-	local := rl.MatrixMultiply(rl.MatrixRotateY(ang), rl.MatrixTranslate(0, 6.1, -0.5))
-	return rl.MatrixMultiply(local, baseMat)
-}
-
-// flagBannerPose returns the banner's vertical height above the flag base and the team color to
-// display (lowering the old owner's banner during 0..0.5 and hoisting the capturer's during 0.5..1.0).
-func flagBannerPose(fallbackOwner int, st sim.SectorSnapshot, hasSt bool) (heightY float64, displayTeam int) {
-	const topY = 9.35
-	const midY = 4.00
-	const lowY = 2.75
-	if !hasSt {
-		return topY, fallbackOwner
-	}
-	if st.CaptureProgress <= 0.001 || st.CapturingTeam < 0 {
-		return topY, st.Owner
-	}
-	p := vec.Clamp(st.CaptureProgress, 0, 1)
-	if st.Owner < 0 {
-		// Neutral flag: hoist smoothly from mid-mast up to top in capturing team's color
-		return vec.Lerp(midY, topY, p), st.CapturingTeam
-	}
-	// Enemy-owned flag: haul down old banner (0..0.5), then hoist new owner's banner (0.5..1.0)
-	if p < 0.5 {
-		return vec.Lerp(topY, lowY, p*2.0), st.Owner
-	}
-	return vec.Lerp(lowY, topY, (p-0.5)*2.0), st.CapturingTeam
-}
-
-func flagBannerMatrix(baseMat rl.Matrix, heightY, timeSec float64, secID int) rl.Matrix {
-	phase := float64(secID) * 1.9
-	waveYaw := float32(0.24 * math.Sin(timeSec*2.7+phase))
-	flutterZ := float32(0.06 * math.Cos(timeSec*3.5+phase*1.3))
-	rot := rl.MatrixMultiply(rl.MatrixRotateZ(flutterZ), rl.MatrixRotateY(waveYaw))
-	local := rl.MatrixMultiply(rot, rl.MatrixTranslate(0, float32(heightY), 0))
-	return rl.MatrixMultiply(local, baseMat)
-}
-
-func (tr *TerrainRenderer) drawBuildings(view sim.View, minX, minY, maxX, maxY, timeSec float64) {
-	ter := view.Terrain()
-	tr.propLit.setAlpha(1.0)
-	setTeam := func(owner int) {
-		hull, accent := markerPalette(owner)
-		tr.propLit.setPalette(hull, accent)
-	}
-
-	bShear := NorthShearMatrix(BuildingShearFactor(tr.cameraPitchDeg))
-
-	for _, hq := range ter.Meta.HQs {
-		if !view.HQAlive(hq.Player) {
-			continue
-		}
-		if hq.Pos.X+12 < minX || hq.Pos.X-12 > maxX || hq.Pos.Y+12 < minY || hq.Pos.Y-12 > maxY {
-			continue
-		}
-		y := float32(ter.HeightAt(hq.Pos.X, hq.Pos.Y))
-		setTeam(hq.Player)
-		baseMat := rl.MatrixMultiply(bShear, rl.MatrixTranslate(float32(hq.Pos.X), y, float32(hq.Pos.Y)))
-		rl.DrawMesh(tr.hqMesh, tr.propLit.material, baseMat)
-		radarMat := hqRadarMatrix(baseMat, timeSec, hq.Player)
-		rl.DrawMesh(tr.hqRadarMesh, tr.propLit.material, radarMat)
-	}
-
-	for _, fac := range ter.Meta.Factories {
-		if fac.Pos.X+12 < minX || fac.Pos.X-12 > maxX || fac.Pos.Y+12 < minY || fac.Pos.Y-12 > maxY {
-			continue
-		}
-		y := float32(ter.HeightAt(fac.Pos.X, fac.Pos.Y))
-		setTeam(view.SectorOwner(fac.SectorID))
-		facMat := rl.MatrixMultiply(bShear, rl.MatrixTranslate(float32(fac.Pos.X), y, float32(fac.Pos.Y)))
-		rl.DrawMesh(tr.factoryMesh, tr.propLit.material, facMat)
-	}
-}
-
-// DrawFlags renders non-physical sector capture flags as translucent tactical markers AFTER opaque
-// terrain, units, and water so vehicles passing through a flag remain clearly visible underneath.
-func (tr *TerrainRenderer) DrawFlags(view sim.View, sm *ShadowMap, minX, minY, maxX, maxY, timeSec float64) {
-	if tr == nil {
-		return
-	}
-	ter := view.Terrain()
-	tr.propLit.bindShadow(sm)
-	tr.propLit.setAlpha(0.58)
-	defer tr.propLit.setAlpha(1.0)
-
-	setTeam := func(owner int) {
-		hull, accent := markerPalette(owner)
-		tr.propLit.setPalette(hull, accent)
-	}
-	secByID := sectorStateMap(view)
-	fShear := NorthShearMatrix(FlagShearFactor(tr.cameraPitchDeg))
-
-	for _, sec := range ter.Meta.Sectors {
-		if !sec.HasFlag {
-			continue
-		}
-		if sec.FlagPos.X+10 < minX || sec.FlagPos.X-10 > maxX || sec.FlagPos.Y+10 < minY || sec.FlagPos.Y-10 > maxY {
-			continue
-		}
-		y := float32(ter.HeightAt(sec.FlagPos.X, sec.FlagPos.Y))
-		owner := view.SectorOwner(sec.ID)
-		setTeam(owner)
-		fx, fz := float32(sec.FlagPos.X), float32(sec.FlagPos.Y)
-		baseMat := rl.MatrixMultiply(fShear, rl.MatrixTranslate(fx, y, fz))
-		rl.DrawMesh(tr.flagBaseMesh, tr.propLit.material, baseMat)
-
-		// Waving & capture-hoisting translucent banner (glued onto the sheared flagpole!)
-		st, hasSt := secByID[sec.ID]
-		bannerH, bannerTeam := flagBannerPose(owner, st, hasSt)
-		if bannerTeam != owner {
-			setTeam(bannerTeam)
-		}
-		bannerMat := flagBannerMatrix(baseMat, bannerH, timeSec, sec.ID)
-		rl.DrawMesh(tr.flagBannerMesh, tr.propLit.material, bannerMat)
-
-		// Soft translucent capture radius ring (4 units)
-		rc := teamColor(owner)
-		rc.A = 115
-		rl.DrawCylinderWires(rl.NewVector3(fx, y+0.15, fz), 4.0, 4.0, 0.08, 24, rc)
-	}
-}
-
-func markerPalette(player int) (hull [3]float32, accent [3]float32) {
-	switch player {
-	case 0:
-		return [3]float32{64.0 / 255.0, 146.0 / 255.0, 236.0 / 255.0},
-			[3]float32{106.0 / 255.0, 186.0 / 255.0, 255.0 / 255.0}
-	case 1:
-		return [3]float32{224.0 / 255.0, 72.0 / 255.0, 68.0 / 255.0},
-			[3]float32{255.0 / 255.0, 114.0 / 255.0, 102.0 / 255.0}
-	default:
-		return [3]float32{210.0 / 255.0, 182.0 / 255.0, 68.0 / 255.0},
-			[3]float32{242.0 / 255.0, 214.0 / 255.0, 88.0 / 255.0}
-	}
-}
-
-func teamColor(player int) rl.Color {
-	switch player {
-	case 0:
-		return rl.NewColor(64, 156, 255, 255)
-	case 1:
-		return rl.NewColor(242, 76, 72, 255)
-	default:
-		return rl.NewColor(235, 205, 72, 255)
-	}
-}
 
 func rgbToFloat3(c data.RGB) []float32 {
 	return []float32{float32(c[0]) / 255.0, float32(c[1]) / 255.0, float32(c[2]) / 255.0}

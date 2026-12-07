@@ -13,6 +13,7 @@ import (
 	"github.com/whisk/project-aa/sim/capture"
 	"github.com/whisk/project-aa/sim/combat"
 	"github.com/whisk/project-aa/sim/econ"
+	"github.com/whisk/project-aa/sim/nav"
 	"github.com/whisk/project-aa/sim/path"
 	"github.com/whisk/project-aa/sim/phys"
 	"github.com/whisk/project-aa/sim/phys/box2d"
@@ -130,15 +131,21 @@ type Unit struct {
 	zeroTargetPos   vec.Vec2
 	zeroShots       int
 
-	// Factory production & defence construction state
-	buildQueue      []string
-	buildSpent      float64
-	buildCost       float64
-	buildDrawRate   float64
-	buildStallTimer float64 // pauses construction & flow draw while an under-construction defence takes fire
-	repeatQueue     bool
-	rallyPos        vec.Vec2
-	hasRally        bool
+	// Factory production, bay door rollout choreography & defence construction state
+	buildQueue          []string
+	buildSpent          float64
+	buildCost           float64
+	buildDrawRate       float64
+	buildStallTimer     float64 // pauses construction & flow draw while an under-construction defence takes fire
+	repeatQueue         bool
+	rallyPos            vec.Vec2
+	hasRally            bool
+	doorOpen            float64
+	prevDoorOpen        float64
+	doorHoldTimer       float64
+	rolloutProgress     float64
+	prevRolloutProgress float64
+	rolloutOrigin       vec.Vec2
 
 	// Observational anomaly tracking (never affects sim logic or StateHash)
 	consecutiveStucks int
@@ -164,8 +171,8 @@ type World struct {
 
 	// Per-tick deterministic pointer caches (ascending UnitID order, rebuilt from w.order)
 	// eliminating O(N^2) map lookups across static rocks/scrap in steering, LOF, and projectiles.
-	trafficUnits  []*Unit // living vehicles + dynamic pushable boulders
-	lofBlockers   []*Unit // non-scrap, non-alive entities (rocks, buildings, Tier-1/2 wrecks)
+	trafficActors []nav.TrafficActor // living vehicles + dynamic pushable boulders
+	lofBlockers   []*Unit            // non-scrap, non-alive entities (rocks, buildings, Tier-1/2 wrecks)
 	hittableUnits []*Unit // all non-scrap entities (living + wrecks + obstacles)
 	aliveTeam     [2][]*Unit
 
@@ -180,6 +187,7 @@ type World struct {
 	disableCombat bool
 	hasHQs        bool
 	hqAlive       [2]bool
+	ruleHoldSec   [][2]float64   // per-win-condition continuous hold timers for players 0/1
 	winner        int            // -1 ongoing, 0 blue wins, 1 red wins, 2 draw
 	onTickHook    func(w *World) // optional deterministic scene script hook (used by sandbox scenes)
 
@@ -202,10 +210,11 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 		CaptureRadius:  gd.Economy.FlagCaptureRadius,
 		CaptureSeconds: gd.Economy.FlagCaptureSeconds,
 	})
+	startStored, storageCap, _, _ := effectiveEconomyValues(gd, ter)
 	econMgr := econ.NewManager(econ.Config{
 		NumPlayers:  2,
-		StartStored: gd.Economy.StartStored,
-		StorageCap:  gd.Economy.StorageCap,
+		StartStored: startStored,
+		StorageCap:  storageCap,
 	})
 	seed := uint64(cfg.Seed)
 	if seed == 0 {
@@ -312,11 +321,32 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 		}
 		uDef := w.gd.Units.Units[u.TypeKey]
 		buildProg := 0.0
+		buildTimeLeft := 0.0
 		if u.UnderConstruction && u.buildCost > 0 {
 			buildProg = vec.Clamp(u.buildSpent/u.buildCost, 0, 1)
+			remCost := math.Max(0, u.buildCost-u.buildSpent)
+			rate := u.buildDrawRate
+			if rate <= 0.05 {
+				rate = u.buildCost / math.Max(0.5, uDef.BuildSec)
+			}
+			buildTimeLeft = math.Min(999.0, remCost/math.Max(0.05, rate))
 		} else if len(u.buildQueue) > 0 {
 			if itemDef, ok := w.gd.Units.Units[u.buildQueue[0]]; ok && itemDef.Cost > 0 {
 				buildProg = vec.Clamp(u.buildSpent/itemDef.Cost, 0, 1)
+				remCost := math.Max(0, itemDef.Cost-u.buildSpent)
+				rate := u.buildDrawRate
+				if rate <= 0.05 {
+					rate = itemDef.Cost / math.Max(0.5, itemDef.BuildSec)
+				}
+				buildTimeLeft = math.Min(999.0, remCost/math.Max(0.05, rate))
+			}
+		}
+		reloadRem := 0.0
+		reloadTot := 0.0
+		if uDef.Weapon != "" {
+			if wDef, ok := w.gd.Weapons.Weapons[uDef.Weapon]; ok && wDef.ReloadSec > 0 {
+				reloadTot = wDef.ReloadSec
+				reloadRem = vec.Clamp(u.reloadTimer, 0, wDef.ReloadSec)
 			}
 		}
 		out = append(out, UnitSnapshot{
@@ -368,6 +398,9 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			OrderQueue:        oq,
 			UnderConstruction: u.UnderConstruction,
 			BuildProgress:     buildProg,
+			BuildTimeLeftSec:  buildTimeLeft,
+			ReloadRemaining:   reloadRem,
+			ReloadTotal:       reloadTot,
 			IsFactory:         uDef.IsFactory,
 			IsHQ:              uDef.IsHQ,
 			Indestructible:    u.Indestructible,
@@ -375,8 +408,13 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			BuildQueue:        bq,
 			RepeatQueue:       u.repeatQueue,
 			BuildDrawRate:     u.buildDrawRate,
-			RallyPos:          u.rallyPos,
-			HasRally:          u.hasRally,
+			RallyPos:            u.rallyPos,
+			HasRally:            u.hasRally,
+			DoorOpen:            u.doorOpen,
+			PrevDoorOpen:        u.prevDoorOpen,
+			RolloutProgress:     u.rolloutProgress,
+			PrevRolloutProgress: u.prevRolloutProgress,
+			RolloutOrigin:       u.rolloutOrigin,
 		})
 	}
 	return out
@@ -540,8 +578,10 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		PrevAngle:       st.Angle,
 		TurretAngle:     st.Angle,
 		PrevTurretAngle: st.Angle,
-		Scale:           1.0,
-		PrevScale:       1.0,
+		Scale:               1.0,
+		PrevScale:           1.0,
+		rolloutProgress:     1.0,
+		prevRolloutProgress: 1.0,
 	}
 	w.registerUnit(u)
 	return id
@@ -646,6 +686,11 @@ func (w *World) Step() {
 		u.PrevScale = u.Scale
 		u.PrevRecoil = u.Recoil
 		u.PrevRecoil2 = u.Recoil2
+		u.prevDoorOpen = u.doorOpen
+		u.prevRolloutProgress = u.rolloutProgress
+		if u.rolloutProgress < 1.0 {
+			u.rolloutProgress = math.Min(1.0, u.rolloutProgress+dt/0.65)
+		}
 	}
 	for _, p := range w.projectiles {
 		p.PrevPos = p.Pos
@@ -783,8 +828,9 @@ func (w *World) Step() {
 	w.stepCombat(dt)
 	combatUS := time.Since(tCombat).Microseconds()
 
-	// 7c. Flag capture, flow economy with proportional slowdown, factory production & turret building
+	// 7c. Abandoned vehicle claims, flag capture, flow economy, factory production & turret building
 	tEcon := time.Now()
+	w.stepAbandonedVehicleClaims()
 	w.stepCaptureAndEconomy(dt)
 	econUS := time.Since(tEcon).Microseconds()
 
@@ -819,8 +865,8 @@ func (w *World) Step() {
 		w.removeUnit(id)
 	}
 
-	// 8b. Evaluate Phase 1 HQ destruction win condition
-	w.updateMatchWinner()
+	// 8b. Evaluate map win conditions (HQ destruction by default, or per-map rules)
+	w.updateMatchWinner(dt)
 
 	// 9. Expire old blast flash events (> 0.6 s old)
 	keep := w.blasts[:0]
@@ -852,15 +898,35 @@ func (w *World) Step() {
 	w.tick++
 }
 
-// rebuildTrafficCache builds a compact ascending-ID pointer slice of living vehicles and
-// dynamic pushable boulders for O(1)-lookup local traffic avoidance.
+// rebuildTrafficCache builds a compact ascending-ID slice of living vehicles and dynamic
+// pushable boulders for zero-alloc local traffic avoidance in sim/nav.
 func (w *World) rebuildTrafficCache() {
-	w.trafficUnits = w.trafficUnits[:0]
+	w.trafficActors = w.trafficActors[:0]
 	for _, id := range w.order {
 		u := w.units[id]
-		if u.Kind.IsVehicle() || (u.PartKind == PartBoulder && !u.Static) {
-			w.trafficUnits = append(w.trafficUnits, u)
+		isVeh := u.Kind.IsVehicle()
+		isBoulder := u.PartKind == PartBoulder && !u.Static
+		if !isVeh && !isBoulder {
+			continue
 		}
+		var nextWP vec.Vec2
+		hasNext := u.order.Kind != OrderNone && len(u.waypoints) > 0
+		if hasNext {
+			nextWP = u.waypoints[0]
+		}
+		stationary := u.order.Kind == OrderNone || u.order.Kind == OrderHoldPosition || u.Vel.LenSq() < 0.64
+		w.trafficActors = append(w.trafficActors, nav.TrafficActor{
+			ID:         u.ID,
+			Pos:        u.Pos,
+			Vel:        u.Vel,
+			NextWP:     nextWP,
+			Radius:     u.Radius,
+			Mass:       u.Mass,
+			IsVehicle:  isVeh,
+			IsBoulder:  isBoulder,
+			Stationary: stationary,
+			HasNextWP:  hasNext,
+		})
 	}
 }
 

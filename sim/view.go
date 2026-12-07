@@ -111,6 +111,9 @@ type UnitSnapshot struct {
 	OrderQueue        []Order    // Shift-queued follow-up orders
 	UnderConstruction bool       // true while defence turret is being built (fires only once complete)
 	BuildProgress     float64    // 0..1 construction progress (turret) or active queue item progress (factory)
+	BuildTimeLeftSec  float64    // estimated seconds remaining for active build (accounts for live flow efficiency)
+	ReloadRemaining   float64    // seconds remaining until weapon is ready to fire (0 when ready)
+	ReloadTotal       float64    // nominal weapon reload duration in seconds (0 if unarmed)
 	IsFactory         bool
 	IsHQ              bool
 	Indestructible    bool
@@ -118,8 +121,13 @@ type UnitSnapshot struct {
 	BuildQueue        []string // queued unit type keys for factories/HQs (max 5)
 	RepeatQueue       bool     // true when factory loops completed units back to queue tail
 	BuildDrawRate     float64  // flow/sec currently drawn by this factory or under-construction turret
-	RallyPos          vec.Vec2
-	HasRally          bool
+	RallyPos            vec.Vec2
+	HasRally            bool
+	DoorOpen            float64  // 0..1 factory/HQ bay door openness during rollout
+	PrevDoorOpen        float64
+	RolloutProgress     float64  // 0..1 newly produced unit bay exit slide progress (1.0 once cleared)
+	PrevRolloutProgress float64
+	RolloutOrigin       vec.Vec2 // factory bay center from which unit rolled out
 }
 
 // SuspensionInstability returns a 0..1 measure of current hull pitch/roll/bounce displacement
@@ -208,6 +216,8 @@ type View interface {
 	SectorOwner(sectorID int) int // -1 neutral, 0 player 0, 1 player 1
 	SectorStates() []SectorSnapshot
 	PlayerEconomy(player int) EconomySnapshot
+	BuildableUnits() []string
+	CanBuildUnit(player int, typeKey string) (ok bool, unlockRemSec float64, reason string)
 	CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string)
 	HQAlive(player int) bool
 	Winner() int // -1 ongoing, 0 player 0 wins, 1 player 1 wins, 2 draw
@@ -270,16 +280,83 @@ func (v *StaticView) SectorStates() []SectorSnapshot {
 func (v *StaticView) PlayerEconomy(player int) EconomySnapshot {
 	return EconomySnapshot{Cap: 1000, Efficiency: 1.0}
 }
+func (v *StaticView) BuildableUnits() []string {
+	return Phase1BuildableUnits
+}
+func (v *StaticView) CanBuildUnit(player int, typeKey string) (bool, float64, string) {
+	return false, 0, "Static map viewer"
+}
 func (v *StaticView) CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string) {
 	return false, "Static map viewer"
 }
 func (v *StaticView) HQAlive(player int) bool { return true }
 func (v *StaticView) Winner() int             { return -1 }
 func (v *StaticView) Units() []UnitSnapshot {
-	if v.terrain == nil || len(v.terrain.Meta.Obstacles) == 0 {
+	if v.terrain == nil {
 		return nil
 	}
-	out := make([]UnitSnapshot, 0, len(v.terrain.Meta.Obstacles))
+	out := make([]UnitSnapshot, 0, len(v.terrain.Meta.HQs)+len(v.terrain.Meta.Factories)+len(v.terrain.Meta.Obstacles))
+	nextID := uint32(1)
+	for _, hq := range v.terrain.Meta.HQs {
+		z := v.terrain.HeightAt(hq.Pos.X, hq.Pos.Y)
+		r := 6.0
+		if v.gd != nil {
+			if def, ok := v.gd.Units.Units["hq"]; ok && def.Radius > 0 {
+				r = def.Radius
+			}
+		}
+		out = append(out, UnitSnapshot{
+			ID:                  nextID,
+			Kind:                EntityStructure,
+			TypeKey:             "hq",
+			Team:                hq.Player,
+			PartKind:            PartAssembled,
+			Parts:               MaskAllTankParts,
+			Radius:              r,
+			Pos:                 hq.Pos,
+			PrevPos:             hq.Pos,
+			Z:                   z,
+			PrevZ:               z,
+			Scale:               1.0,
+			PrevScale:           1.0,
+			IsHQ:                true,
+			IsFactory:           true,
+			SectorID:            hq.SectorID,
+			RolloutProgress:     1.0,
+			PrevRolloutProgress: 1.0,
+		})
+		nextID++
+	}
+	for _, fac := range v.terrain.Meta.Factories {
+		z := v.terrain.HeightAt(fac.Pos.X, fac.Pos.Y)
+		r := 4.5
+		if v.gd != nil {
+			if def, ok := v.gd.Units.Units["factory"]; ok && def.Radius > 0 {
+				r = def.Radius
+			}
+		}
+		out = append(out, UnitSnapshot{
+			ID:                  nextID,
+			Kind:                EntityStructure,
+			TypeKey:             "factory",
+			Team:                v.SectorOwner(fac.SectorID),
+			PartKind:            PartAssembled,
+			Parts:               MaskAllTankParts,
+			Radius:              r,
+			Pos:                 fac.Pos,
+			PrevPos:             fac.Pos,
+			Z:                   z,
+			PrevZ:               z,
+			Scale:               1.0,
+			PrevScale:           1.0,
+			IsFactory:           true,
+			Indestructible:      true,
+			SectorID:            fac.SectorID,
+			RolloutProgress:     1.0,
+			PrevRolloutProgress: 1.0,
+		})
+		nextID++
+	}
 	for _, obs := range v.terrain.Meta.Obstacles {
 		if obs.Type != "rock" && obs.Type != "boulder" {
 			continue
@@ -291,23 +368,25 @@ func (v *StaticView) Units() []UnitSnapshot {
 		}
 		ang := float64((obs.ID*37)%360) * 0.0174532925
 		out = append(out, UnitSnapshot{
-			ID:           uint32(obs.ID),
-			Kind:         EntityObstacle,
-			TypeKey:      obs.Type,
-			Team:         -1,
-			Wreck:        true,
-			PartKind:     kind,
-			ShapeVariant: uint8(obs.ID % 3),
-			Radius:       obs.Scale,
-			Height:       obs.Height,
-			Pos:          obs.Pos,
-			PrevPos:      obs.Pos,
-			Z:            z,
-			PrevZ:        z,
-			Angle:        ang,
-			PrevAngle:    ang,
-			Scale:        1.0,
-			PrevScale:    1.0,
+			ID:                  nextID + uint32(obs.ID),
+			Kind:                EntityObstacle,
+			TypeKey:             obs.Type,
+			Team:                -1,
+			Wreck:               true,
+			PartKind:            kind,
+			ShapeVariant:        uint8(obs.ID % 3),
+			Radius:              obs.Scale,
+			Height:              obs.Height,
+			Pos:                 obs.Pos,
+			PrevPos:             obs.Pos,
+			Z:                   z,
+			PrevZ:               z,
+			Angle:               ang,
+			PrevAngle:           ang,
+			Scale:               1.0,
+			PrevScale:           1.0,
+			RolloutProgress:     1.0,
+			PrevRolloutProgress: 1.0,
 		})
 	}
 	return out

@@ -1,0 +1,213 @@
+package client
+
+import (
+	"math"
+	"testing"
+
+	"github.com/whisk/project-aa/sim"
+)
+
+func TestFormatBuildCountdown(t *testing.T) {
+	cases := []struct {
+		sec  float64
+		want string
+	}{
+		{-2.5, "0:00"},
+		{0, "0:00"},
+		{0.01, "0:01"},
+		{0.9, "0:01"},
+		{1.0, "0:01"},
+		{33.1, "0:34"},
+		{34.0, "0:34"},
+		{59.2, "1:00"},
+		{60.0, "1:00"},
+		{71.2, "1:12"},
+		{125.0, "2:05"},
+	}
+	for _, tc := range cases {
+		if got := formatBuildCountdown(tc.sec); got != tc.want {
+			t.Errorf("formatBuildCountdown(%.3f) = %q, want %q", tc.sec, got, tc.want)
+		}
+	}
+}
+
+func TestShouldShowBuildTimerForEveryPartyAndIndestructibleFactories(t *testing.T) {
+	cases := []struct {
+		name string
+		snap sim.UnitSnapshot
+		want bool
+	}{
+		{
+			name: "blue HQ building",
+			snap: sim.UnitSnapshot{Kind: sim.EntityStructure, Team: 0, IsFactory: true, IsHQ: true, Indestructible: false, BuildQueue: []string{"light_tank"}, BuildTimeLeftSec: 12.4},
+			want: true,
+		},
+		{
+			name: "red HQ building",
+			snap: sim.UnitSnapshot{Kind: sim.EntityStructure, Team: 1, IsFactory: true, IsHQ: true, Indestructible: false, BuildQueue: []string{"medium_tank"}, BuildTimeLeftSec: 25.0},
+			want: true,
+		},
+		{
+			name: "blue indestructible sector factory building",
+			snap: sim.UnitSnapshot{Kind: sim.EntityStructure, Team: 0, IsFactory: true, Indestructible: true, BuildQueue: []string{"scout_buggy"}, BuildTimeLeftSec: 8.1},
+			want: true,
+		},
+		{
+			name: "red indestructible sector factory building",
+			snap: sim.UnitSnapshot{Kind: sim.EntityStructure, Team: 1, IsFactory: true, Indestructible: true, BuildQueue: []string{"artillery"}, BuildTimeLeftSec: 42.0},
+			want: true,
+		},
+		{
+			name: "idle factory with empty queue",
+			snap: sim.UnitSnapshot{Kind: sim.EntityStructure, Team: 0, IsFactory: true, Indestructible: true, BuildQueue: nil, BuildTimeLeftSec: 0},
+			want: false,
+		},
+		{
+			name: "queued factory with zero time left",
+			snap: sim.UnitSnapshot{Kind: sim.EntityStructure, Team: 0, IsFactory: true, BuildQueue: []string{"light_tank"}, BuildTimeLeftSec: 0},
+			want: false,
+		},
+		{
+			name: "dead wreck factory",
+			snap: sim.UnitSnapshot{Kind: sim.EntityWreck, Team: 0, IsFactory: true, BuildQueue: []string{"light_tank"}, BuildTimeLeftSec: 10},
+			want: false,
+		},
+		{
+			name: "non-factory vehicle",
+			snap: sim.UnitSnapshot{Kind: sim.EntityVehicle, Team: 0, IsFactory: false, BuildQueue: []string{"light_tank"}, BuildTimeLeftSec: 10},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		if got := shouldShowBuildTimer(&tc.snap); got != tc.want {
+			t.Errorf("%s: shouldShowBuildTimer = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestBuildUnitGroupLabels(t *testing.T) {
+	var empty [10][]uint32
+	if got := buildUnitGroupLabels(empty); got != nil {
+		t.Fatalf("expected nil map for empty groups, got %v", got)
+	}
+
+	var groups [10][]uint32
+	groups[0] = []uint32{10, 20}
+	groups[1] = []uint32{10, 30, 10} // duplicate 10 should not repeat
+	groups[3] = []uint32{20, 40}
+	groups[9] = []uint32{10}
+
+	labels := buildUnitGroupLabels(groups)
+	// Order must be 1..9, then 0
+	want := map[uint32]string{
+		10: "1,9,0",
+		20: "3,0",
+		30: "1",
+		40: "3",
+	}
+	if len(labels) != len(want) {
+		t.Fatalf("got %d entries (%v), want %d (%v)", len(labels), labels, len(want), want)
+	}
+	for id, w := range want {
+		if labels[id] != w {
+			t.Errorf("unit %d label = %q, want %q", id, labels[id], w)
+		}
+	}
+}
+
+func TestShouldShowRechargeBarAndFraction(t *testing.T) {
+	cases := []struct {
+		name string
+		snap sim.UnitSnapshot
+		want bool
+	}{
+		{
+			name: "fast reload under 2.0s hidden",
+			snap: sim.UnitSnapshot{Kind: sim.EntityVehicle, ReloadTotal: 1.95, ReloadRemaining: 1.2},
+			want: false,
+		},
+		{
+			name: "threshold 2.0s actively reloading shown",
+			snap: sim.UnitSnapshot{Kind: sim.EntityVehicle, ReloadTotal: 2.0, ReloadRemaining: 1.5},
+			want: true,
+		},
+		{
+			name: "slow artillery 4.5s actively reloading shown",
+			snap: sim.UnitSnapshot{Kind: sim.EntityVehicle, ReloadTotal: 4.5, ReloadRemaining: 3.1},
+			want: true,
+		},
+		{
+			name: "nearly ready at <=0.02s hidden",
+			snap: sim.UnitSnapshot{Kind: sim.EntityVehicle, ReloadTotal: 4.5, ReloadRemaining: 0.02},
+			want: false,
+		},
+		{
+			name: "ready at 0s hidden",
+			snap: sim.UnitSnapshot{Kind: sim.EntityVehicle, ReloadTotal: 4.5, ReloadRemaining: 0},
+			want: false,
+		},
+		{
+			name: "dead wreck hidden",
+			snap: sim.UnitSnapshot{Kind: sim.EntityWreck, ReloadTotal: 4.5, ReloadRemaining: 2.0},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		if got := shouldShowRechargeBar(&tc.snap); got != tc.want {
+			t.Errorf("%s: shouldShowRechargeBar = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	if got := rechargeBarFraction(4.0, 4.0); math.Abs(float64(got-0.0)) > 1e-6 {
+		t.Errorf("start of reload fraction = %v, want 0", got)
+	}
+	if got := rechargeBarFraction(1.0, 4.0); math.Abs(float64(got-0.75)) > 1e-6 {
+		t.Errorf("75%% reload fraction = %v, want 0.75", got)
+	}
+	if got := rechargeBarFraction(0.0, 4.0); math.Abs(float64(got-1.0)) > 1e-6 {
+		t.Errorf("complete reload fraction = %v, want 1", got)
+	}
+	if got := rechargeBarFraction(1.0, 0.0); got != 0 {
+		t.Errorf("zero total reload fraction = %v, want 0", got)
+	}
+}
+
+func TestFactoryPopupAndIdleFactories(t *testing.T) {
+	if got := factoryPopupRowCount(0); got != 1 {
+		t.Errorf("factoryPopupRowCount(0) = %d, want 1", got)
+	}
+	if got := factoryPopupRowCount(4); got != 2 {
+		t.Errorf("factoryPopupRowCount(4) = %d, want 2", got)
+	}
+	if got := factoryPopupRowCount(5); got != 3 {
+		t.Errorf("factoryPopupRowCount(5) = %d, want 3", got)
+	}
+
+	wantLabels := map[string][2]string{
+		"scout_buggy": {"Buggy", "BG"},
+		"light_tank":  {"Light", "LT"},
+		"medium_tank": {"Battle", "BT"},
+		"heavy_tank":  {"Assault", "AT"},
+		"artillery":   {"Artillery", "ART"},
+	}
+	for key, pair := range wantLabels {
+		if got := shortUnitLabel(key, "fallback"); got != pair[0] {
+			t.Errorf("shortUnitLabel(%q) = %q, want %q", key, got, pair[0])
+		}
+		if got := queueAbbrev(key); got != pair[1] {
+			t.Errorf("queueAbbrev(%q) = %q, want %q", key, got, pair[1])
+		}
+	}
+
+	snaps := []sim.UnitSnapshot{
+		{ID: 1, Kind: sim.EntityStructure, Team: 0, IsFactory: true, BuildQueue: nil},
+		{ID: 2, Kind: sim.EntityStructure, Team: 0, IsFactory: true, BuildQueue: []string{"scout_buggy"}},
+		{ID: 3, Kind: sim.EntityStructure, Team: 1, IsFactory: true, BuildQueue: nil},
+		{ID: 4, Kind: sim.EntityVehicle, Team: 0, Order: sim.Order{Kind: sim.OrderNone}},
+		{ID: 5, Kind: sim.EntityStructure, Team: 0, IsFactory: true, Indestructible: true, BuildQueue: nil},
+	}
+	idleFacs := collectIdleFactories(snaps, 0)
+	if len(idleFacs) != 2 || idleFacs[0].ID != 1 || idleFacs[1].ID != 5 {
+		t.Fatalf("collectIdleFactories returned %v, want IDs [1 5]", idleFacs)
+	}
+}

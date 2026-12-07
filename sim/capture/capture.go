@@ -79,6 +79,16 @@ func (m *Manager) Owner(sectorID int) int {
 	return m.sectors[sectorID].Owner
 }
 
+// SetOwner sets the authoritative owner (-1 neutral, 0 blue, 1 red) of sectorID (for scenario/sandbox setup).
+func (m *Manager) SetOwner(sectorID, owner int) {
+	if m == nil || sectorID < 0 || sectorID >= len(m.sectors) {
+		return
+	}
+	m.sectors[sectorID].Owner = owner
+	m.sectors[sectorID].CapturingTeam = -1
+	m.sectors[sectorID].Progress = 0
+}
+
 // Sectors returns a copy of all sector states in deterministic ID order.
 func (m *Manager) Sectors() []SectorState {
 	if m == nil || len(m.sectors) == 0 {

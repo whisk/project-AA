@@ -157,7 +157,7 @@ func TestSingleSelectedUnitAndEffectiveRangeAlongDir(t *testing.T) {
 	}
 
 	// Build a 256x256 terrain with a +14u western plateau (x <= 100) overlooking a z=0 eastern valley (x > 100)
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("data.LoadEmbedded: %v", err)
 	}

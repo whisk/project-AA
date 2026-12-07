@@ -16,7 +16,7 @@ import (
 )
 
 func TestWorldSandboxScenesAndDeterminism(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestWorldSandboxScenesAndDeterminism(t *testing.T) {
 }
 
 func TestWorldLarge2048MapSupport(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestWorldLarge2048MapSupport(t *testing.T) {
 }
 
 func TestWorldFrictionAndProgressiveBreakup(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -276,7 +276,7 @@ func TestWorldFrictionAndProgressiveBreakup(t *testing.T) {
 }
 
 func TestWorldDirectionalRollingAndSuspensionBounce(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestWorldDirectionalRollingAndSuspensionBounce(t *testing.T) {
 }
 
 func TestWorldTerrainBobbingStiffnessBrakeAndObstacleBump(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -383,7 +383,7 @@ func TestWorldTerrainBobbingStiffnessBrakeAndObstacleBump(t *testing.T) {
 }
 
 func TestWorldExternalBlastDebrisNeverFliesTowardEpicenter(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -447,7 +447,7 @@ func TestWorldExternalBlastDebrisNeverFliesTowardEpicenter(t *testing.T) {
 }
 
 func TestWorldDestructibleRocksAndDynamicBoulders(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -611,7 +611,7 @@ func TestWorldDestructibleRocksAndDynamicBoulders(t *testing.T) {
 }
 
 func TestWorldWaterWadingFloodingPlungeAndBlasts(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -698,7 +698,7 @@ func TestWorldWaterWadingFloodingPlungeAndBlasts(t *testing.T) {
 }
 
 func TestEntityKindClassification(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -756,7 +756,7 @@ func TestEntityKindClassification(t *testing.T) {
 }
 
 func TestWorldGroupFormationRoutingHoldStopAndQueue(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -848,7 +848,7 @@ func TestWorldGroupFormationRoutingHoldStopAndQueue(t *testing.T) {
 // acceleration rates (Light > Medium > Heavy) instead of snapping instantly to top speed,
 // while still reaching their full rated cruise speed cleanly.
 func TestVehicleAccelerationByWeightClass(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}
@@ -905,7 +905,7 @@ func TestVehicleAccelerationByWeightClass(t *testing.T) {
 // boulder is NOT crushed to death (>=98% HP), whereas a fast-moving/blasted boulder still
 // deals real impact/crush damage.
 func TestBoulderCrushStationaryVsFastRolling(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}
@@ -962,7 +962,7 @@ func TestBoulderCrushStationaryVsFastRolling(t *testing.T) {
 // TestRepathStabilityNoOscillation verifies that ordered vehicles do not flash empty waypoints
 // during in-flight repaths and do not rapidly oscillate routes every second.
 func TestRepathStabilityNoOscillation(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}
@@ -1024,7 +1024,7 @@ func TestRepathStabilityNoOscillation(t *testing.T) {
 // TestDynamicRockBreachRepathing verifies that blasting a blocking static rock wall updates
 // NavGrid & HPA* live and allows vehicles to route straight through the newly opened breach.
 func TestDynamicRockBreachRepathing(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}
@@ -1115,7 +1115,7 @@ func TestDynamicRockBreachRepathing(t *testing.T) {
 // sheer cliff plateau moves it cleanly to the nearest reachable base point and settles with
 // OrderNone and 100% health rather than thrashing indefinitely.
 func TestUnreachableDestinationSettlesGracefully(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}
@@ -1170,7 +1170,7 @@ func TestUnreachableDestinationSettlesGracefully(t *testing.T) {
 // fans out slightly to maintain a clean hull-to-hull cushion instead of grinding side-by-side,
 // while still arriving cleanly at the destination.
 func TestGroupMovementPersonalSpace(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}
@@ -1244,7 +1244,7 @@ func TestGroupMovementPersonalSpace(t *testing.T) {
 // BenchmarkWorldStep_50Units measures per-tick authoritative simulation cost (physics + HPA*
 // steering + suspension) with 50 ordered vehicles maneuvering simultaneously on phase1_main.
 func BenchmarkWorldStep_50Units(b *testing.B) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		b.Fatalf("load data: %v", err)
 	}
@@ -1282,7 +1282,7 @@ func BenchmarkWorldStep_50Units(b *testing.B) {
 // BenchmarkWorldStep_150Units50Wrecks measures per-tick simulation cost for the Phase 1
 // acceptance target (150 living units + 50 wrecks on the 1024x1024 match map, budget < 5 ms/tick).
 func BenchmarkWorldStep_150Units50Wrecks(b *testing.B) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		b.Fatalf("load data: %v", err)
 	}
@@ -1326,7 +1326,7 @@ func BenchmarkWorldStep_150Units50Wrecks(b *testing.B) {
 // TestTwoMediumTanksClearNarrowRockGapWithBoulder reproduces the narrow-rock-pass + loose-boulder
 // scenario and verifies two medium tanks clear the bottleneck cleanly without pinching or stalling.
 func TestTwoMediumTanksClearNarrowRockGapWithBoulder(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}
@@ -1385,7 +1385,7 @@ func TestTwoMediumTanksClearNarrowRockGapWithBoulder(t *testing.T) {
 // TestFillUnitsReusesBackingSlice verifies World.FillUnits matches World.Units without
 // reallocating the caller's snapshot slice across steady-state frames.
 func TestFillUnitsReusesBackingSlice(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}
@@ -1415,7 +1415,7 @@ func TestFillUnitsReusesBackingSlice(t *testing.T) {
 // TestWorldStateHashSafeAfterDestroy ensures calling StateHash on a destroyed world
 // (whose physics backend is nil) returns a hash safely instead of panicking.
 func TestWorldStateHashSafeAfterDestroy(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("load data: %v", err)
 	}

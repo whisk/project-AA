@@ -1,8 +1,8 @@
 {
   "startStored": 300,
-  "storageCap": 1000,
+  "storageCap": 1200,
   "homeSectorIncome": 8,
-  "sectorIncome": 4,
+  "sectorIncome": 3.5,
   "maxDefencesPerSector": 3,
   "flagCaptureRadius": 4.0,
   "flagCaptureSeconds": 3.0,

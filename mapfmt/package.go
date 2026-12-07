@@ -123,6 +123,7 @@ type MapMeta struct {
 	Factories         []FactorySpec       `json:"factories"`
 	AbandonedVehicles []VehicleSpec       `json:"abandonedVehicles,omitempty"`
 	Spots             map[string]vec.Vec2 `json:"spots,omitempty"`
+	Rules             *MapRules           `json:"rules,omitempty"`
 }
 
 // MapPackage is the in-memory representation of a complete map package

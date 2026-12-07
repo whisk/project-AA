@@ -6,6 +6,7 @@ import (
 	"time"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/ai"
 	"github.com/whisk/project-aa/client/render"
 	"github.com/whisk/project-aa/client/ui"
 	"github.com/whisk/project-aa/sim"
@@ -13,54 +14,6 @@ import (
 	"github.com/whisk/project-aa/telemetry"
 	"github.com/whisk/project-aa/vec"
 )
-
-type perfStats struct {
-	emaFPS       float64
-	emaMS        float64
-	emaSimMS     float64
-	emaAIMS      float64
-	displayFPS   int
-	displayMS    float64
-	displaySimMS float64
-	displayAIMS  float64
-	accumTime    float64
-	initialized  bool
-}
-
-func (p *perfStats) recordSim(simMS, aiMS float64) {
-	const alpha = 0.15
-	p.emaSimMS += (simMS - p.emaSimMS) * alpha
-	p.emaAIMS += (aiMS - p.emaAIMS) * alpha
-}
-
-func (p *perfStats) update(dt float64) {
-	if dt <= 0 {
-		return
-	}
-	instMS := dt * 1000.0
-	instFPS := 1.0 / dt
-	if !p.initialized {
-		p.emaFPS = instFPS
-		p.emaMS = instMS
-		p.displayFPS = int(math.Round(instFPS))
-		p.displayMS = instMS
-		p.displaySimMS = p.emaSimMS
-		p.displayAIMS = p.emaAIMS
-		p.initialized = true
-		return
-	}
-	const alpha = 0.12
-	p.emaFPS += (instFPS - p.emaFPS) * alpha
-	p.emaMS += (instMS - p.emaMS) * alpha
-	p.accumTime += dt
-	if p.accumTime >= 0.25 {
-		p.displayFPS = int(math.Round(p.emaFPS))
-		p.displayMS = p.emaMS
-		p.displaySimMS = p.emaSimMS
-		p.displayAIMS = p.emaAIMS
-		p.accumTime = 0
-	}
-}
 
 // AppConfig holds window, input, camera, simulation, sandbox, and screenshot options.
 type AppConfig struct {
@@ -83,8 +36,9 @@ type AppConfig struct {
 	SceneName    string
 	ResetWorld   func() (*sim.World, error)
 	OnBeforeStep func(w *sim.World) float64 // runs attached AI players and returns AI step ms
-	OnReset      func()                     // resets attached AI players when match restarts
-	Telemetry    *telemetry.Session         // optional in-memory telemetry & crash/periodic dumper
+	OnReset          func()                     // resets attached AI players when match restarts
+	Telemetry        *telemetry.Session         // optional in-memory telemetry & crash/periodic dumper
+	AIDebugProviders []ai.DebugProvider         // optional F1-F4/F7 AI diagnostic overlay providers
 }
 
 // sceneRenderer bundles the GPU renderers and executes the shared 2-pass directional-shadow
@@ -126,6 +80,7 @@ func (sr *sceneRenderer) drawShadowPass(
 ) {
 	sr.tr.SetCameraPitch(cam.PitchDeg)
 	sr.ur.SetCameraPitch(cam.PitchDeg)
+	sr.ur.SetAnimTime(timeSec)
 	sMinX, sMinY, sMaxX, sMaxY := sr.sm.BeginPass(sr.tr.SunDir(), minX, minY, maxX, maxY, ter.WaterLevel+6.0)
 	sr.tr.DrawShadowPass(view, sr.sm, sMinX, sMinY, sMaxX, sMaxY, orthoHeight, timeSec)
 	if len(items) > 0 {
@@ -134,7 +89,7 @@ func (sr *sceneRenderer) drawShadowPass(
 	sr.sm.EndPass()
 }
 
-// drawScene3D renders shaded terrain, units/wrecks/rocks, translucent water, and blast effects
+// drawScene3D renders shaded terrain, units/structures/wrecks/rocks, translucent water, flags, and blast effects
 // inside an active BeginDrawing or BeginTextureMode target.
 func (sr *sceneRenderer) drawScene3D(
 	view sim.View,
@@ -146,6 +101,7 @@ func (sr *sceneRenderer) drawScene3D(
 	ter := view.Terrain()
 	sr.tr.SetCameraPitch(cam.PitchDeg)
 	sr.ur.SetCameraPitch(cam.PitchDeg)
+	sr.ur.SetAnimTime(animTime)
 	rlCam := cam.RaylibCamera()
 	rl.ClearBackground(rl.NewColor(20, 26, 34, 255))
 
@@ -155,7 +111,7 @@ func (sr *sceneRenderer) drawScene3D(
 		sr.ur.Draw(sr.sm, ter, items, minX, minY, maxX, maxY)
 	}
 	sr.tr.DrawWater(sr.sm, rlCam.Position, minX, minY, maxX, maxY, animTime)
-	sr.tr.DrawFlags(view, sr.sm, minX, minY, maxX, maxY, animTime)
+	sr.ur.DrawFlags(view, sr.sm, minX, minY, maxX, maxY, animTime)
 	render.DrawProjectiles(view, ter, alpha, minX, minY, maxX, maxY)
 	render.DrawShots(view, alpha, minX, minY, maxX, maxY)
 	render.DrawBlasts(view, alpha)
@@ -233,6 +189,7 @@ func Run(view sim.View, cfg AppConfig) error {
 	}
 	showHelp := false
 	var perf perfStats
+	var aiDebug aiDebugState
 	var toastText string
 	var toastTimer float64
 
@@ -277,6 +234,7 @@ func Run(view sim.View, cfg AppConfig) error {
 		if rl.IsKeyPressed(rl.KeyF5) {
 			perfMode = (perfMode + 1) % 3
 		}
+		aiDebug.handleHotkeys()
 		if rl.IsKeyPressed(rl.KeyF9) && cfg.Telemetry != nil {
 			if world != nil {
 				cfg.Telemetry.SetFinalState(world)
@@ -353,12 +311,8 @@ func Run(view sim.View, cfg AppConfig) error {
 			}
 			if !cfg.Sandbox && !cfg.Spectator {
 				if rl.IsKeyPressed(rl.KeyPeriod) {
-					idleFacs, _ := collectIdleLists(snapsPre, playerTeam)
+					idleFacs := collectIdleFactories(snapsPre, playerTeam)
 					hud.cycleIdleFactory(idleFacs, sel, cam)
-				}
-				if rl.IsKeyPressed(rl.KeyComma) {
-					_, idleUnits := collectIdleLists(snapsPre, playerTeam)
-					hud.cycleIdleUnit(idleUnits, sel, cam, act.ShiftDown)
 				}
 			}
 			showTopBar := !cfg.Sandbox
@@ -461,7 +415,7 @@ func Run(view sim.View, cfg AppConfig) error {
 			sel.prune(snapsBuf)
 		}
 		snaps := snapsBuf
-		renderItemsBuf = buildRenderItemsInto(renderItemsBuf[:0], snaps, alpha)
+		renderItemsBuf = buildRenderItemsInto(renderItemsBuf[:0], view, snaps, alpha)
 		renderItems := renderItemsBuf
 
 		animTime := rl.GetTime()
@@ -487,10 +441,14 @@ func Run(view sim.View, cfg AppConfig) error {
 			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(255, 166, 56, 245))
 		}
 
-		// 2D screen-space HP & construction bars (damaged/selected/constructing units; Alt shows all living units)
+		// 2D screen-space HP, recharge, factory countdown, construction & control-group overlays
 		showAllHP := act.AltDown
 		if len(snaps) > 0 {
-			drawUnitStatusBars(snaps, alpha, cam, sel, showAllHP)
+			overlayTeam := 0
+			if cfg.Sandbox {
+				overlayTeam = -1
+			}
+			drawUnitStatusBars(snaps, alpha, cam, sel, showAllHP, overlayTeam)
 		}
 		sel.drawBoxSelect2D()
 		overlayMS := float64(time.Since(tOvl).Microseconds()) / 1000.0
@@ -527,6 +485,13 @@ func Run(view sim.View, cfg AppConfig) error {
 			}
 			drawPerfOverlay(view, world, ter, cam, sr.tr, input, hoverPos, hoverOK, cfg, paused, speedLevels[speedIdx], &sandbox, &perf, perfMode, perfTopY)
 		}
+		aiDebugTop := topOffset
+		if perfMode == 1 {
+			aiDebugTop += 84
+		} else if perfMode >= 2 {
+			aiDebugTop += 148
+		}
+		aiDebug.draw2D(uiCtx, view, ter, cam, cfg.AIDebugProviders, aiDebugTop)
 		if toastTimer > 0 && toastText != "" {
 			sz := ui.MeasureTextBold(toastText, 13)
 			tw := sz.X + uiCtx.S(24)
@@ -625,7 +590,7 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	aspect := float64(cfg.Width) / math.Max(1, float64(cfg.Height))
 	minX, minY, maxX, maxY := cam.VisibleBounds(aspect)
 	snaps := view.Units()
-	renderItems := buildRenderItems(snaps, 1.0)
+	renderItems := buildRenderItems(view, snaps, 1.0)
 
 	animTime := float64(cfg.ScreenshotTicks)/30.0 + 1.2
 	// Pass 1: Shadow depth pass BEFORE binding offscreen color target rt
@@ -643,9 +608,9 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 			}
 		}
 		sel.drawOverlays2D(ter, view.GameData(), snaps, 1.0, cam)
-		drawUnitStatusBars(snaps, 1.0, cam, sel, false)
+		drawUnitStatusBars(snaps, 1.0, cam, sel, false, 0)
 	} else if len(snaps) > 0 {
-		drawUnitStatusBars(snaps, 1.0, cam, nil, false)
+		drawUnitStatusBars(snaps, 1.0, cam, nil, false, 0)
 	}
 	if world != nil && !cfg.Sandbox {
 		uiCtx := ui.NewContext()
@@ -670,23 +635,11 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 	return nil
 }
 
-func drawAttackMoveReticle2D(mx, my float32, col rl.Color) {
-	c := rl.NewVector2(mx, my)
-	shadow := rl.NewColor(10, 14, 18, 180)
-	rl.DrawRing(c, 8.5, 11.5, 0, 360, 24, shadow)
-	rl.DrawRing(c, 9.2, 10.8, 0, 360, 24, col)
-	const gap, outer float32 = 5.0, 14.0
-	rl.DrawLineEx(rl.NewVector2(mx-outer, my), rl.NewVector2(mx-gap, my), 1.8, col)
-	rl.DrawLineEx(rl.NewVector2(mx+gap, my), rl.NewVector2(mx+outer, my), 1.8, col)
-	rl.DrawLineEx(rl.NewVector2(mx, my-outer), rl.NewVector2(mx, my-gap), 1.8, col)
-	rl.DrawLineEx(rl.NewVector2(mx, my+gap), rl.NewVector2(mx, my+outer), 1.8, col)
+func buildRenderItems(view sim.View, snaps []sim.UnitSnapshot, alpha float64) []render.UnitRenderItem {
+	return buildRenderItemsInto(nil, view, snaps, alpha)
 }
 
-func buildRenderItems(snaps []sim.UnitSnapshot, alpha float64) []render.UnitRenderItem {
-	return buildRenderItemsInto(nil, snaps, alpha)
-}
-
-func buildRenderItemsInto(dst []render.UnitRenderItem, snaps []sim.UnitSnapshot, alpha float64) []render.UnitRenderItem {
+func buildRenderItemsInto(dst []render.UnitRenderItem, view sim.View, snaps []sim.UnitSnapshot, alpha float64) []render.UnitRenderItem {
 	if len(snaps) == 0 {
 		return dst[:0]
 	}
@@ -695,22 +648,33 @@ func buildRenderItemsInto(dst []render.UnitRenderItem, snaps []sim.UnitSnapshot,
 	} else {
 		dst = dst[:0]
 	}
+	gd := view.GameData()
 	items := dst
 	for i := range snaps {
 		u := &snaps[i]
-		// HQs and sector factories are rendered via TerrainRenderer.drawMapMarkers with dedicated meshes
-		if u.Kind == sim.EntityStructure && (u.TypeKey == "hq" || u.TypeKey == "factory") {
-			continue
+		modelKey := u.TypeKey
+		if gd != nil {
+			if def, ok := gd.Units.Units[u.TypeKey]; ok {
+				modelKey = def.EffectiveModelKey(u.TypeKey)
+			}
+		}
+		pos := u.PrevPos.Lerp(u.Pos, alpha)
+		rollProg := vec.Lerp(u.PrevRolloutProgress, u.RolloutProgress, alpha)
+		if rollProg > 0 && rollProg < 0.999 && (u.RolloutOrigin.X != 0 || u.RolloutOrigin.Y != 0) {
+			// Smoothly glide newly manufactured vehicles out from the open factory bay threshold
+			bayStart := u.RolloutOrigin.Lerp(pos, 0.36)
+			pos = bayStart.Lerp(pos, vec.Smoothstep(0.0, 1.0, rollProg))
 		}
 		items = append(items, render.UnitRenderItem{
-			Kind:              unitKindFor(u.TypeKey, u.Wreck),
+			ModelKey:          modelKey,
+			Wreck:             u.Wreck,
 			Team:              u.Team,
 			PartKind:          u.PartKind,
 			Parts:             u.Parts,
 			ShapeVariant:      u.ShapeVariant,
 			Height:            u.Height,
 			HalfExtents:       u.HalfExtents,
-			Pos:               u.PrevPos.Lerp(u.Pos, alpha),
+			Pos:               pos,
 			Z:                 vec.Lerp(u.PrevZ, u.Z, alpha),
 			Angle:             lerpAngle(u.PrevAngle, u.Angle, alpha),
 			TurretAngle:       lerpAngle(u.PrevTurretAngle, u.TurretAngle, alpha),
@@ -727,39 +691,10 @@ func buildRenderItemsInto(dst []render.UnitRenderItem, snaps []sim.UnitSnapshot,
 			Airborne:          u.Airborne,
 			UnderConstruction: u.UnderConstruction,
 			BuildProgress:     u.BuildProgress,
+			DoorOpen:          vec.Lerp(u.PrevDoorOpen, u.DoorOpen, alpha),
 		})
 	}
 	return items
-}
-
-func unitKindFor(typeKey string, wreck bool) render.UnitKind {
-	switch typeKey {
-	case "heavy_tank", "super_heavy_tank":
-		if wreck {
-			return render.UnitWreckHeavy
-		}
-		return render.UnitHeavyTank
-	case "artillery":
-		if wreck {
-			return render.UnitWreckArtillery
-		}
-		return render.UnitArtillery
-	case "gun_turret":
-		if wreck {
-			return render.UnitWreckMedium
-		}
-		return render.UnitGunTurret
-	case "medium_tank":
-		if wreck {
-			return render.UnitWreckMedium
-		}
-		return render.UnitMediumTank
-	default:
-		if wreck {
-			return render.UnitWreckLight
-		}
-		return render.UnitLightTank
-	}
 }
 
 func lerpAngle(a, b, t float64) float64 {
@@ -773,257 +708,3 @@ func lerpAngle(a, b, t float64) float64 {
 	return a + diff*t
 }
 
-func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, sel *selectionState, showAll bool) {
-	rlCam := cam.RaylibCamera()
-	for i := range snaps {
-		u := &snaps[i]
-		if !u.Kind.IsAlive() || u.Indestructible {
-			continue
-		}
-		isSel := sel != nil && sel.isSelected(u.ID)
-		damaged := u.HP < u.MaxHP-0.5
-		if !damaged && !u.Sinking && !u.UnderConstruction && !isSel && !showAll {
-			continue
-		}
-		rect := unitScreenRect(u, alpha, rlCam, cam, 9.0)
-
-		barW := int32(28)
-		if u.Radius >= 2.5 {
-			barW = 42
-		}
-		barH := int32(4)
-		bx := int32(rect.X+rect.W*0.5) - barW/2
-		by := int32(rect.Y) - barH - 5
-
-		if (damaged || isSel || showAll || u.UnderConstruction) && u.MaxHP > 0 {
-			frac := float32(vec.Clamp(u.HP/u.MaxHP, 0, 1))
-			col := rl.NewColor(80, 225, 95, 235)
-			if frac < 0.35 {
-				col = rl.NewColor(245, 72, 64, 235)
-			} else if frac < 0.65 {
-				col = rl.NewColor(245, 198, 60, 235)
-			}
-			rl.DrawRectangle(bx-1, by-1, barW+2, barH+2, rl.NewColor(10, 14, 18, 210))
-			rl.DrawRectangle(bx, by, int32(float32(barW)*frac), barH, col)
-		}
-		if u.UnderConstruction {
-			by2 := by + barH + 2
-			frac := float32(vec.Clamp(u.BuildProgress, 0, 1))
-			rl.DrawRectangle(bx-1, by2-1, barW+2, 4, rl.NewColor(10, 14, 18, 220))
-			rl.DrawRectangle(bx, by2, int32(float32(barW)*frac), 2, rl.NewColor(84, 224, 248, 245))
-		} else if u.Sinking {
-			by2 := by + barH + 2
-			frac := float32(vec.Clamp(1.0-u.SinkProgress, 0, 1))
-			rl.DrawRectangle(bx-1, by2-1, barW+2, 4, rl.NewColor(10, 14, 18, 210))
-			rl.DrawRectangle(bx, by2, int32(float32(barW)*frac), 2, rl.NewColor(70, 185, 255, 240))
-		}
-	}
-}
-
-func drawPerfOverlay(
-	view sim.View,
-	world *sim.World,
-	ter *terrain.Terrain,
-	cam *Camera,
-	tr *render.TerrainRenderer,
-	in *InputState,
-	hover vec.Vec3,
-	hoverOK bool,
-	cfg AppConfig,
-	paused bool,
-	gameSpeed float64,
-	sandbox *sandboxState,
-	perf *perfStats,
-	perfMode int,
-	topY int32,
-) {
-	detailed := perfMode >= 2 && cfg.Telemetry != nil
-	boxW := int32(680)
-	boxH := int32(76)
-	if world == nil {
-		boxW = 540
-	} else if cfg.Sandbox {
-		boxW = 730
-	}
-	if detailed {
-		boxW = 740
-		boxH = 140
-	}
-	rl.DrawRectangle(10, topY, boxW, boxH, rl.NewColor(12, 16, 22, 206))
-	rl.DrawRectangleLines(10, topY, boxW, boxH, rl.NewColor(70, 86, 104, 215))
-
-	fps := perf.displayFPS
-	ms := perf.displayMS
-	if !perf.initialized {
-		fps = int(rl.GetFPS())
-		ms = float64(rl.GetFrameTime()) * 1000.0
-	}
-
-	// Row 1: Fixed pixel X-columns + fixed-width monospace renderer -> zero horizontal jitter
-	y1, y2, y3 := topY+7, topY+28, topY+49
-	ui.DrawMonoText(fmt.Sprintf("FPS %3d (%4.1fms)", fps, ms), 18, y1, 13, rl.RayWhite)
-	if world != nil {
-		living, wrecks := world.UnitCount()
-		state := fmt.Sprintf("%3.1fx", gameSpeed)
-		if paused {
-			state = "PAUSE"
-		}
-		ui.DrawMonoText(fmt.Sprintf("| Tick %6d [%-5s]", view.Tick(), state), 166, y1, 13, rl.RayWhite)
-		ui.DrawMonoText(fmt.Sprintf("| U:%3d W:%3d", living, wrecks), 366, y1, 13, rl.RayWhite)
-		ui.DrawMonoText(fmt.Sprintf("| %s LOD%d", view.BackendName(), tr.ActiveLOD), 494, y1, 13, rl.NewColor(195, 215, 235, 255))
-		if cfg.Sandbox && sandbox != nil {
-			teamCol := rl.NewColor(120, 195, 255, 255)
-			if sandbox.spawnTeam == 1 {
-				teamCol = rl.NewColor(255, 130, 120, 255)
-			}
-			ui.DrawMonoText(fmt.Sprintf("[%s]", sandbox.teamLabel()), 662, y1, 13, teamCol)
-		} else if cfg.Telemetry != nil {
-			sum := cfg.Telemetry.LiveSummary()
-			if sum.AnomalyCount > 0 {
-				ui.DrawMonoText(fmt.Sprintf("ANOM:%d", sum.AnomalyCount), 618, y1, 13, rl.NewColor(255, 118, 92, 255))
-			} else {
-				ui.DrawMonoText("F5:More", 618, y1, 13, rl.NewColor(135, 165, 195, 255))
-			}
-		}
-	} else {
-		ui.DrawMonoText(fmt.Sprintf("| Chunks %3d/%-3d (LOD %d)", tr.VisibleChunks, tr.TotalChunks, tr.ActiveLOD), 166, y1, 13, rl.RayWhite)
-		ui.DrawMonoText(fmt.Sprintf("| Map %dx%d", ter.Width, ter.Height), 392, y1, 13, rl.NewColor(195, 215, 235, 255))
-	}
-
-	// Row 2: Camera, sim/AI tick time & input state at fixed columns
-	row2Col := rl.NewColor(185, 205, 225, 255)
-	ui.DrawMonoText(fmt.Sprintf("Input: %-8s (F6)", in.Active), 18, y2, 13, row2Col)
-	ui.DrawMonoText(fmt.Sprintf("| Zoom %4.0f", cam.OrthoHeight), 208, y2, 13, row2Col)
-	ui.DrawMonoText(fmt.Sprintf("| Pitch %2.0fd", cam.PitchDeg), 316, y2, 13, row2Col)
-	if world != nil {
-		ui.DrawMonoText(fmt.Sprintf("| Sim %4.2fms AI %4.2fms", perf.displaySimMS, perf.displayAIMS), 430, y2, 13, rl.NewColor(150, 195, 235, 255))
-	} else {
-		ui.DrawMonoText("| F5:Hide  ?:Help", 430, y2, 13, rl.NewColor(150, 185, 220, 255))
-	}
-
-	// Row 3: Terrain cursor readout at fixed columns
-	row3Col := rl.NewColor(150, 228, 170, 255)
-	if hoverOK {
-		surf := ter.SurfaceAt(hover.X, hover.Y).Name
-		slope := slopeLabel(ter.SlopeClassAt(hover.X, hover.Y))
-		sec := ter.SectorAt(hover.X, hover.Y)
-		ui.DrawMonoText(fmt.Sprintf("Pos (%6.1f,%6.1f, z=%4.1f)", hover.X, hover.Y, hover.Z), 18, y3, 13, row3Col)
-		ui.DrawMonoText(fmt.Sprintf("| %-7s | %-6s | sec %2d", surf, slope, sec), 278, y3, 13, row3Col)
-	} else {
-		ui.DrawMonoText("Pos: outside map", 18, y3, 13, rl.NewColor(140, 160, 175, 255))
-	}
-
-	// Rows 4-6 (Detailed mode): Subsystem breakdown, p95/max spikes, GC, anomalies & F9 dump hint
-	if detailed {
-		sum := cfg.Telemetry.LiveSummary()
-		y4, y5, y6 := topY+72, topY+93, topY+114
-		rl.DrawLine(16, topY+68, 10+boxW-6, topY+68, rl.NewColor(55, 70, 88, 200))
-		ui.DrawMonoText(
-			fmt.Sprintf("Sim avg:%4.2f p95:%4.2f max:%5.1f[%-6s] | path:%4.2f phys:%4.2f comb:%4.2f econ:%4.2f",
-				sum.SimAvgMS, sum.SimP95MS, sum.SimMaxMS, sum.SimMaxCulprit,
-				sum.PathAvgMS, sum.PhysAvgMS, sum.CombatAvgMS, sum.EconAvgMS),
-			18, y4, 12, rl.NewColor(168, 212, 248, 255),
-		)
-		ui.DrawMonoText(
-			fmt.Sprintf("Frm avg:%4.1f p95:%4.1f max:%5.1f[%-6s] | shad:%4.1f 3D:%4.1f ovl:%4.1f ui:%4.1f",
-				sum.FrameAvgMS, sum.FrameP95MS, sum.FrameMaxMS, sum.FrameMaxCulprit,
-				sum.ShadowAvgMS, sum.Scene3DAvgMS, sum.OverlayAvgMS, sum.UIAvgMS),
-			18, y5, 12, rl.NewColor(214, 214, 162, 255),
-		)
-		row6Col := rl.NewColor(164, 224, 186, 255)
-		row6 := fmt.Sprintf("Heap:%5.1fMB GC:%4d | Spikes:%3d Anom:%3d Cmds:%4d | F9:Snapshot",
-			sum.HeapMB, sum.NumGC, sum.SpikeCount, sum.AnomalyCount, sum.CommandCount)
-		if sum.AnomalyCount > 0 && sum.LastAnomaly != "" {
-			row6Col = rl.NewColor(255, 146, 114, 255)
-			last := sum.LastAnomaly
-			if len(last) > 52 {
-				last = last[:52] + "..."
-			}
-			row6 = fmt.Sprintf("Heap:%4.0fMB GC:%d Anom:%d Spk:%d | %s",
-				sum.HeapMB, sum.NumGC, sum.AnomalyCount, sum.SpikeCount, last)
-		}
-		ui.DrawMonoText(row6, 18, y6, 12, row6Col)
-	}
-}
-
-func drawHelpHintBadge(ctx *ui.Context, showHelp bool) {
-	bw := ctx.S(84)
-	bh := ctx.S(24)
-	r := ui.R(ctx.ScreenW-bw-ctx.S(12), ctx.S(10), bw, bh)
-	bg := rl.NewColor(16, 22, 30, 185)
-	fg := rl.NewColor(195, 215, 235, 255)
-	if showHelp {
-		bg = rl.NewColor(54, 128, 196, 225)
-		fg = rl.RayWhite
-	}
-	ctx.Badge(r, "? Help", bg, fg)
-}
-
-func drawHelpPanel(ctx *ui.Context, sandbox bool) {
-	pw := ctx.S(540)
-	ph := ctx.S(392)
-	if sandbox {
-		ph = ctx.S(482)
-	}
-	panel := ui.R((ctx.ScreenW-pw)*0.5, (ctx.ScreenH-ph)*0.5, pw, ph)
-	ctx.Panel(panel)
-
-	// Header
-	ctx.BoldLabel(panel.X+ctx.S(18), panel.Y+ctx.S(12), "CONTROLS & HOTKEYS", 17, ctx.Style.TextPrimary)
-	ctx.Label(panel.X+panel.W-ctx.S(154), panel.Y+ctx.S(15), "[?] or [Esc] to close", 12, ctx.Style.TextMuted)
-	rl.DrawLine(int32(panel.X+ctx.S(14)), int32(panel.Y+ctx.S(40)), int32(panel.X+panel.W-ctx.S(14)), int32(panel.Y+ctx.S(40)), ctx.Style.PanelBorder)
-
-	type helpRow struct {
-		key  string
-		desc string
-	}
-	drawSection := func(y float32, title string, rows []helpRow) float32 {
-		ctx.BoldLabel(panel.X+ctx.S(18), y, title, 13, rl.NewColor(110, 190, 255, 255))
-		y += ctx.S(20)
-		for _, r := range rows {
-			ctx.Label(panel.X+ctx.S(26), y, r.key, 13, rl.NewColor(246, 216, 126, 255))
-			ctx.Label(panel.X+ctx.S(200), y, r.desc, 13, ctx.Style.TextPrimary)
-			y += ctx.S(19)
-		}
-		return y + ctx.S(8)
-	}
-
-	y := panel.Y + ctx.S(50)
-	y = drawSection(y, "SELECTION & ORDERS", []helpRow{
-		{"Left-Click / Drag", "Select unit, HQ/Factory, or box-select squad"},
-		{"Double-Click Unit", "Select all on-screen units of same type"},
-		{"Right-Click", "Move / Attack enemy / Set factory rally point"},
-		{"A / G / S / H / B", "Attack-Move / Attack-Ground / Stop / Hold / Turret"},
-		{". / , (Shift+,)", "Cycle idle factory / Cycle idle unit (select all idle)"},
-		{"Ctrl+0..9 / 0..9", "Assign / recall control group (double-tap centers)"},
-		{"Alt (hold) / Esc", "Show all HP bars / Cancel or clear selection"},
-	})
-
-	y = drawSection(y, "CAMERA & SIMULATION", []helpRow{
-		{"Arrow Keys / Edge", "Pan camera (Trackpad: 2-finger scroll / Option+drag)"},
-		{"Scroll / + / -", "Zoom around cursor (Trackpad: Option+scroll)"},
-		{"V / Q, E / M", "Cycle/tilt camera (60°..80°) / Cycle minimap size"},
-		{"Space or P / ;", "Active Pause / Single-step while paused (Sandbox: .)"},
-		{"[ / ]", "Decrease / increase sim speed (0.5x .. 3.0x)"},
-		{"F5 / F6 / F9", "Cycle telemetry / Mouse vs Trackpad / Save debug log"},
-	})
-
-	if sandbox {
-		drawSection(y, "SANDBOX TOOLS", []helpRow{
-			{"1 / 2 / 3 / 4 / 5", "Light / Med / Heavy / Boulder / Artillery"},
-			{"T / X / B", "Toggle team (Blue/Red) / Detonate blast / Brake all"},
-			{"C / R", "Clear all units / Reset current scene"},
-		})
-	}
-}
-
-func slopeLabel(s terrain.SlopeClass) string {
-	switch s {
-	case terrain.SlopeCliff:
-		return "cliff"
-	case terrain.SlopeSteep:
-		return "steep"
-	default:
-		return "gentle"
-	}
-}

@@ -3,6 +3,8 @@ package econ
 import (
 	"math"
 	"testing"
+
+	"github.com/whisk/project-aa/data"
 )
 
 func TestFlowEconomyCapAndProportionalSlowdown(t *testing.T) {
@@ -45,5 +47,62 @@ func TestFlowEconomyCapAndProportionalSlowdown(t *testing.T) {
 	g2 := m3.Step(1.0, []float64{10, 0}, []Consumer{{ID: 1, Player: 0, DrawPerSec: 20, MaxSpend: 100}})
 	if math.Abs(g2[1]-15.0) > 1e-6 || m3.Player(0).Stored != 0 || math.Abs(m3.Player(0).Efficiency-0.75) > 1e-6 {
 		t.Fatalf("tick 2 unexpected: grant=%.2f st=%+v", g2[1], m3.Player(0))
+	}
+}
+
+func TestProductionRosterEscalationAndGrants(t *testing.T) {
+	gd, err := data.LoadFrozenFixture()
+	if err != nil {
+		t.Fatalf("LoadFrozenFixture: %v", err)
+	}
+
+	rules := RosterRules{
+		DefaultOrder:     []string{"light_tank", "medium_tank", "heavy_tank", "artillery"},
+		DisabledUnits:    []string{"artillery"},
+		EnableEscalation: true,
+		UnlockOverrides:  map[string]float64{"medium_tank": 60.0},
+	}
+	roster := BuildableRoster(gd.Units, rules)
+	if len(roster) != 3 || roster[2] != "heavy_tank" {
+		t.Fatalf("expected 3 buildable units without artillery, got %v", roster)
+	}
+
+	// Disabled unit rejected
+	if ok, _, _ := CanProduceUnit(gd.Units, "artillery", 500, 0, rules); ok {
+		t.Fatalf("expected disabled artillery to be rejected")
+	}
+	// Escalation + override check
+	if ok, rem, _ := CanProduceUnit(gd.Units, "medium_tank", 20, 0, rules); ok || math.Abs(rem-40) > 1e-6 {
+		t.Fatalf("expected medium_tank locked with 40s remaining, got ok=%v rem=%.1f", ok, rem)
+	}
+	if ok, _, _ := CanProduceUnit(gd.Units, "medium_tank", 60, 0, rules); !ok {
+		t.Fatalf("expected medium_tank unlocked at 60s")
+	}
+	// MaxPerPlayer check (super_heavy_tank maxPerPlayer=2)
+	shRules := RosterRules{DefaultOrder: []string{"super_heavy_tank"}, EnableEscalation: false}
+	if ok, _, _ := CanProduceUnit(gd.Units, "super_heavy_tank", 0, 2, shRules); ok {
+		t.Fatalf("expected super_heavy_tank rejected at cap=2")
+	}
+
+	// Multi-factory least-busy tie-break
+	id, ok := PickLeastBusyFactory([]FactoryCandidate{
+		{ID: 15, QueueLen: 2},
+		{ID: 9, QueueLen: 1},
+		{ID: 4, QueueLen: 1},
+	}, 5)
+	if !ok || id != 4 {
+		t.Fatalf("expected factory ID 4 picked, got id=%d ok=%v", id, ok)
+	}
+
+	// Repeat queue completion
+	sp, nq, done := ApplyFactoryGrant(55, 60, 10, []string{"light_tank", "medium_tank"}, true, 5)
+	if done != "light_tank" || sp != 0 || len(nq) != 2 || nq[0] != "medium_tank" || nq[1] != "light_tank" {
+		t.Fatalf("unexpected repeat factory grant result: sp=%.1f q=%v done=%q", sp, nq, done)
+	}
+
+	// Exposed construction damage & stall
+	dmg, stall := ConstructionDamage(20, 0, true)
+	if math.Abs(dmg-30) > 1e-6 || math.Abs(stall-ConstructionHitStallSec) > 1e-6 {
+		t.Fatalf("expected 30 dmg and %.1fs stall, got dmg=%.1f stall=%.1f", ConstructionHitStallSec, dmg, stall)
 	}
 }

@@ -20,7 +20,7 @@ import (
 // failures while engine regressions are still caught immediately.
 func cloneGameDataWithTestFixtures(t *testing.T) *data.GameData {
 	t.Helper()
-	base, err := data.LoadEmbedded()
+	base, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -782,7 +782,7 @@ func TestCombatMechanicsAttackMoveEngagesAndResumes(t *testing.T) {
 // EVERY armed unit currently defined in data/files/weapons.json and units.json (zero hardcoded
 // names or stats), verifying ballistic reachability and live firing contracts.
 func TestRosterBallisticReachabilityAndWeaponContracts(t *testing.T) {
-	liveGD, err := data.LoadEmbedded()
+	liveGD, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
@@ -1019,7 +1019,7 @@ func TestRosterBallisticReachabilityAndWeaponContracts(t *testing.T) {
 // every armed mobile unit currently in units.json (plus the ballistics showcase scene) and verifies
 // bit-exact determinism, zero NaNs, no double-firing, and real combat damage.
 func TestRosterAllCombatUnitsBrawlAndBallisticsSceneDeterminism(t *testing.T) {
-	gd, err := data.LoadEmbedded()
+	gd, err := data.LoadFrozenFixture()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}

@@ -2,6 +2,7 @@ package mapfmt
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
@@ -50,6 +51,7 @@ type Sketch struct {
 	Heights     []uint8 // row-major 0..9, len = Cols*Rows
 	Features    []byte  // row-major feature code char, len = Cols*Rows
 	Markers     []SketchMarker
+	Rules       *MapRules
 }
 
 const validFeatureChars = "./~L^h=msnfrbuwtBD"
@@ -64,6 +66,7 @@ func ParseSketch(r io.Reader) (*Sketch, error) {
 	var section string
 	var heightLines []string
 	var featureLines []string
+	var ruleLines []string
 
 	sc := bufio.NewScanner(r)
 	lineNum := 0
@@ -80,7 +83,7 @@ func ParseSketch(r io.Reader) (*Sketch, error) {
 			fields := strings.Fields(trimmed)
 			key := strings.ToLower(fields[0])
 			switch key {
-			case "heights", "features", "markers":
+			case "heights", "features", "markers", "rules":
 				section = key
 				continue
 			case "size":
@@ -158,6 +161,8 @@ func ParseSketch(r io.Reader) (*Sketch, error) {
 				return nil, err
 			}
 			s.Markers = append(s.Markers, m)
+		case "rules":
+			ruleLines = append(ruleLines, trimmed)
 		default:
 			return nil, fmt.Errorf("line %d: indented line outside section", lineNum)
 		}
@@ -166,6 +171,17 @@ func ParseSketch(r io.Reader) (*Sketch, error) {
 		return nil, err
 	}
 
+	if len(ruleLines) > 0 {
+		rawRules := strings.Join(ruleLines, "\n")
+		var mr MapRules
+		if err := json.Unmarshal([]byte(rawRules), &mr); err != nil {
+			return nil, fmt.Errorf("parse sketch rules JSON: %w", err)
+		}
+		if err := mr.Validate(); err != nil {
+			return nil, err
+		}
+		s.Rules = &mr
+	}
 	if err := s.validateAndPopulate(heightLines, featureLines); err != nil {
 		return nil, err
 	}
@@ -305,6 +321,7 @@ func (s *Sketch) Expand() (*Sketch, error) {
 		Rows:        fullRows,
 		Heights:     make([]uint8, fullCols*fullRows),
 		Features:    make([]byte, fullCols*fullRows),
+		Rules:       s.Rules,
 	}
 
 	if s.Cols == fullCols && s.Rows == fullRows {
@@ -423,6 +440,13 @@ func (s *Sketch) Write(w io.Writer) error {
 			} else {
 				fmt.Fprintf(&b, "  %s %d,%d\n", m.Kind, m.Col, m.Row)
 			}
+		}
+	}
+	if s.Rules != nil {
+		if raw, err := json.MarshalIndent(s.Rules, "  ", "  "); err == nil {
+			b.WriteString("rules\n  ")
+			b.Write(raw)
+			b.WriteByte('\n')
 		}
 	}
 	_, err := io.WriteString(w, b.String())

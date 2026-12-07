@@ -12,8 +12,8 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-// Phase1BuildableUnits lists the playable mobile unit types shown in the Phase 1 factory popup.
-var Phase1BuildableUnits = []string{"light_tank", "medium_tank", "heavy_tank", "artillery"}
+// Phase1BuildableUnits lists the playable mobile unit types shown in the factory popup.
+var Phase1BuildableUnits = []string{"scout_buggy", "light_tank", "medium_tank", "heavy_tank", "artillery"}
 
 // spawnMapStructures spawns map HQs (destructible, also act as factories) and sector factories
 // (indestructible, flip ownership with their sector) from ter.Meta as real static EntityStructures.
@@ -41,33 +41,6 @@ func (w *World) spawnMapStructures() {
 		}
 		owner := w.SectorOwner(fac.SectorID)
 		w.spawnStaticStructure("factory", uDef, owner, fac.Pos, fac.SectorID, true)
-	}
-}
-
-func (w *World) updateMatchWinner() {
-	if !w.hasHQs || w.winner >= 0 {
-		return
-	}
-	var alive [2]bool
-	for _, id := range w.order {
-		u := w.units[id]
-		if u.Kind == EntityStructure && (u.Team == 0 || u.Team == 1) && u.HP > 0 {
-			if uDef, ok := w.gd.Units.Units[u.TypeKey]; ok && uDef.IsHQ {
-				alive[u.Team] = true
-			}
-		}
-	}
-	w.hqAlive = alive
-	switch {
-	case !alive[0] && !alive[1]:
-		w.winner = 2
-	case !alive[1]:
-		w.winner = 0
-	case !alive[0]:
-		w.winner = 1
-	}
-	if w.winner >= 0 {
-		w.emitEvent(SeverityInfo, "match_end", w.winner, 0, vec.Vec2{}, fmt.Sprintf("match ended winner=%d", w.winner))
 	}
 }
 
@@ -117,8 +90,10 @@ func (w *World) spawnStaticStructure(
 		PrevPos:        st.Pos,
 		Z:              st.Z,
 		PrevZ:          st.Z,
-		Scale:          1.0,
-		PrevScale:      1.0,
+		Scale:               1.0,
+		PrevScale:           1.0,
+		rolloutProgress:     1.0,
+		prevRolloutProgress: 1.0,
 	}
 	if uDef.IsFactory {
 		u.hasRally = true
@@ -180,9 +155,10 @@ func (w *World) PlayerEconomy(player int) EconomySnapshot {
 	} else {
 		st = econ.PlayerState{Cap: w.gd.Economy.StorageCap, Efficiency: 1.0}
 	}
+	_, _, homeInc, secInc := effectiveEconomyValues(w.gd, w.ter)
 	incRate, owned, total := 0.0, 0, 0
 	if w.capture != nil {
-		incRate, owned, total = w.capture.SectorIncome(player, w.gd.Economy.HomeSectorIncome, w.gd.Economy.SectorIncome)
+		incRate, owned, total = w.capture.SectorIncome(player, homeInc, secInc)
 	}
 	// On tick 0 before the first economy Step runs, report live sector income accurately.
 	if w.tick == 0 && st.IncomeRate == 0 {
@@ -290,16 +266,12 @@ func (w *World) CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool,
 func (w *World) applyStructureCommand(cmd Command) {
 	switch cmd.Kind {
 	case CmdQueueUnit:
-		uDef, ok := w.gd.Units.Units[cmd.Arg]
-		if !ok || uDef.Static || uDef.IsDefence || uDef.Cost <= 0 || uDef.BuildSec <= 0 {
-			return
-		}
 		maxQ := w.gd.Economy.FactoryMaxQueue
 		if maxQ <= 0 {
 			maxQ = 5
 		}
-		// Pick the least busy selected factory with room in its queue (PLAN.md multi-factory popup rule)
-		var best *Unit
+		// Pick the least busy selected factory with room in its queue (delegated to sim/econ)
+		var cands []econ.FactoryCandidate
 		for _, id := range cmd.UnitIDs {
 			u, exists := w.units[id]
 			if !exists || u.Kind != EntityStructure || u.Team < 0 {
@@ -309,16 +281,18 @@ func (w *World) applyStructureCommand(cmd Command) {
 				continue
 			}
 			fDef := w.gd.Units.Units[u.TypeKey]
-			if !fDef.IsFactory || len(u.buildQueue) >= maxQ {
+			if !fDef.IsFactory {
 				continue
 			}
-			if best == nil || len(u.buildQueue) < len(best.buildQueue) ||
-				(len(u.buildQueue) == len(best.buildQueue) && u.ID < best.ID) {
-				best = u
+			if ok, _, _ := w.CanBuildUnit(u.Team, cmd.Arg); !ok {
+				continue
 			}
+			cands = append(cands, econ.FactoryCandidate{ID: u.ID, QueueLen: len(u.buildQueue)})
 		}
-		if best != nil {
-			best.buildQueue = append(best.buildQueue, cmd.Arg)
+		if pickedID, ok := econ.PickLeastBusyFactory(cands, maxQ); ok {
+			if best := w.units[pickedID]; best != nil {
+				best.buildQueue = append(best.buildQueue, cmd.Arg)
+			}
 		}
 
 	case CmdDequeueUnit:
@@ -422,13 +396,9 @@ func (w *World) applyStructureOrUnitDamage(u *Unit, dmg float64) {
 	if u == nil || u.Indestructible || dmg <= 0 {
 		return
 	}
-	if u.UnderConstruction {
-		dmg *= 1.5
-		if u.buildStallTimer < 2.5 {
-			u.buildStallTimer = 2.5
-		}
-	}
-	u.HP -= dmg
+	adjDmg, newStall := econ.ConstructionDamage(dmg, u.buildStallTimer, u.UnderConstruction)
+	u.buildStallTimer = newStall
+	u.HP -= adjDmg
 }
 
 func (w *World) stepCaptureAndEconomy(dt float64) {
@@ -481,10 +451,11 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 	}
 
 	// 2. Gather per-player income from owned sectors
+	_, _, homeInc, secInc := effectiveEconomyValues(w.gd, w.ter)
 	incomes := make([]float64, 2)
 	if w.capture != nil {
 		for p := 0; p < 2; p++ {
-			inc, _, _ := w.capture.SectorIncome(p, w.gd.Economy.HomeSectorIncome, w.gd.Economy.SectorIncome)
+			inc, _, _ := w.capture.SectorIncome(p, homeInc, secInc)
 			incomes[p] = inc
 		}
 	}
@@ -494,27 +465,22 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 	for _, id := range w.order {
 		u := w.units[id]
 		u.buildDrawRate = 0
-		if u.Kind != EntityStructure || u.Team < 0 || u.Team > 1 {
+		if u.Kind != EntityStructure {
+			continue
+		}
+		// Animate factory/HQ bay doors smoothly before & during unit rollout
+		w.updateFactoryBayDoor(u, dt)
+		if u.Team < 0 || u.Team > 1 {
 			continue
 		}
 		if u.UnderConstruction && u.buildCost > 0 {
 			if u.buildStallTimer > 0 {
-				u.buildStallTimer -= dt
-				if u.buildStallTimer < 0 {
-					u.buildStallTimer = 0
-				}
+				u.buildStallTimer = math.Max(0, u.buildStallTimer-dt)
 				continue
 			}
 			uDef := w.gd.Units.Units[u.TypeKey]
-			buildSec := math.Max(0.5, uDef.BuildSec)
-			rem := math.Max(0, u.buildCost-u.buildSpent)
-			if rem > 1e-6 {
-				consumers = append(consumers, econ.Consumer{
-					ID:         uint64(u.ID),
-					Player:     u.Team,
-					DrawPerSec: u.buildCost / buildSec,
-					MaxSpend:   rem,
-				})
+			if c, ok := econ.TurretConsumer(u.ID, u.Team, u.buildCost, u.buildSpent, uDef.BuildSec, u.buildStallTimer); ok {
+				consumers = append(consumers, c)
 			}
 			continue
 		}
@@ -525,14 +491,8 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 				u.buildSpent = 0
 				continue
 			}
-			rem := math.Max(0, itemDef.Cost-u.buildSpent)
-			if rem > 1e-6 {
-				consumers = append(consumers, econ.Consumer{
-					ID:         uint64(u.ID),
-					Player:     u.Team,
-					DrawPerSec: itemDef.Cost / itemDef.BuildSec,
-					MaxSpend:   rem,
-				})
+			if c, ok := econ.FactoryConsumer(u.ID, u.Team, itemDef, u.buildSpent); ok {
+				consumers = append(consumers, c)
 			}
 		}
 	}
@@ -542,9 +502,7 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 
 	// 5. Apply grants to under-construction turrets and active factory queues
 	startFrac := w.gd.Economy.BuildStartHPFraction
-	if startFrac <= 0 || startFrac >= 1 {
-		startFrac = 0.1
-	}
+	maxQ := w.gd.Economy.FactoryMaxQueue
 	type spawnReq struct {
 		factory *Unit
 		typeKey string
@@ -560,14 +518,10 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 		u.buildDrawRate = grant / dt
 
 		if u.UnderConstruction && u.buildCost > 0 {
-			u.buildSpent += grant
-			// Gain HP proportionally as flow is invested (starting from 10% up to 100%)
-			u.HP += (grant / u.buildCost) * (1.0 - startFrac) * u.MaxHP
-			if u.HP > u.MaxHP {
-				u.HP = u.MaxHP
-			}
-			if u.buildSpent >= u.buildCost-1e-6 {
-				u.buildSpent = u.buildCost
+			newSpent, newHP, done := econ.ApplyTurretGrant(u.buildSpent, u.buildCost, grant, u.HP, u.MaxHP, startFrac)
+			u.buildSpent = newSpent
+			u.HP = newHP
+			if done {
 				u.UnderConstruction = false
 				w.emitEvent(SeverityInfo, "turret_complete", u.Team, u.ID, u.Pos,
 					fmt.Sprintf("%s completed in sector %d", u.TypeKey, u.SectorID))
@@ -576,22 +530,14 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 		}
 
 		if len(u.buildQueue) > 0 {
-			itemKey := u.buildQueue[0]
-			itemDef := w.gd.Units.Units[itemKey]
-			u.buildSpent += grant
-			if u.buildSpent >= itemDef.Cost-1e-6 {
-				finished = append(finished, spawnReq{factory: u, typeKey: itemKey})
-				u.buildQueue = u.buildQueue[1:]
-				if u.repeatQueue {
-					maxQ := w.gd.Economy.FactoryMaxQueue
-					if maxQ <= 0 {
-						maxQ = 5
-					}
-					if len(u.buildQueue) < maxQ {
-						u.buildQueue = append(u.buildQueue, itemKey)
-					}
-				}
-				u.buildSpent = 0
+			itemDef := w.gd.Units.Units[u.buildQueue[0]]
+			newSpent, newQ, doneKey := econ.ApplyFactoryGrant(u.buildSpent, itemDef.Cost, grant, u.buildQueue, u.repeatQueue, maxQ)
+			u.buildSpent = newSpent
+			u.buildQueue = newQ
+			if doneKey != "" {
+				u.doorOpen = 1.0
+				u.doorHoldTimer = 0.90
+				finished = append(finished, spawnReq{factory: u, typeKey: doneKey})
 			}
 		}
 	}
@@ -672,6 +618,11 @@ func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {
 	}
 
 	uid := w.SpawnUnit(typeKey, fac.Team, spawnPos, baseAngle, false)
+	if spawned := w.units[uid]; spawned != nil {
+		spawned.rolloutProgress = 0.0
+		spawned.prevRolloutProgress = 0.0
+		spawned.rolloutOrigin = fac.Pos
+	}
 	if rally.Dist(spawnPos) > 2.5 {
 		w.issueOrderCommand(Command{
 			Kind:    CmdMove,
@@ -679,5 +630,26 @@ func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {
 			UnitIDs: []uint32{uid},
 			Target:  rally,
 		})
+	}
+}
+
+func (w *World) updateFactoryBayDoor(fac *Unit, dt float64) {
+	targetOpen := 0.0
+	if fac.doorHoldTimer > 0 {
+		fac.doorHoldTimer = math.Max(0, fac.doorHoldTimer-dt)
+		targetOpen = 1.0
+	} else if len(fac.buildQueue) > 0 {
+		if itemDef, ok := w.gd.Units.Units[fac.buildQueue[0]]; ok && itemDef.Cost > 0 {
+			prog := fac.buildSpent / itemDef.Cost
+			if prog >= 0.82 {
+				targetOpen = vec.Clamp((prog-0.82)/0.18, 0, 1)
+			}
+		}
+	}
+	rate := 2.8 * dt
+	if fac.doorOpen < targetOpen {
+		fac.doorOpen = math.Min(targetOpen, fac.doorOpen+rate)
+	} else if fac.doorOpen > targetOpen {
+		fac.doorOpen = math.Max(targetOpen, fac.doorOpen-rate*0.75)
 	}
 }

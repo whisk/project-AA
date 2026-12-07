@@ -244,8 +244,17 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 	// Phase 1 obstacles: rock formations on 'r' cells plus scattered natural stones.
 	obstacles := generateRockFormations(exp, heightsF32, cfg, markerCenters, rampCenters)
 
-	// Step 8: Build HQs, factories, flags, and Voronoi sectors nudged toward cliffs and water.
-	hqs, factories, sectors, spots := buildMarkersAndSectors(exp, cfg)
+	if exp.Rules != nil {
+		if exp.Rules.HomeSectorIncome != nil && *exp.Rules.HomeSectorIncome > 0 {
+			cfg.HomeSectorIncome = *exp.Rules.HomeSectorIncome
+		}
+		if exp.Rules.SectorIncome != nil && *exp.Rules.SectorIncome > 0 {
+			cfg.SectorIncome = *exp.Rules.SectorIncome
+		}
+	}
+
+	// Step 8: Build HQs, factories, flags, abandoned vehicles, and Voronoi sectors nudged toward cliffs and water.
+	hqs, factories, sectors, abandoned, spots := buildMarkersAndSectors(exp, cfg)
 	sectorGrid := buildNudgedVoronoi(sectors, heightsF32, surfaces, w, h, cfg)
 
 	// Attach factories to their containing sector.
@@ -275,11 +284,13 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 				"symmetry":    string(exp.Symmetry),
 				"levelHeight": cfg.LevelHeight,
 			},
-			Obstacles: obstacles,
-			Sectors:   sectors,
-			HQs:       hqs,
-			Factories: factories,
-			Spots:     spots,
+			Obstacles:         obstacles,
+			Sectors:           sectors,
+			HQs:               hqs,
+			Factories:         factories,
+			AbandonedVehicles: abandoned,
+			Spots:             spots,
+			Rules:             exp.Rules,
 		},
 		Heights:    heightsF32,
 		Surfaces:   surfaces,
@@ -733,10 +744,11 @@ func generateRockFormations(exp *mapfmt.Sketch, heights []float32, cfg RefineCon
 	return out
 }
 
-func buildMarkersAndSectors(exp *mapfmt.Sketch, cfg RefineConfig) ([]mapfmt.HQSpec, []mapfmt.FactorySpec, []mapfmt.SectorSpec, map[string]vec.Vec2) {
+func buildMarkersAndSectors(exp *mapfmt.Sketch, cfg RefineConfig) ([]mapfmt.HQSpec, []mapfmt.FactorySpec, []mapfmt.SectorSpec, []mapfmt.VehicleSpec, map[string]vec.Vec2) {
 	var hqMarkers []mapfmt.SketchMarker
 	var flagMarkers []mapfmt.SketchMarker
 	var facMarkers []mapfmt.SketchMarker
+	var vehMarkers []mapfmt.SketchMarker
 	spots := make(map[string]vec.Vec2)
 
 	for _, m := range exp.Markers {
@@ -747,6 +759,8 @@ func buildMarkersAndSectors(exp *mapfmt.Sketch, cfg RefineConfig) ([]mapfmt.HQSp
 			flagMarkers = append(flagMarkers, m)
 		case mapfmt.MarkerFactory:
 			facMarkers = append(facMarkers, m)
+		case mapfmt.MarkerVehicle:
+			vehMarkers = append(vehMarkers, m)
 		case mapfmt.MarkerSpot:
 			spots[m.Subtype] = cellCenter(m.Col, m.Row, exp.CellSize)
 		}
@@ -763,6 +777,7 @@ func buildMarkersAndSectors(exp *mapfmt.Sketch, cfg RefineConfig) ([]mapfmt.HQSp
 	sortMarkers(hqMarkers)
 	sortMarkers(flagMarkers)
 	sortMarkers(facMarkers)
+	sortMarkers(vehMarkers)
 
 	var hqs []mapfmt.HQSpec
 	var sectors []mapfmt.SectorSpec
@@ -813,10 +828,21 @@ func buildMarkersAndSectors(exp *mapfmt.Sketch, cfg RefineConfig) ([]mapfmt.HQSp
 		})
 	}
 
+	var abandoned []mapfmt.VehicleSpec
+	for _, m := range vehMarkers {
+		pos := cellCenter(m.Col, m.Row, exp.CellSize)
+		abandoned = append(abandoned, mapfmt.VehicleSpec{
+			Type:       m.Subtype,
+			Pos:        pos,
+			Angle:      0,
+			SketchCell: [2]int{m.Col, m.Row},
+		})
+	}
+
 	if len(spots) == 0 {
 		spots = nil
 	}
-	return hqs, factories, sectors, spots
+	return hqs, factories, sectors, abandoned, spots
 }
 
 type dijkNode struct {

@@ -1,0 +1,17 @@
+{
+  "startStored": 300,
+  "storageCap": 1000,
+  "homeSectorIncome": 8,
+  "sectorIncome": 4,
+  "maxDefencesPerSector": 3,
+  "flagCaptureRadius": 4.0,
+  "flagCaptureSeconds": 3.0,
+  "flagNoBuildRadius": 8.0,
+  "buildStartHPFraction": 0.1,
+  "repairHPPerSec": 25.0,
+  "repairCostFraction": 0.4,
+  "bridgeSegmentRebuildCost": 60.0,
+  "bridgeSegmentRebuildSec": 8.0,
+  "dominationSeconds": 60.0,
+  "factoryMaxQueue": 5
+}
