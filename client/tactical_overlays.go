@@ -224,14 +224,14 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 }
 
 type unitTooltipInfo struct {
-	Title    string
-	Badge    string
-	Line1    string
-	Line2    string
-	TypeKey  string
-	Team     int
-	ShowHP   bool
-	HPFrac   float32
+	Title   string
+	Badge   string
+	Line1   string
+	Line2   string
+	TypeKey string
+	Team    int
+	ShowHP  bool
+	HPFrac  float32
 }
 
 // buildUnitTooltipInfo constructs concise, readable identification & status lines for hovering or
@@ -396,7 +396,228 @@ func buildSelectionSummaryLines(selected []*sim.UnitSnapshot, gd *data.GameData)
 	return fmt.Sprintf("Selected (%d)", len(selected)), strings.Join(parts, ", ")
 }
 
-func drawTooltipCard(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOffset float32) {
+func nextFireStance(s sim.FireStance) sim.FireStance {
+	switch s {
+	case sim.FireAtWill:
+		return sim.ReturnFire
+	case sim.ReturnFire:
+		return sim.HoldFire
+	default:
+		return sim.FireAtWill
+	}
+}
+
+func nextMoveStance(s sim.MoveStance) sim.MoveStance {
+	switch s {
+	case sim.MoveDefensive:
+		return sim.MoveHoldPosition
+	case sim.MoveHoldPosition:
+		return sim.MoveAggressive
+	default:
+		return sim.MoveDefensive
+	}
+}
+
+func moveStancePill(s sim.MoveStance, mixed bool) (string, rl.Color) {
+	var lbl string
+	var col rl.Color
+	switch s {
+	case sim.MoveHoldPosition:
+		lbl = "[J] Hold"
+		col = rl.NewColor(246, 186, 68, 255)
+	case sim.MoveAggressive:
+		lbl = "[J] Aggressive"
+		col = rl.NewColor(242, 102, 74, 255)
+	default:
+		lbl = "[J] Defensive"
+		col = rl.NewColor(84, 198, 232, 255)
+	}
+	if mixed {
+		lbl += "*"
+	}
+	return lbl, col
+}
+
+func fireStancePill(s sim.FireStance, mixed bool) (string, rl.Color) {
+	var lbl string
+	var col rl.Color
+	switch s {
+	case sim.ReturnFire:
+		lbl = "[F] Return Fire"
+		col = rl.NewColor(246, 204, 68, 255)
+	case sim.HoldFire:
+		lbl = "[F] Hold Fire"
+		col = rl.NewColor(218, 96, 92, 255)
+	default:
+		lbl = "[F] Fire at Will"
+		col = rl.NewColor(88, 224, 118, 255)
+	}
+	if mixed {
+		lbl += "*"
+	}
+	return lbl, col
+}
+
+type selectionStanceSummary struct {
+	vehicleIDs []uint32
+	fireStance sim.FireStance
+	fireMixed  bool
+	moveStance sim.MoveStance
+	moveMixed  bool
+}
+
+func summarizeSelectionStances(selected []*sim.UnitSnapshot, playerTeam int) selectionStanceSummary {
+	var out selectionStanceSummary
+	for _, u := range selected {
+		if u == nil || !u.Kind.IsVehicle() {
+			continue
+		}
+		if playerTeam >= 0 && u.Team != playerTeam {
+			continue
+		}
+		if len(out.vehicleIDs) == 0 {
+			out.fireStance = u.FireStance
+			out.moveStance = u.MoveStance
+		} else {
+			if u.FireStance != out.fireStance {
+				out.fireMixed = true
+			}
+			if u.MoveStance != out.moveStance {
+				out.moveMixed = true
+			}
+		}
+		out.vehicleIDs = append(out.vehicleIDs, u.ID)
+	}
+	return out
+}
+
+func collectSelectedStances(snaps []sim.UnitSnapshot, sel *selectionState, playerTeam int) selectionStanceSummary {
+	if sel == nil || len(sel.selected) == 0 {
+		return selectionStanceSummary{}
+	}
+	var out selectionStanceSummary
+	for i := range snaps {
+		u := &snaps[i]
+		if !sel.selected[u.ID] || !u.Kind.IsVehicle() {
+			continue
+		}
+		if playerTeam >= 0 && u.Team != playerTeam {
+			continue
+		}
+		if len(out.vehicleIDs) == 0 {
+			out.fireStance = u.FireStance
+			out.moveStance = u.MoveStance
+		} else {
+			if u.FireStance != out.fireStance {
+				out.fireMixed = true
+			}
+			if u.MoveStance != out.moveStance {
+				out.moveMixed = true
+			}
+		}
+		out.vehicleIDs = append(out.vehicleIDs, u.ID)
+	}
+	return out
+}
+
+func enqueueCycleMoveStance(world *sim.World, playerTeam int, stances selectionStanceSummary) bool {
+	if world == nil || len(stances.vehicleIDs) == 0 {
+		return false
+	}
+	next := nextMoveStance(stances.moveStance)
+	world.Enqueue(sim.Command{
+		Kind:    sim.CmdSetMoveStance,
+		Player:  playerTeam,
+		UnitIDs: append([]uint32(nil), stances.vehicleIDs...),
+		Value:   float64(next),
+	})
+	return true
+}
+
+func enqueueCycleFireStance(world *sim.World, playerTeam int, stances selectionStanceSummary) bool {
+	if world == nil || len(stances.vehicleIDs) == 0 {
+		return false
+	}
+	next := nextFireStance(stances.fireStance)
+	world.Enqueue(sim.Command{
+		Kind:    sim.CmdSetFireStance,
+		Player:  playerTeam,
+		UnitIDs: append([]uint32(nil), stances.vehicleIDs...),
+		Value:   float64(next),
+	})
+	return true
+}
+
+func stancePillMetrics(ctx *ui.Context, stances selectionStanceSummary) (moveLbl string, moveCol rl.Color, moveW float32, fireLbl string, fireCol rl.Color, fireW float32, rowW float32) {
+	moveLbl, moveCol = moveStancePill(stances.moveStance, stances.moveMixed)
+	fireLbl, fireCol = fireStancePill(stances.fireStance, stances.fireMixed)
+	fs := ctx.FontSize(11)
+	mSz := ui.MeasureTextBold(moveLbl, fs)
+	fSz := ui.MeasureTextBold(fireLbl, fs)
+	moveW = mSz.X + ctx.S(16)
+	fireW = fSz.X + ctx.S(16)
+	rowW = moveW + ctx.S(6) + fireW
+	return
+}
+
+func drawStancePill(ctx *ui.Context, r ui.Rect, label string, accent rl.Color) bool {
+	hover := r.Contains(ctx.MouseX, ctx.MouseY)
+	if hover {
+		ctx.ConsumedMouse = true
+	}
+	bg := rl.NewColor(
+		uint8(14+int(accent.R)/7),
+		uint8(18+int(accent.G)/7),
+		uint8(24+int(accent.B)/7),
+		236,
+	)
+	border := rl.NewColor(accent.R, accent.G, accent.B, 210)
+	fg := accent
+	if hover {
+		bg = rl.NewColor(
+			uint8(24+int(accent.R)/4),
+			uint8(30+int(accent.G)/4),
+			uint8(38+int(accent.B)/4),
+			248,
+		)
+		border = accent
+		fg = rl.RayWhite
+	}
+	rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), bg)
+	rl.DrawRectangle(int32(r.X), int32(r.Y), 2, int32(r.H), accent)
+	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), border)
+	ctx.CenteredBoldLabel(r, label, 11, fg)
+	return hover && ctx.MousePressed
+}
+
+func drawStancePillRow(ctx *ui.Context, r ui.Rect, world *sim.World, playerTeam int, stances selectionStanceSummary) {
+	if world == nil || len(stances.vehicleIDs) == 0 {
+		return
+	}
+	if r.Contains(ctx.MouseX, ctx.MouseY) {
+		ctx.ConsumedMouse = true
+	}
+	pad := ctx.S(10)
+	pillH := ctx.S(20)
+	pillGap := ctx.S(6)
+	pillY := r.Y + r.H - pillH - ctx.S(7)
+
+	divY := int32(pillY - ctx.S(5))
+	rl.DrawLine(int32(r.X+pad), divY, int32(r.X+r.W-pad), divY, rl.NewColor(44, 58, 76, 195))
+
+	moveLbl, moveCol, moveW, fireLbl, fireCol, fireW, _ := stancePillMetrics(ctx, stances)
+	moveRect := ui.R(r.X+pad, pillY, moveW, pillH)
+	fireRect := ui.R(moveRect.X+moveRect.W+pillGap, pillY, fireW, pillH)
+
+	if drawStancePill(ctx, moveRect, moveLbl, moveCol) {
+		enqueueCycleMoveStance(world, playerTeam, stances)
+	}
+	if drawStancePill(ctx, fireRect, fireLbl, fireCol) {
+		enqueueCycleFireStance(world, playerTeam, stances)
+	}
+}
+
+func tooltipCardRect(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOffset, minCardW, extraH float32) ui.Rect {
 	titleSz := ui.MeasureTextBold(info.Title, 14)
 	badgeSz := ui.MeasureTextBold(info.Badge, 10)
 	l1Sz := ui.MeasureText(info.Line1, 12)
@@ -415,13 +636,10 @@ func drawTooltipCard(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOff
 	if cardW < ctx.S(190) {
 		cardW = ctx.S(190)
 	}
-	cardH := ctx.S(46)
-	if info.Line2 != "" {
-		cardH += ctx.S(16)
+	if cardW < minCardW {
+		cardW = minCardW
 	}
-	if info.ShowHP {
-		cardH += ctx.S(8)
-	}
+	cardH := tooltipCardHeight(ctx, info) + extraH
 
 	// Clamp cleanly inside screen bounds
 	if x+cardW > ctx.ScreenW-ctx.S(8) {
@@ -436,9 +654,16 @@ func drawTooltipCard(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOff
 	if y < topOffset+ctx.S(8) {
 		y = topOffset + ctx.S(8)
 	}
+	return ui.R(x, y, cardW, cardH)
+}
+
+func drawTooltipCard(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOffset, minCardW, extraH float32) ui.Rect {
+	badgeSz := ui.MeasureTextBold(info.Badge, 10)
+	iconSize := ctx.S(34)
+	pad := ctx.S(10)
 
 	accent := ui.TeamAccent(info.Team)
-	r := ui.R(x, y, cardW, cardH)
+	r := tooltipCardRect(ctx, x, y, info, topOffset, minCardW, extraH)
 	rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), rl.NewColor(12, 17, 24, 236))
 	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), accent)
 
@@ -476,6 +701,22 @@ func drawTooltipCard(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOff
 	if info.Line2 != "" {
 		ctx.Label(tx, curY, info.Line2, 11, ctx.Style.TextMuted)
 	}
+	return r
+}
+
+func multiSelectionCardRect(ctx *ui.Context, title, summary string, minCardW, extraH float32) ui.Rect {
+	tSz := ui.MeasureTextBold(title, 13)
+	sSz := ui.MeasureText(summary, 12)
+	pad := ctx.S(10)
+	cw := float32(math.Max(float64(tSz.X), float64(sSz.X))) + pad*2
+	if cw < ctx.S(180) {
+		cw = ctx.S(180)
+	}
+	if cw < minCardW {
+		cw = minCardW
+	}
+	ch := ctx.S(46) + extraH
+	return ui.R(ctx.S(12), ctx.ScreenH-ch-ctx.S(12), cw, ch)
 }
 
 func tooltipCardHeight(ctx *ui.Context, info unitTooltipInfo) float32 {
@@ -491,9 +732,11 @@ func tooltipCardHeight(ctx *ui.Context, info unitTooltipInfo) float32 {
 
 // drawUnitHoverAndSelectionTooltip renders a single fixed bottom-left inspector dock (zero
 // battlefield overlap): shows the unit/building currently under the cursor while hovering,
-// otherwise shows the active single-unit or multi-unit selection.
+// otherwise shows the active single-unit or multi-unit selection (with clickable stance pills
+// when world != nil and owned mobile vehicles are selected).
 func drawUnitHoverAndSelectionTooltip(
 	ctx *ui.Context,
+	world *sim.World,
 	view sim.View,
 	snaps []sim.UnitSnapshot,
 	alpha float64,
@@ -509,47 +752,69 @@ func drawUnitHoverAndSelectionTooltip(
 	}
 	gd := view.GameData()
 
-	// 1. Hover priority: show hovered unit/building cleanly in the bottom-left dock
-	if !ctx.ConsumedMouse && (sel == nil || !sel.boxDragging) && cam != nil {
+	// Precompute active selection & stance controls so hovering over the interactive dock itself
+	// never gets preempted by a unit rendered underneath the bottom-left card.
+	var selected []*sim.UnitSnapshot
+	if sel != nil && len(sel.selected) > 0 {
+		for i := range snaps {
+			u := &snaps[i]
+			if sel.selected[u.ID] && u.Kind.IsSelectable() {
+				selected = append(selected, u)
+			}
+		}
+	}
+	stances := summarizeSelectionStances(selected, playerTeam)
+	showStances := world != nil && len(stances.vehicleIDs) > 0
+
+	var stanceMinW, stanceExtraH float32
+	if showStances {
+		_, _, _, _, _, _, rowW := stancePillMetrics(ctx, stances)
+		stanceMinW = ctx.S(10)*2 + rowW
+		stanceExtraH = ctx.S(28)
+	}
+
+	var singleInfo unitTooltipInfo
+	var multiTitle, multiSummary string
+	var activeDockRect ui.Rect
+	if len(selected) == 1 {
+		singleInfo = buildUnitTooltipInfo(selected[0], gd, playerTeam)
+		cardH := tooltipCardHeight(ctx, singleInfo) + stanceExtraH
+		activeDockRect = tooltipCardRect(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), singleInfo, topOffset, stanceMinW, stanceExtraH)
+	} else if len(selected) > 1 {
+		multiTitle, multiSummary = buildSelectionSummaryLines(selected, gd)
+		activeDockRect = multiSelectionCardRect(ctx, multiTitle, multiSummary, stanceMinW, stanceExtraH)
+	}
+
+	pointerOnInteractiveDock := showStances && activeDockRect.Contains(ctx.MouseX, ctx.MouseY)
+
+	// 1. Hover priority: show hovered unit/building cleanly in the bottom-left dock (no stance pills)
+	if !ctx.ConsumedMouse && !pointerOnInteractiveDock && (sel == nil || !sel.boxDragging) && cam != nil {
 		rlCam := cam.RaylibCamera()
 		if hovered := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, ctx.MouseX, ctx.MouseY); hovered != nil {
 			info := buildUnitTooltipInfo(hovered, gd, playerTeam)
 			cardH := tooltipCardHeight(ctx, info)
-			drawTooltipCard(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), info, topOffset)
+			drawTooltipCard(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), info, topOffset, 0, 0)
 			return
 		}
 	}
 
 	// 2. Fallback: show active selection in the same bottom-left dock
-	if sel == nil || len(sel.selected) == 0 {
-		return
-	}
-	var selected []*sim.UnitSnapshot
-	for i := range snaps {
-		u := &snaps[i]
-		if sel.selected[u.ID] && u.Kind.IsSelectable() {
-			selected = append(selected, u)
-		}
-	}
 	if len(selected) == 1 {
-		info := buildUnitTooltipInfo(selected[0], gd, playerTeam)
-		cardH := tooltipCardHeight(ctx, info)
-		drawTooltipCard(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), info, topOffset)
-	} else if len(selected) > 1 {
-		title, summary := buildSelectionSummaryLines(selected, gd)
-		tSz := ui.MeasureTextBold(title, 13)
-		sSz := ui.MeasureText(summary, 12)
-		pad := ctx.S(10)
-		cw := math.Max(float64(tSz.X), float64(sSz.X)) + float64(pad*2)
-		if cw < float64(ctx.S(180)) {
-			cw = float64(ctx.S(180))
+		cardH := tooltipCardHeight(ctx, singleInfo) + stanceExtraH
+		r := drawTooltipCard(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), singleInfo, topOffset, stanceMinW, stanceExtraH)
+		if showStances {
+			drawStancePillRow(ctx, r, world, playerTeam, stances)
 		}
-		ch := ctx.S(46)
-		r := ui.R(ctx.S(12), ctx.ScreenH-ch-ctx.S(12), float32(cw), ch)
+	} else if len(selected) > 1 {
+		pad := ctx.S(10)
+		r := activeDockRect
 		accent := ui.TeamAccent(selected[0].Team)
 		rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), rl.NewColor(12, 17, 24, 232))
 		rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), accent)
-		ctx.BoldLabel(r.X+pad, r.Y+ctx.S(7), title, 13, accent)
-		ctx.Label(r.X+pad, r.Y+ctx.S(25), summary, 12, ctx.Style.TextPrimary)
+		ctx.BoldLabel(r.X+pad, r.Y+ctx.S(7), multiTitle, 13, accent)
+		ctx.Label(r.X+pad, r.Y+ctx.S(25), multiSummary, 12, ctx.Style.TextPrimary)
+		if showStances {
+			drawStancePillRow(ctx, r, world, playerTeam, stances)
+		}
 	}
 }

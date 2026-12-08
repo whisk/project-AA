@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim"
 )
@@ -257,5 +258,114 @@ func TestBuildUnitTooltipInfoAndSelectionSummary(t *testing.T) {
 	}, gd)
 	if title != "Selected (3)" || summary != "2x Scout buggy, 1x Light tank" {
 		t.Fatalf("unexpected selection summary: (%q, %q)", title, summary)
+	}
+}
+
+func TestNextStanceCycling(t *testing.T) {
+	fireCases := []struct {
+		in   sim.FireStance
+		want sim.FireStance
+	}{
+		{sim.FireAtWill, sim.ReturnFire},
+		{sim.ReturnFire, sim.HoldFire},
+		{sim.HoldFire, sim.FireAtWill},
+		{sim.FireStance(99), sim.FireAtWill},
+	}
+	for _, tc := range fireCases {
+		if got := nextFireStance(tc.in); got != tc.want {
+			t.Errorf("nextFireStance(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	moveCases := []struct {
+		in   sim.MoveStance
+		want sim.MoveStance
+	}{
+		{sim.MoveDefensive, sim.MoveHoldPosition},
+		{sim.MoveHoldPosition, sim.MoveAggressive},
+		{sim.MoveAggressive, sim.MoveDefensive},
+		{sim.MoveStance(99), sim.MoveDefensive},
+	}
+	for _, tc := range moveCases {
+		if got := nextMoveStance(tc.in); got != tc.want {
+			t.Errorf("nextMoveStance(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestStancePillFormattingAndSelectionSummary(t *testing.T) {
+	moveCases := []struct {
+		stance sim.MoveStance
+		mixed  bool
+		label  string
+		accent rl.Color
+	}{
+		{sim.MoveDefensive, false, "[J] Defensive", rl.NewColor(84, 198, 232, 255)},
+		{sim.MoveDefensive, true, "[J] Defensive*", rl.NewColor(84, 198, 232, 255)},
+		{sim.MoveHoldPosition, false, "[J] Hold", rl.NewColor(246, 186, 68, 255)},
+		{sim.MoveHoldPosition, true, "[J] Hold*", rl.NewColor(246, 186, 68, 255)},
+		{sim.MoveAggressive, false, "[J] Aggressive", rl.NewColor(242, 102, 74, 255)},
+		{sim.MoveAggressive, true, "[J] Aggressive*", rl.NewColor(242, 102, 74, 255)},
+	}
+	for _, tc := range moveCases {
+		lbl, col := moveStancePill(tc.stance, tc.mixed)
+		if lbl != tc.label || col != tc.accent {
+			t.Errorf("moveStancePill(%v, %v) = (%q, %+v), want (%q, %+v)", tc.stance, tc.mixed, lbl, col, tc.label, tc.accent)
+		}
+	}
+
+	fireCases := []struct {
+		stance sim.FireStance
+		mixed  bool
+		label  string
+		accent rl.Color
+	}{
+		{sim.FireAtWill, false, "[F] Fire at Will", rl.NewColor(88, 224, 118, 255)},
+		{sim.FireAtWill, true, "[F] Fire at Will*", rl.NewColor(88, 224, 118, 255)},
+		{sim.ReturnFire, false, "[F] Return Fire", rl.NewColor(246, 204, 68, 255)},
+		{sim.ReturnFire, true, "[F] Return Fire*", rl.NewColor(246, 204, 68, 255)},
+		{sim.HoldFire, false, "[F] Hold Fire", rl.NewColor(218, 96, 92, 255)},
+		{sim.HoldFire, true, "[F] Hold Fire*", rl.NewColor(218, 96, 92, 255)},
+	}
+	for _, tc := range fireCases {
+		lbl, col := fireStancePill(tc.stance, tc.mixed)
+		if lbl != tc.label || col != tc.accent {
+			t.Errorf("fireStancePill(%v, %v) = (%q, %+v), want (%q, %+v)", tc.stance, tc.mixed, lbl, col, tc.label, tc.accent)
+		}
+	}
+
+	// Uniform owned vehicles mixed with a friendly factory and enemy tank
+	selected := []*sim.UnitSnapshot{
+		{ID: 1, Kind: sim.EntityStructure, Team: 0, IsFactory: true},
+		{ID: 2, Kind: sim.EntityVehicle, Team: 1, FireStance: sim.HoldFire, MoveStance: sim.MoveAggressive},
+		{ID: 3, Kind: sim.EntityVehicle, Team: 0, FireStance: sim.ReturnFire, MoveStance: sim.MoveHoldPosition},
+		{ID: 4, Kind: sim.EntityVehicle, Team: 0, FireStance: sim.ReturnFire, MoveStance: sim.MoveHoldPosition},
+	}
+	sum := summarizeSelectionStances(selected, 0)
+	if len(sum.vehicleIDs) != 2 || sum.vehicleIDs[0] != 3 || sum.vehicleIDs[1] != 4 {
+		t.Fatalf("expected owned vehicle IDs [3 4], got %v", sum.vehicleIDs)
+	}
+	if sum.fireStance != sim.ReturnFire || sum.fireMixed {
+		t.Fatalf("expected uniform ReturnFire, got (%v, mixed=%v)", sum.fireStance, sum.fireMixed)
+	}
+	if sum.moveStance != sim.MoveHoldPosition || sum.moveMixed {
+		t.Fatalf("expected uniform MoveHoldPosition, got (%v, mixed=%v)", sum.moveStance, sum.moveMixed)
+	}
+
+	// Mixed stances across owned vehicles
+	selected[3].FireStance = sim.HoldFire
+	selected[3].MoveStance = sim.MoveAggressive
+	mixedSum := summarizeSelectionStances(selected, 0)
+	if mixedSum.fireStance != sim.ReturnFire || !mixedSum.fireMixed {
+		t.Fatalf("expected ReturnFire with fireMixed=true, got (%v, mixed=%v)", mixedSum.fireStance, mixedSum.fireMixed)
+	}
+	if mixedSum.moveStance != sim.MoveHoldPosition || !mixedSum.moveMixed {
+		t.Fatalf("expected MoveHoldPosition with moveMixed=true, got (%v, mixed=%v)", mixedSum.moveStance, mixedSum.moveMixed)
+	}
+
+	// Sandbox mode (playerTeam < 0) includes vehicles from both teams
+	sandboxSum := summarizeSelectionStances(selected, -1)
+	if len(sandboxSum.vehicleIDs) != 3 || sandboxSum.vehicleIDs[0] != 2 {
+		t.Fatalf("expected 3 vehicles in sandbox mode, got %v", sandboxSum.vehicleIDs)
 	}
 }

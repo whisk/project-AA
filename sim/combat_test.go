@@ -1100,3 +1100,358 @@ func TestRosterAllCombatUnitsBrawlAndBallisticsSceneDeterminism(t *testing.T) {
 		t.Fatalf("ballistics scene determinism mismatch: %s != %s", bh1, bh2)
 	}
 }
+
+// TestSmartUnitsOverkillSpreadFrontPivotStancesAndLOFSidestep verifies the Phase 2 smart-unit
+// mechanics: overkill-avoidance target spread, defensive front-facing hull pivot (with Hold Position
+// strictly locked), Fire stances (HoldFire / ReturnFire), and lateral LOF sidestepping around cover.
+func TestSmartUnitsOverkillSpreadFrontPivotStancesAndLOFSidestep(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	ter := newTestTerrain(256, 160, gd, nil)
+
+	// 1. Overkill avoidance: 5 Blue Battle Tanks vs 3 soft Red Scout Buggies (each one-shottable by
+	//    78-dmg Battle Tank cannon) must spread their opening volley across >= 2 distinct buggies
+	//    instead of all 5 shells overkilling the single nearest buggy!
+	w1 := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 701, PhysFactory: box2d.New})
+	defer w1.Destroy()
+	for i := 0; i < 5; i++ {
+		w1.SpawnUnit("medium_tank", 0, vec.V2(64, 52+float64(i)*12), 0, false)
+	}
+	var buggies [3]uint32
+	for i := 0; i < 3; i++ {
+		buggies[i] = w1.SpawnUnit("scout_buggy", 1, vec.V2(120, 62+float64(i)*14), math.Pi, false)
+		w1.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{buggies[i]}})
+		w1.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{buggies[i]}, Value: float64(sim.HoldFire)})
+	}
+	// Run 35 ticks (~1.15s): long enough for opening volley to fire and land, shorter than 2.4s reload!
+	for tick := 0; tick < 35; tick++ {
+		w1.Step()
+	}
+	damagedOrDead := 0
+	for _, bid := range buggies {
+		foundAliveFull := false
+		for _, u := range w1.Units() {
+			if u.ID == bid && u.Kind.IsAlive() && u.HP >= u.MaxHP-0.5 {
+				foundAliveFull = true
+			}
+		}
+		if !foundAliveFull {
+			damagedOrDead++
+		}
+	}
+	if damagedOrDead < 2 {
+		t.Fatalf("expected overkill avoidance to spread opening volley across >= 2 buggies, only %d/3 hit", damagedOrDead)
+	}
+
+	// 2. Defensive front-facing hull pivot vs Hold Position locked facing (per user rule):
+	//    Both Blue Battle Tanks start facing North (-Pi/2) while attacked from the East (+X).
+	w2 := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 702, PhysFactory: box2d.New})
+	defer w2.Destroy()
+	defTank := w2.SpawnUnit("medium_tank", 0, vec.V2(70, 52), -math.Pi*0.5, false)
+	holdTank := w2.SpawnUnit("medium_tank", 0, vec.V2(70, 108), -math.Pi*0.5, false)
+	w2.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 0, UnitIDs: []uint32{holdTank}})
+	redEast1 := w2.SpawnUnit("medium_tank", 1, vec.V2(126, 52), math.Pi, false)
+	redEast2 := w2.SpawnUnit("medium_tank", 1, vec.V2(126, 108), math.Pi, false)
+	w2.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{redEast1, redEast2}})
+	for tick := 0; tick < 45; tick++ {
+		w2.Step()
+	}
+	var defAng, holdAng float64
+	for _, u := range w2.Units() {
+		if u.ID == defTank {
+			defAng = u.Angle
+		}
+		if u.ID == holdTank {
+			holdAng = u.Angle
+		}
+	}
+	if math.Abs(defAng) > 0.35 {
+		t.Fatalf("expected Defensive tank to pivot hull front toward East threat (angle ~0), got %.2f rad", defAng)
+	}
+	if math.Abs(holdAng-(-math.Pi*0.5)) > 0.12 {
+		t.Fatalf("expected Hold Position tank to keep locked North facing (-1.57), got %.2f rad", holdAng)
+	}
+
+	// 3. Fire Stances: HoldFire never shoots automatically; ReturnFire holds fire until hit, then fires back!
+	w3 := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 703, PhysFactory: box2d.New})
+	defer w3.Destroy()
+	hfBlue := w3.SpawnUnit("light_tank", 0, vec.V2(70, 52), 0, false)
+	rfBlue := w3.SpawnUnit("light_tank", 0, vec.V2(70, 108), 0, false)
+	w3.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 0, UnitIDs: []uint32{hfBlue}, Value: float64(sim.HoldFire)})
+	w3.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 0, UnitIDs: []uint32{rfBlue}, Value: float64(sim.ReturnFire)})
+	w3.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 0, UnitIDs: []uint32{hfBlue, rfBlue}})
+	// Passive enemies first (HoldFire) -> neither Blue tank should fire!
+	rPassive1 := w3.SpawnUnit("light_tank", 1, vec.V2(115, 52), math.Pi, false)
+	rPassive2 := w3.SpawnUnit("light_tank", 1, vec.V2(115, 108), math.Pi, false)
+	w3.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{rPassive1, rPassive2}})
+	w3.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{rPassive1, rPassive2}, Value: float64(sim.HoldFire)})
+	for tick := 0; tick < 45; tick++ {
+		w3.Step()
+		for _, sh := range w3.RecentShots() {
+			if sh.ShooterID == hfBlue || sh.ShooterID == rfBlue {
+				t.Fatalf("expected HoldFire/unprovoked ReturnFire tank not to fire, shooter=%d at tick %d", sh.ShooterID, tick)
+			}
+		}
+	}
+	// Now let both Red tanks open fire -> hfBlue MUST still hold fire, while rfBlue MUST return fire!
+	w3.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{rPassive1, rPassive2}, Value: float64(sim.FireAtWill)})
+	rfFiredBack := false
+	for tick := 0; tick < 90; tick++ {
+		w3.Step()
+		for _, sh := range w3.RecentShots() {
+			if sh.ShooterID == hfBlue {
+				t.Fatalf("HoldFire tank fired even under attack at tick %d", tick)
+			}
+			if sh.ShooterID == rfBlue {
+				rfFiredBack = true
+			}
+		}
+	}
+	if !rfFiredBack {
+		t.Fatalf("expected ReturnFire tank to fire back after taking enemy hit")
+	}
+
+	// 4. LOF sidestep around a tall narrow rock pillar: Blue Light Tank blocked by a tall ridge pillar
+	//    between it and a stationary Red Light Tank should sidestep laterally within its leash and open fire!
+	terLOF := newTestTerrain(256, 160, gd, func(x, y float64) float64 {
+		dx := x - 96.0
+		dy := y - 80.0
+		if dx*dx+dy*dy <= 36.0 { // 6u-radius tall rock spire right between (74,80) and (118,80)
+			return 16.0
+		}
+		return 4.0
+	})
+	w4 := sim.NewWorld(terLOF, gd, sim.WorldConfig{Seed: 704, PhysFactory: box2d.New})
+	defer w4.Destroy()
+	bSidestep := w4.SpawnUnit("light_tank", 0, vec.V2(74, 80), 0, false)
+	rBehind := w4.SpawnUnit("light_tank", 1, vec.V2(118, 80), math.Pi, false)
+	w4.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{rBehind}})
+	w4.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{rBehind}, Value: float64(sim.HoldFire)})
+	sidestepShot := false
+	for tick := 0; tick < 150; tick++ {
+		w4.Step()
+		for _, sh := range w4.RecentShots() {
+			if sh.ShooterID == bSidestep {
+				sidestepShot = true
+				break
+			}
+		}
+		if sidestepShot {
+			break
+		}
+	}
+	if !sidestepShot {
+		t.Fatalf("expected LOF-blocked tank to sidestep around blocking building within leash and fire")
+	}
+}
+
+// TestSmartUnitsLeashHighGroundOverridePersistentHoldAndDeterminism covers the remaining edge cases
+// of Phase 2 smart units: Defensive 18u leash + return-to-post vs Aggressive pursuit, high-ground
+// preference in LOF sidesteps, manual CmdAttack overriding HoldFire, persistent MoveHoldPosition
+// across CmdMove, and bit-exact StateHash determinism under mixed stances.
+func TestSmartUnitsLeashHighGroundOverridePersistentHoldAndDeterminism(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	flatTer := newTestTerrain(256, 160, gd, nil)
+
+	// 1. MoveDefensive 18u leash + return-to-post vs MoveAggressive free pursuit.
+	//    Light tank range is 70u; place enemy at +82u (within 70+16 search window for Defensive,
+	//    and +105u for Aggressive) so Defensive steps forward within its 18u leash, kills the
+	//    enemy, and returns to guardPos, while Aggressive chases well past 18u.
+	w1 := sim.NewWorld(flatTer, gd, sim.WorldConfig{Seed: 711, PhysFactory: box2d.New})
+	defer w1.Destroy()
+	defStart := vec.V2(50, 48)
+	aggStart := vec.V2(50, 112)
+	defID := w1.SpawnUnit("light_tank", 0, defStart, 0, false)
+	aggID := w1.SpawnUnit("light_tank", 0, aggStart, 0, false)
+	w1.Enqueue(sim.Command{Kind: sim.CmdSetMoveStance, Player: 0, UnitIDs: []uint32{aggID}, Value: float64(sim.MoveAggressive)})
+	// Stationary HoldFire enemy scout buggies: Defensive enemy at +80u (needs ~12u step),
+	// Aggressive enemy at +110u (needs ~40u chase, far beyond 18u leash!).
+	eDef := w1.SpawnUnit("scout_buggy", 1, vec.V2(130, 48), math.Pi, false)
+	eAgg := w1.SpawnUnit("scout_buggy", 1, vec.V2(160, 112), math.Pi, false)
+	w1.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{eDef, eAgg}})
+	w1.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{eDef, eAgg}, Value: float64(sim.HoldFire)})
+
+	maxDefDrift := 0.0
+	maxAggDrift := 0.0
+	for tick := 0; tick < 360; tick++ {
+		w1.Step()
+		for _, u := range w1.Units() {
+			if u.ID == defID {
+				if d := u.Pos.Dist(defStart); d > maxDefDrift {
+					maxDefDrift = d
+				}
+			} else if u.ID == aggID {
+				if d := u.Pos.Dist(aggStart); d > maxAggDrift {
+					maxAggDrift = d
+				}
+			}
+		}
+	}
+	if maxDefDrift < 4.0 || maxDefDrift > 20.5 {
+		t.Fatalf("expected Defensive tank to step out within ~18u leash, maxDrift=%.1f", maxDefDrift)
+	}
+	if maxAggDrift < 28.0 {
+		t.Fatalf("expected Aggressive tank to pursue past 18u leash (>=28u), maxDrift=%.1f", maxAggDrift)
+	}
+	// After enemy is dead and >4s out of combat, Defensive tank should return near defStart
+	var defFinal vec.Vec2
+	for _, u := range w1.Units() {
+		if u.ID == defID {
+			defFinal = u.Pos
+		}
+	}
+	if defFinal.Dist(defStart) > 6.5 {
+		t.Fatalf("expected Defensive tank to return to guard post %v once clear, ended at %v (dist=%.1f)",
+			defStart, defFinal, defFinal.Dist(defStart))
+	}
+
+	// 2. High-ground preference in LOF sidestep: symmetric tall pillar at (96,80), gentle hill (+4u)
+	//    on the North side (y=68) vs flat ground on the South side (y=92). Tank should choose North!
+	terHG := newTestTerrain(256, 160, gd, func(x, y float64) float64 {
+		dx := x - 96.0
+		dy := y - 80.0
+		if dx*dx+dy*dy <= 36.0 {
+			return 16.0
+		}
+		// Gentle traversable hill (max slope ~0.22 <= GentleMaxSlope) centered north at (74, 65)
+		hx := (x - 74.0) / 22.0
+		hy := (y - 65.0) / 18.0
+		if r2 := hx*hx + hy*hy; r2 < 1.0 {
+			u := 1.0 - r2
+			return 4.0 + 2.8*u*u
+		}
+		return 4.0
+	})
+	w2 := sim.NewWorld(terHG, gd, sim.WorldConfig{Seed: 712, PhysFactory: box2d.New})
+	defer w2.Destroy()
+	bHG := w2.SpawnUnit("light_tank", 0, vec.V2(74, 80), 0, false)
+	rHG := w2.SpawnUnit("light_tank", 1, vec.V2(118, 80), math.Pi, false)
+	w2.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{rHG}})
+	w2.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{rHG}, Value: float64(sim.HoldFire)})
+	hgFired := false
+	var hgPos vec.Vec2
+	for tick := 0; tick < 140; tick++ {
+		w2.Step()
+		for _, sh := range w2.RecentShots() {
+			if sh.ShooterID == bHG {
+				hgFired = true
+			}
+		}
+		if hgFired {
+			for _, u := range w2.Units() {
+				if u.ID == bHG {
+					hgPos = u.Pos
+				}
+			}
+			break
+		}
+	}
+	if !hgFired {
+		t.Fatalf("expected tank to sidestep onto high ground and fire")
+	}
+	if hgPos.Y >= 78.0 {
+		t.Fatalf("expected LOF sidestep to prefer North high ground (y<78), moved to %v", hgPos)
+	}
+
+	// 3. Explicit CmdAttack overrides HoldFire stance.
+	w3 := sim.NewWorld(flatTer, gd, sim.WorldConfig{Seed: 713, PhysFactory: box2d.New})
+	defer w3.Destroy()
+	bHF := w3.SpawnUnit("light_tank", 0, vec.V2(70, 80), 0, false)
+	rTgt := w3.SpawnUnit("medium_tank", 1, vec.V2(115, 80), math.Pi, false)
+	w3.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 0, UnitIDs: []uint32{bHF}, Value: float64(sim.HoldFire)})
+	w3.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{rTgt}})
+	w3.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{rTgt}, Value: float64(sim.HoldFire)})
+	// Confirm silent for 30 ticks, then issue explicit CmdAttack -> must fire!
+	for tick := 0; tick < 30; tick++ {
+		w3.Step()
+		for _, sh := range w3.RecentShots() {
+			if sh.ShooterID == bHF {
+				t.Fatalf("HoldFire tank fired before explicit CmdAttack at tick %d", tick)
+			}
+		}
+	}
+	w3.Enqueue(sim.Command{Kind: sim.CmdAttack, Player: 0, UnitIDs: []uint32{bHF}, TargetUnitID: rTgt, Target: vec.V2(115, 80)})
+	manualFired := false
+	for tick := 0; tick < 60; tick++ {
+		w3.Step()
+		for _, sh := range w3.RecentShots() {
+			if sh.ShooterID == bHF {
+				manualFired = true
+				break
+			}
+		}
+		if manualFired {
+			break
+		}
+	}
+	if !manualFired {
+		t.Fatalf("expected explicit CmdAttack to override HoldFire stance and fire")
+	}
+
+	// 4. Persistent MoveHoldPosition after CmdMove: tank drives to ordered destination facing North,
+	//    then locks its position & facing upon arrival even when shot from the East.
+	w4 := sim.NewWorld(flatTer, gd, sim.WorldConfig{Seed: 714, PhysFactory: box2d.New})
+	defer w4.Destroy()
+	bHold := w4.SpawnUnit("medium_tank", 0, vec.V2(70, 100), -math.Pi*0.5, false)
+	w4.Enqueue(sim.Command{Kind: sim.CmdSetMoveStance, Player: 0, UnitIDs: []uint32{bHold}, Value: float64(sim.MoveHoldPosition)})
+	moveDest := vec.V2(70, 72)
+	w4.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{bHold}, Target: moveDest})
+	for tick := 0; tick < 120; tick++ {
+		w4.Step()
+	}
+	var arrivedPos vec.Vec2
+	var arrivedAng float64
+	var arrivedMoveStance sim.MoveStance
+	for _, u := range w4.Units() {
+		if u.ID == bHold {
+			arrivedPos = u.Pos
+			arrivedAng = u.Angle
+			arrivedMoveStance = u.MoveStance
+		}
+	}
+	if arrivedPos.Dist(moveDest) > 4.0 || arrivedMoveStance != sim.MoveHoldPosition {
+		t.Fatalf("expected Hold-stance tank to move to %v and keep MoveHoldPosition, got pos=%v stance=%v",
+			moveDest, arrivedPos, arrivedMoveStance)
+	}
+	// Spawn East enemy firing at bHold -> persistent Hold stance must keep locked facing!
+	rFlank := w4.SpawnUnit("light_tank", 1, vec.V2(124, 72), math.Pi, false)
+	w4.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{rFlank}})
+	for tick := 0; tick < 45; tick++ {
+		w4.Step()
+	}
+	for _, u := range w4.Units() {
+		if u.ID == bHold {
+			angDelta := math.Abs(u.Angle - arrivedAng)
+			if angDelta > 0.15 {
+				t.Fatalf("expected persistent MoveHoldPosition tank to stay locked at %.2f rad after arrival, rotated to %.2f",
+					arrivedAng, u.Angle)
+			}
+		}
+	}
+
+	// 5. Determinism under mixed stances + overkill spread + hull pivoting + LOF sidestep.
+	runMixed := func() string {
+		w := sim.NewWorld(terHG, gd, sim.WorldConfig{Seed: 715, PhysFactory: box2d.New})
+		defer w.Destroy()
+		w.SpawnUnit("medium_tank", 0, vec.V2(74, 80), -math.Pi*0.5, false)
+		b2 := w.SpawnUnit("light_tank", 0, vec.V2(68, 56), -math.Pi*0.5, false)
+		b3 := w.SpawnUnit("medium_tank", 0, vec.V2(68, 104), -math.Pi*0.5, false)
+		w.Enqueue(sim.Command{Kind: sim.CmdSetMoveStance, Player: 0, UnitIDs: []uint32{b2}, Value: float64(sim.MoveAggressive)})
+		w.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 0, UnitIDs: []uint32{b3}, Value: float64(sim.ReturnFire)})
+		w.SpawnUnit("scout_buggy", 1, vec.V2(118, 60), math.Pi, false)
+		w.SpawnUnit("scout_buggy", 1, vec.V2(118, 80), math.Pi, false)
+		w.SpawnUnit("light_tank", 1, vec.V2(118, 102), math.Pi, false)
+		for tick := 0; tick < 150; tick++ {
+			w.Step()
+		}
+		return w.StateHash()
+	}
+	if h1, h2 := runMixed(), runMixed(); h1 != h2 {
+		t.Fatalf("mixed smart-unit stance determinism mismatch: %s != %s", h1, h2)
+	}
+}

@@ -118,13 +118,49 @@ func (w *World) issueOrderCommand(cmd Command) {
 	case CmdStop:
 		for _, u := range targets {
 			w.clearUnitOrder(u)
+			u.guardPos = u.Pos
+			u.hasGuardPos = true
 		}
 		return
 
 	case CmdHoldPosition:
 		for _, u := range targets {
 			w.clearUnitOrder(u)
+			u.moveStance = MoveHoldPosition
+			u.guardPos = u.Pos
+			u.hasGuardPos = true
 			u.order = Order{Kind: OrderHoldPosition, Target: u.Pos}
+		}
+		return
+
+	case CmdSetFireStance:
+		st := FireStance(int(math.Round(cmd.Value)))
+		if st > HoldFire {
+			st = FireAtWill
+		}
+		for _, u := range targets {
+			u.fireStance = st
+			if st == HoldFire {
+				u.targetID = 0
+			}
+		}
+		return
+
+	case CmdSetMoveStance:
+		st := MoveStance(int(math.Round(cmd.Value)))
+		if st > MoveAggressive {
+			st = MoveDefensive
+		}
+		for _, u := range targets {
+			u.moveStance = st
+			u.guardPos = u.Pos
+			u.hasGuardPos = true
+			if st == MoveHoldPosition && u.order.Kind == OrderNone {
+				u.order = Order{Kind: OrderHoldPosition, Target: u.Pos}
+				w.phys.ClearDrive(u.BodyID)
+			} else if st != MoveHoldPosition && u.order.Kind == OrderHoldPosition {
+				u.order = Order{}
+			}
 		}
 		return
 
@@ -404,6 +440,8 @@ func (w *World) startUnitOrder(u *Unit, ord Order, dest vec.Vec2, inFormation bo
 	u.waitTicks = 0
 	u.unwedgeTicks = 0
 	u.hasUnwedgeBypass = false
+	u.hasLOFGoal = false
+	u.idleDriveActive = false
 	u.repathCooldown = 0
 	u.progressPos = u.Pos
 	u.lastPathTick = w.tick
@@ -440,6 +478,8 @@ func (w *World) clearUnitOrder(u *Unit) {
 	u.waitTicks = 0
 	u.unwedgeTicks = 0
 	u.hasUnwedgeBypass = false
+	u.hasLOFGoal = false
+	u.idleDriveActive = false
 	if w.pathfinder != nil {
 		w.pathfinder.Cancel(u.ID)
 	}
@@ -550,12 +590,13 @@ func (w *World) steerUnit(u *Unit) {
 	if u.repathCooldown > 0 {
 		u.repathCooldown--
 	}
+	if u.lofProbeCD > 0 {
+		u.lofProbeCD--
+	}
 
 	switch u.order.Kind {
 	case OrderNone:
-		if wDef, _, armed := w.unitWeaponDef(u); armed && wDef.MinRange > 0 {
-			w.retreatFromCloseEnemy(u, wDef.MinRange)
-		}
+		w.stepIdleStance(u)
 		return
 
 	case OrderHoldPosition:
@@ -581,8 +622,16 @@ func (w *World) steerUnit(u *Unit) {
 		}
 		if distToTarget <= standoff && w.hasClearLineOfFireToUnit(u, tu) {
 			u.waypoints = u.waypoints[:0]
-			w.phys.ClearDrive(u.BodyID)
+			w.pivotFrontTowardThreat(u, tu.Pos, true)
 			return
+		}
+		// If already within firing range but occluded by a hill, rock, or wreck, prefer a smart
+		// lateral / high-ground sidestep with clear LOF instead of blindly driving into the blocker.
+		if distToTarget <= standoff && !u.pathPending && u.lofProbeCD == 0 && len(u.waypoints) == 0 {
+			if lofPt, okLOF := w.findClearLOFPosition(u, tu, u.Pos, 16.0); okLOF {
+				u.repathCooldown = 30
+				w.repathUnit(u, lofPt, true)
+			}
 		}
 		if !u.pathPending && u.repathCooldown == 0 {
 			needRepath := len(u.waypoints) == 0 || u.waypoints[len(u.waypoints)-1].Dist(tu.Pos) > 8.0
@@ -600,7 +649,7 @@ func (w *World) steerUnit(u *Unit) {
 			dist := u.Pos.Dist(u.order.Target)
 			if dist <= standoff && dist >= wDef.MinRange {
 				u.waypoints = u.waypoints[:0]
-				w.phys.ClearDrive(u.BodyID)
+				w.pivotFrontTowardThreat(u, u.order.Target, true)
 				return
 			}
 		} else {
@@ -624,7 +673,7 @@ func (w *World) steerUnit(u *Unit) {
 				wDef, _, _ := w.unitWeaponDef(u)
 				dist := u.Pos.Dist(tu.Pos)
 				if effR > 0 && dist <= effR*0.85 && dist >= wDef.MinRange && w.hasClearLineOfFireToUnit(u, tu) {
-					w.phys.ClearDrive(u.BodyID)
+					w.pivotFrontTowardThreat(u, tu.Pos, true)
 					return
 				}
 			}
@@ -724,8 +773,13 @@ func (w *World) steerUnit(u *Unit) {
 	}
 	if isFinal && dist <= stopR {
 		if onUnownedFlag {
-			// Hold cleanly inside the flag ring until capture finishes (3s), then resume Shift-queue.
-			w.phys.ClearDrive(u.BodyID)
+			// Hold cleanly inside the flag ring until capture finishes (3s), turning front armor
+			// toward any active threat while waiting (unless locked in Hold Position stance).
+			if tp, ok := w.activeThreatPosForUnit(u); ok {
+				w.pivotFrontTowardThreat(u, tp, true)
+			} else {
+				w.phys.ClearDrive(u.BodyID)
+			}
 			u.stuckTicks = 0
 			u.progressPos = u.Pos
 			return
@@ -945,6 +999,8 @@ func (w *World) advanceOrClearOrder(u *Unit) {
 			u.order = next
 			u.waypoints = u.waypoints[:0]
 			u.pathPending = false
+			u.guardPos = u.Pos
+			u.hasGuardPos = true
 			w.phys.ClearDrive(u.BodyID)
 			return
 		}
@@ -952,6 +1008,295 @@ func (w *World) advanceOrClearOrder(u *Unit) {
 		return
 	}
 	w.clearUnitOrder(u)
+	u.guardPos = u.Pos
+	u.hasGuardPos = true
+	if u.moveStance == MoveHoldPosition {
+		u.order = Order{Kind: OrderHoldPosition, Target: u.Pos}
+	}
+}
+
+// activeThreatPosForUnit returns the highest-priority threat position for defensive hull pivoting:
+// active combat target first, then recent attacker within the last 6 seconds.
+func (w *World) activeThreatPosForUnit(u *Unit) (vec.Vec2, bool) {
+	if u.targetID != 0 {
+		if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team != u.Team {
+			return tu.Pos, true
+		}
+	}
+	if u.order.Kind == OrderAttackUnit && u.order.TargetUnitID != 0 {
+		if tu, ok := w.units[u.order.TargetUnitID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team != u.Team {
+			return tu.Pos, true
+		}
+	}
+	if w.tick-u.lastAttackedTick <= 180 {
+		if u.lastAttackerID != 0 {
+			if at, ok := w.units[u.lastAttackerID]; ok && at.Kind.IsAlive() && at.HP > 0 && at.Team != u.Team {
+				return at.Pos, true
+			}
+		}
+		if u.lastAttackerPos.X != 0 || u.lastAttackerPos.Y != 0 {
+			return u.lastAttackerPos, true
+		}
+	}
+	return vec.Vec2{}, false
+}
+
+// pivotFrontTowardThreat turns u's hull in place (zero forward speed) so its frontal armor faces
+// threatPos. Strictly skipped when u is in Hold Position stance/order, airborne, sinking, or an
+// artillery unit currently aiming/firing (fireWhenStopped).
+func (w *World) pivotFrontTowardThreat(u *Unit, threatPos vec.Vec2, hasActiveTarget bool) {
+	if u.moveStance == MoveHoldPosition || u.order.Kind == OrderHoldPosition || u.Airborne || u.Sinking {
+		w.phys.ClearDrive(u.BodyID)
+		return
+	}
+	uDef := w.gd.Units.Units[u.TypeKey]
+	if uDef.FireWhenStopped && hasActiveTarget {
+		w.phys.ClearDrive(u.BodyID)
+		return
+	}
+	delta := threatPos.Sub(u.Pos)
+	if delta.LenSq() < 1.0 {
+		w.phys.ClearDrive(u.BodyID)
+		return
+	}
+	desiredAngle := delta.Angle()
+	if math.Abs(nav.WrapAngle(desiredAngle-u.Angle)) > 0.12 {
+		w.phys.SetDrive(u.BodyID, 0, desiredAngle)
+		return
+	}
+	w.phys.ClearDrive(u.BodyID)
+}
+
+// findClearLOFPosition probes a deterministic ring of nearby passable cells within maxLeash of
+// anchor (preferring higher ground first, then shorter sidesteps) for a position with unobstructed
+// ballistic line-of-fire to target.
+func (w *World) findClearLOFPosition(u, target *Unit, anchor vec.Vec2, maxLeash float64) (vec.Vec2, bool) {
+	if w.nav == nil || w.ter == nil || u == nil || target == nil {
+		return vec.Vec2{}, false
+	}
+	u.lofProbeCD = 20
+	ci := terrain.ClassIndex(w.unitClass(u))
+	baseAng := target.Pos.Sub(u.Pos).Angle()
+	radii := [3]float64{5.5, 10.5, 15.0}
+	angOffsets := [8]float64{
+		math.Pi * 0.25, -math.Pi * 0.25,
+		math.Pi * 0.50, -math.Pi * 0.50,
+		0, math.Pi * 0.75, -math.Pi * 0.75, math.Pi,
+	}
+
+	bestScore := -1e9
+	var bestPt vec.Vec2
+	found := false
+
+	for _, rad := range radii {
+		for _, off := range angOffsets {
+			dir := vec.FromAngle(baseAng + off)
+			cand := u.Pos.Add(dir.Scale(rad))
+			if maxLeash > 0 && cand.Dist(anchor) > maxLeash {
+				continue
+			}
+			cx, cy := w.nav.WorldToCell(cand)
+			if !w.nav.Passable(ci, cx, cy) {
+				continue
+			}
+			cellPt := w.nav.CellCenter(cx, cy)
+			if maxLeash > 0 && cellPt.Dist(anchor) > maxLeash {
+				continue
+			}
+			if !w.nav.HasLineOfSight(ci, u.Pos, cellPt) {
+				continue
+			}
+			if w.ter.SlopeAt(cellPt.X, cellPt.Y) > w.gd.Physics.MaxSlope*0.85 {
+				continue
+			}
+			// Avoid stacking directly onto another living vehicle
+			occupied := false
+			for i := range w.trafficActors {
+				a := &w.trafficActors[i]
+				if a.ID == u.ID || !a.IsVehicle {
+					continue
+				}
+				minGap := u.Radius + a.Radius + 0.7
+				if cellPt.DistSq(a.Pos) < minGap*minGap {
+					occupied = true
+					break
+				}
+			}
+			if occupied {
+				continue
+			}
+			if !w.hasClearLineOfFireFromPos(u, cellPt, target) {
+				continue
+			}
+			candZ := w.ter.HeightAt(cellPt.X, cellPt.Y)
+			score := (candZ-u.Z)*3.2 - u.Pos.Dist(cellPt)*0.35
+			if score > bestScore {
+				bestScore = score
+				bestPt = cellPt
+				found = true
+			}
+		}
+	}
+	return bestPt, found
+}
+
+// stepIdleStance drives autonomous stance behavior for idle (OrderNone) vehicles:
+//   - MoveHoldPosition: strictly stationary, locked facing.
+//   - MoveDefensive: pivot hull front toward threats; sidestep for blocked LOF or pursue within 18u leash,
+//     then return to guardPos once clear.
+//   - MoveAggressive: pursue threats freely, sidestep for blocked LOF, and pivot hull front toward threats.
+func (w *World) stepIdleStance(u *Unit) {
+	if u.Airborne || u.Sinking || w.disableCombat {
+		return
+	}
+	if u.moveStance == MoveHoldPosition {
+		if u.idleDriveActive {
+			w.phys.ClearDrive(u.BodyID)
+			u.idleDriveActive = false
+		}
+		return
+	}
+	wDef, _, armed := w.unitWeaponDef(u)
+	if armed && wDef.MinRange > 0 {
+		if w.retreatFromCloseEnemy(u, wDef.MinRange) {
+			u.idleDriveActive = true
+			return
+		}
+	}
+
+	// Already engaged with clear LOF -> hold ground and pivot hull front toward target!
+	if u.targetID != 0 {
+		if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team != u.Team {
+			u.hasLOFGoal = false
+			u.idleDriveActive = true
+			w.pivotFrontTowardThreat(u, tu.Pos, true)
+			return
+		}
+	}
+
+	// Continue an in-progress lateral / high-ground LOF sidestep cleanly across probe cooldown ticks.
+	if u.hasLOFGoal {
+		if u.Pos.Dist(u.lofGoal) <= 2.0 {
+			u.hasLOFGoal = false
+		} else {
+			u.idleDriveActive = true
+			w.driveTowardShortGoal(u, u.lofGoal)
+			return
+		}
+	}
+
+	// If idle and armed (not Hold Fire), check for a nearby blocked/just-out-of-range threat within stance leash.
+	if armed && u.fireStance != HoldFire && (u.Team == 0 || u.Team == 1) {
+		const defensiveLeash = 18.0
+		uDef := w.gd.Units.Units[u.TypeKey]
+		anchor := u.Pos
+		if u.hasGuardPos {
+			anchor = u.guardPos
+		}
+		leash := defensiveLeash
+		if u.moveStance == MoveAggressive {
+			leash = 0 // unlimited pursuit
+		}
+
+		// Search for nearest enemy worth repositioning/pursuing
+		searchR := wDef.Range + 16.0
+		if u.moveStance == MoveAggressive {
+			searchR = math.Max(wDef.Range+45.0, uDef.Sight)
+		}
+		// ReturnFire only chases/sidesteps when recently attacked
+		canAct := u.fireStance == FireAtWill || (u.fireStance == ReturnFire && w.tick-u.lastAttackedTick <= 300)
+		if canAct {
+			var bestThreat *Unit
+			bestD2 := searchR * searchR
+			for _, e := range w.aliveTeam[1-u.Team] {
+				if e.ID == u.ID || e.HP <= 0 {
+					continue
+				}
+				d2 := u.Pos.DistSq(e.Pos)
+				if d2 < bestD2 {
+					bestD2 = d2
+					bestThreat = e
+				}
+			}
+			if bestThreat != nil {
+				dist := math.Sqrt(bestD2)
+				effR := w.effectiveWeaponRange(u, bestThreat)
+				// Case A: Enemy is in range (or just outside) but LOF is blocked -> smart high-ground / lateral sidestep!
+				if dist <= effR+8.0 && !w.hasClearLineOfFireToUnit(u, bestThreat) {
+					if u.lofProbeCD == 0 {
+						if lofPt, ok := w.findClearLOFPosition(u, bestThreat, anchor, leash); ok {
+							u.lofGoal = lofPt
+							u.hasLOFGoal = true
+							u.idleDriveActive = true
+							w.driveTowardShortGoal(u, lofPt)
+							return
+						}
+					}
+				}
+				// Case B: Enemy is out of range (within leash for Defensive, or anywhere within searchR for Aggressive)
+				if dist > effR*0.92 {
+					if u.moveStance == MoveAggressive {
+						u.idleDriveActive = true
+						w.driveTowardShortGoal(u, bestThreat.Pos)
+						return
+					}
+					// Defensive leash: advance toward threat up to defensiveLeash from guardPos
+					if u.Pos.Dist(anchor) < defensiveLeash-1.5 {
+						stepDir := bestThreat.Pos.Sub(u.Pos).Norm()
+						goal := u.Pos.Add(stepDir.Scale(math.Min(dist-effR*0.85, defensiveLeash-u.Pos.Dist(anchor))))
+						if goal.Dist(anchor) <= defensiveLeash {
+							u.idleDriveActive = true
+							w.driveTowardShortGoal(u, goal)
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Defensive stance: calmly return to guardPos once out of combat for 4s (only after an autonomous excursion)
+	if u.idleDriveActive && u.moveStance == MoveDefensive && u.hasGuardPos && u.Pos.Dist(u.guardPos) > 5.0 && w.tick-u.lastAttackedTick > 120 {
+		w.driveTowardShortGoal(u, u.guardPos)
+		return
+	}
+
+	// Otherwise hold position and pivot hull front toward any recent attacker!
+	if tp, ok := w.activeThreatPosForUnit(u); ok {
+		u.idleDriveActive = true
+		w.pivotFrontTowardThreat(u, tp, false)
+		return
+	}
+	if u.idleDriveActive {
+		w.phys.ClearDrive(u.BodyID)
+		u.idleDriveActive = false
+	}
+}
+
+func (w *World) driveTowardShortGoal(u *Unit, goal vec.Vec2) {
+	uDef := w.gd.Units.Units[u.TypeKey]
+	ci := terrain.ClassIndex(w.unitClass(u))
+	toG := goal.Sub(u.Pos)
+	dist := toG.Len()
+	if dist < 1.5 {
+		w.phys.ClearDrive(u.BodyID)
+		return
+	}
+	wantDir := toG.Norm()
+	subj := w.navSubject(u, ci, dist < 4.0)
+	wantDir, spdScale := nav.ApplyTrafficPassing(w.ter, w.nav, subj, wantDir, dist, w.trafficActors)
+	heading := nav.GuardCliffHeading(w.ter, w.nav, subj, wantDir.Angle(), w.trafficActors)
+	spd := uDef.Speed * spdScale
+	if dist < 4.5 {
+		spd *= vec.Clamp(dist/4.5, 0.35, 1.0)
+	}
+	angDiff := math.Abs(nav.WrapAngle(heading - u.Angle))
+	if angDiff > 1.1 {
+		spd *= 0.38
+	} else if angDiff > 0.55 {
+		spd *= 0.72
+	}
+	w.phys.SetDrive(u.BodyID, spd, heading)
 }
 
 func (w *World) hasCloseStaticOrBoulder(u *Unit) bool {

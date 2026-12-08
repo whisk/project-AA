@@ -17,6 +17,8 @@ const (
 	CmdAttackGround
 	CmdStop
 	CmdHoldPosition
+	CmdSetFireStance
+	CmdSetMoveStance
 	CmdQueueUnit
 	CmdDequeueUnit
 	CmdSetRally
@@ -27,6 +29,46 @@ const (
 	CmdSandboxBlast
 	CmdSandboxClear
 )
+
+// FireStance controls when an armed unit automatically engages enemies.
+type FireStance uint8
+
+const (
+	FireAtWill FireStance = iota // engage any valid enemy in range (default)
+	ReturnFire                   // only auto-fire after being attacked (or on explicit Attack order)
+	HoldFire                     // never auto-fire (explicit Attack / Attack-Ground still fires)
+)
+
+func (s FireStance) String() string {
+	switch s {
+	case ReturnFire:
+		return "Return Fire"
+	case HoldFire:
+		return "Hold Fire"
+	default:
+		return "Fire at Will"
+	}
+}
+
+// MoveStance controls autonomous movement, pursuing, and defensive front-facing hull pivoting.
+type MoveStance uint8
+
+const (
+	MoveDefensive    MoveStance = iota // chase/reposition within ~18u leash of guard post, pivot to face threats (default)
+	MoveHoldPosition                   // stay strictly put and keep current hull facing (no chasing, no pivoting)
+	MoveAggressive                     // pursue visible enemies freely and pivot to face threats
+)
+
+func (s MoveStance) String() string {
+	switch s {
+	case MoveHoldPosition:
+		return "Hold Position"
+	case MoveAggressive:
+		return "Aggressive"
+	default:
+		return "Defensive"
+	}
+}
 
 // OrderKind describes a living unit's current high-level order.
 type OrderKind uint8
@@ -109,6 +151,8 @@ type UnitSnapshot struct {
 	Order             Order
 	Waypoints         []vec.Vec2 // remaining active path waypoints (for selected-unit order overlay)
 	OrderQueue        []Order    // Shift-queued follow-up orders
+	FireStance        FireStance
+	MoveStance        MoveStance
 	UnderConstruction bool       // true while defence turret is being built (fires only once complete)
 	BuildProgress     float64    // 0..1 construction progress (turret) or active queue item progress (factory)
 	BuildTimeLeftSec  float64    // estimated seconds remaining for active build (accounts for live flow efficiency)

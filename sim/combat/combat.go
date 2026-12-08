@@ -269,9 +269,10 @@ func CheckLineOfFire(
 // Projectile represents an in-flight ballistic shell tracked deterministically in sim.
 type Projectile struct {
 	ID           uint32
-	Kind         string // weapon kind ("ballistic", "artillery", etc.; extensible for future rockets)
+	Kind         string // weapon kind ("ballistic", "bullet", "artillery", etc.; extensible for future rockets)
 	WeaponKey    string
 	ShooterID    uint32
+	TargetID     uint32 // intended target entity ID for overkill-avoidance in-flight damage tracking (0 for ground fire)
 	Team         int
 	StartPos     vec.Vec2
 	Pos          vec.Vec2

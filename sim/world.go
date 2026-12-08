@@ -124,14 +124,26 @@ type Unit struct {
 	rockPushTicks      int
 	rockPushedThisTick bool
 
-	// Combat weapon cooldown, staggered-salvo, targeting, and static bracketing/zeroing-in state
-	reloadTimer     float64
-	salvoLeft       int     // remaining staggered barrels queued in current burst
-	salvoTimer      float64 // seconds until next staggered barrel fires
-	salvoBarrel     int     // next barrel index (0 = left, 1 = right)
-	targetID        uint32
-	targetScanCD    int
-	turretHoldTimer float64 // seconds to hold last aim bearing after losing target before lazily recentering
+	// Combat weapon cooldown, staggered-salvo, targeting, stances, and static bracketing/zeroing-in state
+	fireStance       FireStance
+	moveStance       MoveStance
+	guardPos         vec.Vec2
+	hasGuardPos      bool
+	lofProbeCD       int
+	lofGoal          vec.Vec2
+	hasLOFGoal       bool
+	idleDriveActive  bool // true while autonomous idle stance/pivot owns phys drive (preserves manual SetUnitDrive)
+	reloadTimer      float64
+	salvoLeft        int     // remaining staggered barrels queued in current burst
+	salvoTimer       float64 // seconds until next staggered barrel fires
+	salvoBarrel      int     // next barrel index (0 = left, 1 = right)
+	targetID         uint32
+	targetScanCD     int
+	inFlightDmg      float64 // transient per-tick expected incoming friendly damage for overkill avoidance
+	lastAttackerID   uint32
+	lastAttackerPos  vec.Vec2
+	lastAttackedTick int64
+	turretHoldTimer  float64 // seconds to hold last aim bearing after losing target before lazily recentering
 	zeroTargetID    uint32
 	zeroShooterPos  vec.Vec2
 	zeroTargetPos   vec.Vec2
@@ -402,6 +414,8 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			Order:             u.order,
 			Waypoints:         wps,
 			OrderQueue:        oq,
+			FireStance:        u.fireStance,
+			MoveStance:        u.moveStance,
 			UnderConstruction: u.UnderConstruction,
 			BuildProgress:     buildProg,
 			BuildTimeLeftSec:  buildTimeLeft,
@@ -586,6 +600,9 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		PrevTurretAngle: st.Angle,
 		Scale:               1.0,
 		PrevScale:           1.0,
+		guardPos:            st.Pos,
+		hasGuardPos:         true,
+		lastAttackedTick:    -10000,
 		rolloutProgress:     1.0,
 		prevRolloutProgress: 1.0,
 	}
@@ -1266,7 +1283,7 @@ func (w *World) applyCommands() {
 			w.Explode(cmd.Target, 18.0*scale, 220.0*scale, 0.74, 125.0*scale)
 		case CmdSandboxClear:
 			w.ClearUnits()
-		case CmdMove, CmdAttackMove, CmdAttack, CmdAttackGround, CmdStop, CmdHoldPosition:
+		case CmdMove, CmdAttackMove, CmdAttack, CmdAttackGround, CmdStop, CmdHoldPosition, CmdSetFireStance, CmdSetMoveStance:
 			w.issueOrderCommand(cmd)
 		case CmdQueueUnit, CmdDequeueUnit, CmdSetRally, CmdToggleRepeat, CmdBuildDefence:
 			w.applyStructureCommand(cmd)
@@ -1350,7 +1367,7 @@ func (w *World) StateHash() string {
 		h.Write(buf[:4])
 		h.Write([]byte(u.TypeKey))
 		writeU64(uint64(int64(u.Team)))
-		h.Write([]byte{byte(u.PartKind), byte(u.Parts), u.BreakTier})
+		h.Write([]byte{byte(u.PartKind), byte(u.Parts), u.BreakTier, byte(u.fireStance), byte(u.moveStance)})
 		writeF64(u.HP)
 		writeF64(u.FadeTimer)
 		writeF64(u.Pos.X)

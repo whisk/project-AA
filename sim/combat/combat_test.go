@@ -224,3 +224,51 @@ func TestFacingArmor5050HullAndTurret(t *testing.T) {
 		}
 	}
 }
+
+func TestScoreTargetOverkillFlankAndRolePriority(t *testing.T) {
+	// 1. Overkill avoidance: doomed enemy (IncomingDamage >= HP) must lose sharply to fresh target.
+	doomed := ScoreTarget(TargetScoreInput{
+		EffectiveDamage: 78, TargetHP: 100, TargetMaxHP: 340, IncomingDamage: 120,
+		Dist: 40, MaxRange: 84, ThreatDPS: 30, IsCurrentTarget: true,
+	})
+	fresh := ScoreTarget(TargetScoreInput{
+		EffectiveDamage: 78, TargetHP: 340, TargetMaxHP: 340, IncomingDamage: 0,
+		Dist: 55, MaxRange: 84, ThreatDPS: 30,
+	})
+	if doomed >= fresh*0.25 {
+		t.Fatalf("expected doomed target (%.1f) to score far below fresh target (%.1f)", doomed, fresh)
+	}
+
+	// 2. Exposed flank/rear (higher EffectiveDamage) beats frontal armor on otherwise equal target.
+	frontTank := ScoreTarget(TargetScoreInput{
+		EffectiveDamage: 42 * 0.75, TargetHP: 340, TargetMaxHP: 340, Dist: 45, MaxRange: 70, ThreatDPS: 32,
+	})
+	flankTank := ScoreTarget(TargetScoreInput{
+		EffectiveDamage: 42 * 1.60, TargetHP: 340, TargetMaxHP: 340, Dist: 52, MaxRange: 70, ThreatDPS: 32,
+	})
+	if flankTank <= frontTank {
+		t.Fatalf("expected exposed flank target (%.1f) to outscore frontal target (%.1f)", flankTank, frontTank)
+	}
+
+	// 3. Low-HP finisher beats full-HP twin target.
+	fullHP := ScoreTarget(TargetScoreInput{
+		EffectiveDamage: 42, TargetHP: 150, TargetMaxHP: 150, Dist: 45, MaxRange: 70, ThreatDPS: 23,
+	})
+	lowHP := ScoreTarget(TargetScoreInput{
+		EffectiveDamage: 42, TargetHP: 35, TargetMaxHP: 150, Dist: 50, MaxRange: 70, ThreatDPS: 23,
+	})
+	if lowHP <= fullHP*1.5 {
+		t.Fatalf("expected one-shot low-HP target (%.1f) to strongly outscore full-HP target (%.1f)", lowHP, fullHP)
+	}
+
+	// 4. Buggy MG strongly prefers soft enemy buggy (11 dmg) over armored tank (1.1 dmg).
+	softBuggy := ScoreTarget(TargetScoreInput{
+		EffectiveDamage: 11, TargetHP: 85, TargetMaxHP: 85, Dist: 42, MaxRange: 52, ThreatDPS: 55,
+	})
+	armoredTank := ScoreTarget(TargetScoreInput{
+		EffectiveDamage: 1.1, TargetHP: 620, TargetMaxHP: 620, Dist: 30, MaxRange: 52, ThreatDPS: 38,
+	})
+	if softBuggy <= armoredTank*5.0 {
+		t.Fatalf("expected buggy MG to overwhelmingly prefer soft buggy (%.1f) over armored tank (%.1f)", softBuggy, armoredTank)
+	}
+}

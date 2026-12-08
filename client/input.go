@@ -96,7 +96,7 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 	nx := vec.Clamp(fbX/math.Max(1, fbW), 0, 1)
 	ny := vec.Clamp(fbY/math.Max(1, fbH), 0, 1)
 
-	// 1. Keyboard panning (Arrow keys; A/S/H are dedicated to unit orders)
+	// 1. Keyboard panning (Arrow keys; A/G/S/H/F/J are dedicated to unit orders & stances)
 	focused := rl.IsWindowFocused()
 	var panX, panY float64
 	if focused {

@@ -29,13 +29,13 @@ type AppConfig struct {
 	CamZoom         float64
 
 	// Optional authoritative simulation world (nil = static map viewer).
-	World        *sim.World
-	Sandbox      bool
-	Spectator    bool // true in -ai-vs-ai windowed mode
-	StartPaused  bool // true for human match mode so player can issue opening orders before clock runs
-	SceneName    string
-	ResetWorld   func() (*sim.World, error)
-	OnBeforeStep func(w *sim.World) float64 // runs attached AI players and returns AI step ms
+	World            *sim.World
+	Sandbox          bool
+	Spectator        bool // true in -ai-vs-ai windowed mode
+	StartPaused      bool // true for human match mode so player can issue opening orders before clock runs
+	SceneName        string
+	ResetWorld       func() (*sim.World, error)
+	OnBeforeStep     func(w *sim.World) float64 // runs attached AI players and returns AI step ms
 	OnReset          func()                     // resets attached AI players when match restarts
 	Telemetry        *telemetry.Session         // optional in-memory telemetry & crash/periodic dumper
 	AIDebugProviders []ai.DebugProvider         // optional F1-F4/F7 AI diagnostic overlay providers
@@ -353,9 +353,23 @@ func Run(view sim.View, cfg AppConfig) error {
 				}
 			}
 
-			// Handle RTS selection, control groups, and A/G/S/H/right-click orders (works during active pause too!)
+			// Handle RTS selection, control groups, and A/G/S/H/F/J/right-click orders (works during active pause too!)
 			if !cfg.Spectator {
 				sel.handleInput(world, snapsPre, 1.0, cam, act, hoverPos, hoverOK, cfg.Sandbox, playerTeam, dt, escConsumed, uiBlocked || placementHandled)
+				if !showHelp && sel.count() > 0 && !act.CtrlDown && !act.CmdDown && !act.AltDown {
+					stanceTeam := playerTeam
+					if cfg.Sandbox {
+						stanceTeam = -1
+					}
+					if rl.IsKeyPressed(rl.KeyF) {
+						stances := collectSelectedStances(snapsPre, sel, stanceTeam)
+						enqueueCycleFireStance(world, stanceTeam, stances)
+					}
+					if rl.IsKeyPressed(rl.KeyJ) {
+						stances := collectSelectedStances(snapsPre, sel, stanceTeam)
+						enqueueCycleMoveStance(world, stanceTeam, stances)
+					}
+				}
 			}
 
 			if cfg.Sandbox {
@@ -482,7 +496,11 @@ func Run(view sim.View, cfg AppConfig) error {
 			if cfg.Sandbox || cfg.Spectator {
 				tipTeam = -1
 			}
-			drawUnitHoverAndSelectionTooltip(uiCtx, view, snaps, alpha, hoverPos, hoverOK, cam, sel, topOffset, tipTeam)
+			var dockWorld *sim.World
+			if !cfg.Spectator {
+				dockWorld = world
+			}
+			drawUnitHoverAndSelectionTooltip(uiCtx, dockWorld, view, snaps, alpha, hoverPos, hoverOK, cam, sel, topOffset, tipTeam)
 		}
 
 		if perfMode > 0 {
@@ -714,4 +732,3 @@ func lerpAngle(a, b, t float64) float64 {
 	}
 	return a + diff*t
 }
-

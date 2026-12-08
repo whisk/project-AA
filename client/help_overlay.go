@@ -20,9 +20,9 @@ func drawHelpHintBadge(ctx *ui.Context, showHelp bool) {
 
 func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 	pw := ctx.S(548)
-	ph := ctx.S(412)
+	ph := ctx.S(432)
 	if sandbox {
-		ph = ctx.S(502)
+		ph = ctx.S(522)
 	}
 	panel := ui.R((ctx.ScreenW-pw)*0.5, (ctx.ScreenH-ph)*0.5, pw, ph)
 	ctx.Panel(panel)
@@ -52,6 +52,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 		{"Double-Click Unit", "Select all on-screen units of same type"},
 		{"Right-Click", "Move / Attack enemy / Set factory rally point"},
 		{"A / G / S / H / B", "Attack-Move / Attack-Ground / Stop / Hold / Turret"},
+		{"F / J", "Cycle Fire Stance / Cycle Move Stance"},
 		{".", "Cycle idle factory"},
 		{"Ctrl+0..9 / 0..9", "Assign / recall control group (double-tap centers)"},
 		{"Alt (hold) / Esc", "Show all HP bars / Cancel or clear selection"},

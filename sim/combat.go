@@ -230,6 +230,59 @@ func (w *World) hasClearLineOfFireToUnit(shooter, target *Unit) bool {
 	return clear
 }
 
+// hasClearLineOfFireFromPos checks whether shooter could hit target from hypothetical position fromPos
+// (accounting for terrain height at fromPos, high-ground range bonus, and all rock/building/wreck blockers).
+func (w *World) hasClearLineOfFireFromPos(shooter *Unit, fromPos vec.Vec2, target *Unit) bool {
+	wDef, _, ok := w.unitWeaponDef(shooter)
+	if !ok || target == nil {
+		return false
+	}
+	probe := *shooter
+	probe.Pos = fromPos
+	probe.Z = w.ter.HeightAt(fromPos.X, fromPos.Y)
+	dist := fromPos.Dist(target.Pos)
+	effR := combat.EffectiveRange(wDef, probe.Z, target.Z, w.gd.Weapons)
+	if dist > effR || (wDef.MinRange > 0 && dist < wDef.MinRange) {
+		return false
+	}
+	_, clear := w.solveShotToTarget(&probe, target, wDef)
+	return clear
+}
+
+// expectedShotDamage estimates direct damage shooter's weapon deals to target, accounting for
+// anti-soft/armored multiplier and 50/50 hull+turret directional armor.
+func (w *World) expectedShotDamage(shooter *Unit, wDef data.WeaponDef, target *Unit) float64 {
+	if target == nil || wDef.Damage <= 0 {
+		return 0
+	}
+	dmg := wDef.Damage
+	tDef := w.gd.Units.Units[target.TypeKey]
+	if wDef.ArmoredMult > 0 && !tDef.IsSoftArmor() {
+		dmg *= wDef.ArmoredMult
+	}
+	if target.Kind == EntityVehicle {
+		shotDir := target.Pos.Sub(shooter.Pos)
+		if shotDir.LenSq() > 1e-4 {
+			dmg *= combat.FacingArmorMultiplier(target.Angle, target.TurretAngle, shotDir, w.gd.Weapons.FacingArmor)
+		}
+	}
+	return dmg
+}
+
+// unitThreatDPS estimates how much effective DPS candidate can deal to victim (0 if unarmed).
+func (w *World) unitThreatDPS(candidate, victim *Unit) float64 {
+	wDef, _, armed := w.unitWeaponDef(candidate)
+	if !armed || wDef.ReloadSec <= 0 {
+		return 0
+	}
+	salvo := wDef.Salvo
+	if salvo < 1 {
+		salvo = 1
+	}
+	eff := w.expectedShotDamage(candidate, wDef, victim)
+	return eff * float64(salvo) / wDef.ReloadSec
+}
+
 func (u *Unit) suspensionInstability() float64 {
 	mag := u.SuspZ*u.SuspZ*6.0 + u.SuspPitch*u.SuspPitch*18.0 + u.SuspRoll*u.SuspRoll*18.0
 	if mag <= 0 {
@@ -245,6 +298,7 @@ const zeroGroundSentinel uint32 = ^uint32(0)
 
 func (w *World) spawnProjectile(
 	shooter *Unit,
+	targetID uint32,
 	wKey string,
 	wDef data.WeaponDef,
 	muzzlePos vec.Vec2,
@@ -261,6 +315,7 @@ func (w *World) spawnProjectile(
 		Kind:         wDef.Kind,
 		WeaponKey:    wKey,
 		ShooterID:    shooter.ID,
+		TargetID:     targetID,
 		Team:         shooter.Team,
 		StartPos:     muzzlePos,
 		Pos:          muzzlePos,
@@ -319,12 +374,25 @@ func (w *World) spawnProjectile(
 	return pid
 }
 
-// stepCombat updates weapon cooldowns, turret aiming, Phase 1 nearest-target auto-targeting,
+// stepCombat updates weapon cooldowns, turret aiming, smart target scoring with overkill avoidance,
 // ballistic firing, and 60 Hz substep projectile flight + impact explosions.
 func (w *World) stepCombat(dt float64) {
 	if w.disableCombat {
 		return
 	}
+	// 0. Precompute deterministic per-target in-flight incoming damage for overkill avoidance
+	for _, id := range w.order {
+		w.units[id].inFlightDmg = 0
+	}
+	for _, p := range w.projectiles {
+		if p.TargetID == 0 {
+			continue
+		}
+		if tu, ok := w.units[p.TargetID]; ok && tu.Kind.IsAlive() && tu.Team != p.Team {
+			tu.inFlightDmg += w.effectiveDirectDamage(p, tu)
+		}
+	}
+
 	// 1. Turret aiming, auto-targeting, and firing across all armed living units in stable ID order
 	for _, id := range w.order {
 		u := w.units[id]
@@ -412,54 +480,94 @@ func (w *World) stepCombat(dt float64) {
 			}
 		}
 
-		// Priority 2 (Phase 1 rule): nearest living enemy in effective range with clear LOF
+		// Priority 2: Smart tactical target scoring with overkill avoidance & fire-stance gating
 		if !canShoot && !hasGroundAim {
-			if u.targetID != 0 {
-				if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team >= 0 && tu.Team != u.Team {
-					dist := u.Pos.Dist(tu.Pos)
-					effR := combat.EffectiveRange(wDef, u.Z, tu.Z, w.gd.Weapons)
-					if dist <= effR && dist >= wDef.MinRange {
-						if s, clear := w.solveShotToTarget(u, tu, wDef); clear {
-							target = tu
-							sol = s
-							canShoot = true
+			autoAllowed := u.fireStance == FireAtWill ||
+				(u.fireStance == ReturnFire && w.tick-u.lastAttackedTick <= 300)
+			if !autoAllowed {
+				u.targetID = 0
+			} else {
+				curDoomed := false
+				if u.targetID != 0 {
+					if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team >= 0 && tu.Team != u.Team {
+						dist := u.Pos.Dist(tu.Pos)
+						effR := combat.EffectiveRange(wDef, u.Z, tu.Z, w.gd.Weapons)
+						if dist <= effR && dist >= wDef.MinRange {
+							if s, clear := w.solveShotToTarget(u, tu, wDef); clear {
+								target = tu
+								sol = s
+								canShoot = true
+								if tu.HP-tu.inFlightDmg <= 0.5 {
+									curDoomed = true
+								}
+							}
 						}
 					}
+					if !canShoot {
+						u.targetID = 0
+					}
 				}
-				if !canShoot {
-					u.targetID = 0
-				}
-			}
 
-			if !canShoot && u.targetScanCD == 0 && (u.Team == 0 || u.Team == 1) {
-				u.targetScanCD = 5
-				bestDistSq := 1e18
-				var bestUnit *Unit
-				var bestSol combat.BallisticSolution
-				enemies := w.aliveTeam[1-u.Team]
-				for _, o := range enemies {
-					if o.ID == u.ID || o.HP <= 0 {
-						continue
+				needRescan := !canShoot || u.targetScanCD == 0 || curDoomed
+				if needRescan && (u.Team == 0 || u.Team == 1) {
+					u.targetScanCD = 15 // 0.5 s rescan cadence (preserves zeroing-in stickiness)
+					bestScore := -1.0
+					var bestUnit *Unit
+					var bestSol combat.BallisticSolution
+					enemies := w.aliveTeam[1-u.Team]
+					isArt := wDef.Kind == "artillery"
+					clusterR2 := (wDef.BlastRadius * 1.45) * (wDef.BlastRadius * 1.45)
+
+					for _, o := range enemies {
+						if o.ID == u.ID || o.HP <= 0 {
+							continue
+						}
+						dSq := u.Pos.DistSq(o.Pos)
+						effR := combat.EffectiveRange(wDef, u.Z, o.Z, w.gd.Weapons)
+						if dSq > effR*effR || (wDef.MinRange > 0 && dSq < wDef.MinRange*wDef.MinRange) {
+							continue
+						}
+						effDmg := w.expectedShotDamage(u, wDef, o)
+						if effDmg <= 0 {
+							continue
+						}
+						clump := 0
+						if isArt && clusterR2 > 0 {
+							for _, other := range enemies {
+								if other.ID != o.ID && other.HP > 0 && o.Pos.DistSq(other.Pos) <= clusterR2 {
+									clump++
+								}
+							}
+						}
+						sc := combat.ScoreTarget(combat.TargetScoreInput{
+							EffectiveDamage:    effDmg,
+							TargetHP:           o.HP,
+							TargetMaxHP:        o.MaxHP,
+							IncomingDamage:     o.inFlightDmg,
+							Dist:               math.Sqrt(dSq),
+							MaxRange:           effR,
+							ThreatDPS:          w.unitThreatDPS(o, u),
+							ClusterCount:       clump,
+							IsStructure:        o.Kind == EntityStructure,
+							IsCurrentTarget:    o.ID == u.targetID,
+							ShooterIsArtillery: isArt,
+						})
+						if sc <= bestScore+1e-9 {
+							continue
+						}
+						// Check ballistic solution & LOF only when candidate can beat current best score
+						if s, clear := w.solveShotToTarget(u, o, wDef); clear {
+							bestScore = sc
+							bestUnit = o
+							bestSol = s
+						}
 					}
-					dSq := u.Pos.DistSq(o.Pos)
-					if dSq >= bestDistSq {
-						continue
+					if bestUnit != nil {
+						u.targetID = bestUnit.ID
+						target = bestUnit
+						sol = bestSol
+						canShoot = true
 					}
-					effR := combat.EffectiveRange(wDef, u.Z, o.Z, w.gd.Weapons)
-					if dSq > effR*effR || (wDef.MinRange > 0 && dSq < wDef.MinRange*wDef.MinRange) {
-						continue
-					}
-					if s, clear := w.solveShotToTarget(u, o, wDef); clear {
-						bestDistSq = dSq
-						bestUnit = o
-						bestSol = s
-					}
-				}
-				if bestUnit != nil {
-					u.targetID = bestUnit.ID
-					target = bestUnit
-					sol = bestSol
-					canShoot = true
 				}
 			}
 		} else if target != nil {
@@ -587,6 +695,16 @@ func (w *World) stepCombat(dt float64) {
 			}
 			perp := vec.FromAngle(u.TurretAngle).Perp()
 
+			var shotTargetID uint32
+			if target != nil {
+				shotTargetID = target.ID
+			}
+			recordInFlight := func(shots int) {
+				if target != nil && shots > 0 {
+					target.inFlightDmg += w.expectedShotDamage(u, wDef, target) * float64(shots)
+				}
+			}
+
 			if staggerReady {
 				// Staggered alternating follow-up barrel: fresh independent aim & dispersion
 				bIdx := u.salvoBarrel
@@ -599,7 +717,8 @@ func (w *World) stepCombat(dt float64) {
 					yawNoise*effSpread,
 					pitchNoise*effSpread*elevRatio,
 				)
-				w.spawnProjectile(u, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, bIdx%2, 1.0)
+				w.spawnProjectile(u, shotTargetID, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, bIdx%2, 1.0)
+				recordInFlight(1)
 				u.salvoLeft--
 				u.salvoBarrel = (bIdx + 1) % salvo
 				if u.salvoLeft > 0 {
@@ -619,7 +738,8 @@ func (w *World) stepCombat(dt float64) {
 					yawNoise*effSpread,
 					pitchNoise*effSpread*elevRatio,
 				)
-				w.spawnProjectile(u, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, 0, 1.0)
+				w.spawnProjectile(u, shotTargetID, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, 0, 1.0)
+				recordInFlight(1)
 				u.salvoLeft = salvo - 1
 				u.salvoBarrel = 1 % salvo
 				u.salvoTimer = wDef.SalvoDelaySec
@@ -644,8 +764,9 @@ func (w *World) stepCombat(dt float64) {
 						off := (float64(sIdx) - float64(salvo-1)*0.5) * barrelSpacing
 						spawnPos = muzzlePos.Add(perp.Scale(off))
 					}
-					w.spawnProjectile(u, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, -1, recoilScale)
+					w.spawnProjectile(u, shotTargetID, wKey, wDef, spawnPos, muzzleZ, launchVel, launchVZ, -1, recoilScale)
 				}
+				recordInFlight(salvo)
 				u.reloadTimer = wDef.ReloadSec
 				if zeroID != 0 {
 					u.zeroShots++
@@ -761,6 +882,19 @@ func (w *World) effectiveDirectDamage(p *combat.Projectile, target *Unit) float6
 	return dmg
 }
 
+func (w *World) recordEnemyAttack(victim *Unit, p *combat.Projectile) {
+	if victim == nil || p == nil || !victim.Kind.IsAlive() || p.Team == victim.Team || p.Team < 0 {
+		return
+	}
+	victim.lastAttackedTick = w.tick
+	victim.lastAttackerID = p.ShooterID
+	if sh, ok := w.units[p.ShooterID]; ok && sh.Kind.IsAlive() {
+		victim.lastAttackerPos = sh.Pos
+	} else {
+		victim.lastAttackerPos = p.StartPos
+	}
+}
+
 func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult) {
 	isBullet := p.Kind == "bullet"
 
@@ -771,6 +905,7 @@ func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult
 		if u, ok := w.units[directID]; ok && !u.Indestructible {
 			dmg := w.effectiveDirectDamage(p, u)
 			w.applyStructureOrUnitDamage(u, dmg)
+			w.recordEnemyAttack(u, p)
 			u.lastBlastPos = hit.Pos
 			u.hasBlastPos = true
 			u.lastBreakCause = BreakInternalCookOff
@@ -841,6 +976,7 @@ func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult
 		}
 		if uid != directID && !u.Indestructible {
 			w.applyStructureOrUnitDamage(u, h.Damage)
+			w.recordEnemyAttack(u, p)
 			u.lastBlastPos = hit.Pos
 			u.hasBlastPos = true
 			u.lastBreakCause = BreakExternalBlast
