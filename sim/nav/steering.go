@@ -7,8 +7,8 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-// TrafficActor is a compact, allocation-free snapshot of one vehicle or dynamic pushable boulder
-// participating in local traffic avoidance and bottleneck convoy spacing.
+// TrafficActor is a compact, allocation-free snapshot of one vehicle, dynamic boulder/rock, or
+// blocking wreck participating in local traffic avoidance and bottleneck convoy spacing.
 type TrafficActor struct {
 	ID         uint32
 	Pos        vec.Vec2
@@ -18,6 +18,7 @@ type TrafficActor struct {
 	Mass       float64
 	IsVehicle  bool
 	IsBoulder  bool
+	IsWreck    bool
 	Stationary bool
 	HasNextWP  bool
 }
@@ -68,8 +69,7 @@ func ApplyTrafficPassing(
 		spaceFactor *= 0.35
 	}
 
-	flankSafe := func(side, dist float64) bool {
-		probe := subj.Pos.Add(rightDir.Scale(side * dist))
+	pointSafe := func(probe vec.Vec2) bool {
 		pcx, pcy := grid.WorldToCell(probe)
 		if !grid.Passable(ci, pcx, pcy) {
 			return false
@@ -83,48 +83,83 @@ func ApplyTrafficPassing(
 		return true
 	}
 
+	flankSafe := func(side, dist float64) bool {
+		probe := subj.Pos.Add(rightDir.Scale(side * dist))
+		return pointSafe(probe)
+	}
+
 	chooseFlank := func(lat float64, blockerID uint32) float64 {
-		preferred := 1.0
-		if lat > 0.15 {
+		preferred := 0.0
+		if lat > 0.08 {
 			preferred = -1.0
+		} else if lat < -0.08 {
+			preferred = 1.0
 		}
-		probeDist := subj.Radius + 2.4
+		latDist := subj.Radius + 1.65
+		wideDist := subj.Radius + 2.35
 		scoreSide := func(side float64) (float64, bool) {
-			if !flankSafe(side, probeDist) {
+			probeLat := subj.Pos.Add(rightDir.Scale(side * latDist))
+			probeFwd := subj.Pos.Add(wantDir.Scale(subj.Radius + 1.35)).Add(rightDir.Scale(side * latDist))
+			okLat := pointSafe(probeLat)
+			okFwd := pointSafe(probeFwd)
+			if !okLat && !okFwd {
 				return -1e9, false
 			}
-			probe := subj.Pos.Add(rightDir.Scale(side * probeDist))
+			probe := probeFwd
+			if !okFwd {
+				probe = probeLat
+			}
 			pcx, pcy := grid.WorldToCell(probe)
-			clr := math.Min(12.0, float64(grid.Clearance[ci][pcy*grid.Cols+pcx]))
-			score := clr
-			if side == preferred {
-				score += 1.6
+			pidx := pcy*grid.Cols + pcx
+			clr := math.Min(12.0, float64(grid.Clearance[ci][pidx]))
+			if okLat && okFwd {
+				lcx, lcy := grid.WorldToCell(probeLat)
+				lclr := math.Min(12.0, float64(grid.Clearance[ci][lcy*grid.Cols+lcx]))
+				if lclr < clr {
+					clr = lclr
+				}
+				clr += 1.0 // both lateral and forward-angled pass are clear
+			}
+			if pointSafe(subj.Pos.Add(rightDir.Scale(side * wideDist))) {
+				clr += 0.8
+			}
+			score := clr - float64(grid.WreckCost[pidx])*0.06
+			if preferred != 0 && side == preferred {
+				score += 2.2
 			}
 			for i := range actors {
 				other := &actors[i]
-				if other.ID == subj.ID || other.ID == blockerID || !other.IsVehicle {
+				if other.ID == subj.ID || other.ID == blockerID {
 					continue
 				}
-				minGap := subj.Radius + other.Radius + 1.3
+				if !other.IsVehicle && !other.IsBoulder && !other.IsWreck {
+					continue
+				}
+				minGap := subj.Radius + other.Radius + 1.1
 				if probe.DistSq(other.Pos) < minGap*minGap {
-					score -= 9.0
+					if other.IsBoulder || other.IsWreck {
+						score -= 11.0
+					} else {
+						score -= 9.0
+					}
 					break
 				}
 			}
 			return score, true
 		}
 
-		sPref, okPref := scoreSide(preferred)
-		sAlt, okAlt := scoreSide(-preferred)
-		if !okPref && !okAlt {
+		sRight, okRight := scoreSide(1.0)
+		sLeft, okLeft := scoreSide(-1.0)
+		if !okRight && !okLeft {
 			return 0
 		}
-		if okPref && (!okAlt || sPref >= sAlt) {
-			return preferred
+		if okRight && (!okLeft || sRight >= sLeft) {
+			return 1.0
 		}
-		return -preferred
+		return -1.0
 	}
 
+	maxDeflect := 1.25
 	for i := range actors {
 		o := &actors[i]
 		if o.ID == subj.ID {
@@ -159,12 +194,21 @@ func ApplyTrafficPassing(
 		d := math.Sqrt(dSq)
 		prox := vec.Clamp(1.0-d/lookDist, 0, 1)
 
-		// 0. Loose pushable boulder ahead
-		if o.IsBoulder {
-			if ci <= 1 && ahead > 0 && d < combR*2.8 && math.Abs(lat) <= corridorW {
+		// 0. Loose boulder, medium stone chunk, or blocking wreck ahead:
+		//    - S/M avoid boulders, stone chunks, and wrecks whenever a clear flank exists.
+		//    - L/XL also steer around dead tank wrecks when an open flank exists (if pinched
+		//      in a narrow choke, chooseFlank returns 0 and heavies push through).
+		if o.IsBoulder || o.IsWreck {
+			shouldAvoid := o.IsWreck || ci <= 1
+			if shouldAvoid && ahead > -combR*0.25 && d < combR*2.9 && math.Abs(lat) <= corridorW {
 				side := chooseFlank(lat, o.ID)
 				if side != 0 {
-					strength := (0.60 + 0.85*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
+					strength := (0.65 + 0.95*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
+					if d < combR+0.95 {
+						// Very close / grazing contact: peel briskly away from the obstacle corner
+						strength += 0.45
+						maxDeflect = 1.55
+					}
 					deflect += side * strength
 				}
 			}
@@ -259,51 +303,83 @@ func ApplyTrafficPassing(
 	if math.Abs(deflect) < 0.02 {
 		return wantDir, spdScale
 	}
-	deflect = vec.Clamp(deflect, -1.25, 1.25)
+	deflect = vec.Clamp(deflect, -maxDeflect, maxDeflect)
 	return wantDir.Add(rightDir.Scale(deflect)).Norm(), spdScale
 }
 
 // GuardCliffHeading prevents steering overshoot or passing deflection from aiming a vehicle
-// straight across a cliff brink or into over-depth water.
-func GuardCliffHeading(ter *terrain.Terrain, grid *terrain.NavGrid, subj SubjectState, heading float64) float64 {
+// straight across a cliff brink or into over-depth water, while preferring candidate headings
+// that steer away from close boulders/wrecks rather than blindly swiveling into them.
+func GuardCliffHeading(ter *terrain.Terrain, grid *terrain.NavGrid, subj SubjectState, heading float64, actors []TrafficActor) float64 {
 	if grid == nil || ter == nil {
 		return heading
 	}
 	maxSafeSlope := subj.MaxSlope * 0.90
 	maxSafeDepth := subj.WadeDepth * 0.85
 	probeDist := subj.Radius + 2.0
-	isSafe := func(ang float64) bool {
+	isSafe := func(ang float64) (bool, float64) {
 		dir := vec.FromAngle(ang)
 		p := subj.Pos.Add(dir.Scale(probeDist))
 		if ter.SlopeAt(p.X, p.Y) > maxSafeSlope {
-			return false
+			return false, -1e9
 		}
 		if maxSafeDepth > 0 {
 			if ter.WaterLevel-ter.HeightAt(p.X, p.Y) > maxSafeDepth {
-				return false
+				return false, -1e9
 			}
 			pFar := subj.Pos.Add(dir.Scale(probeDist + 1.8))
 			if ter.WaterLevel-ter.HeightAt(pFar.X, pFar.Y) > subj.WadeDepth*1.15 {
-				return false
+				return false, -1e9
 			}
 		}
 		cx, cy := grid.WorldToCell(p)
-		return grid.Passable(subj.ClassIdx, cx, cy)
+		if !grid.Passable(subj.ClassIdx, cx, cy) {
+			return false, -1e9
+		}
+		idx := cy*grid.Cols + cx
+		score := math.Min(12.0, float64(grid.Clearance[subj.ClassIdx][idx])) - float64(grid.WreckCost[idx])*0.08
+		if subj.ClassIdx <= 1 {
+			pNear := subj.Pos.Add(dir.Scale(subj.Radius + 1.25))
+			for i := range actors {
+				o := &actors[i]
+				if o.ID == subj.ID || (!o.IsBoulder && !o.IsWreck) {
+					continue
+				}
+				minGap := subj.Radius + o.Radius + 0.55
+				if pNear.DistSq(o.Pos) < minGap*minGap || p.DistSq(o.Pos) < (subj.Radius+o.Radius+0.25)*(subj.Radius+o.Radius+0.25) {
+					score -= 18.0
+					break
+				}
+			}
+		}
+		return true, score
 	}
-	if isSafe(heading) {
+	if ok, _ := isSafe(heading); ok {
 		return heading
 	}
-	offsets := [6]float64{0.42, -0.42, 0.85, -0.85, 1.30, -1.30}
-	for _, off := range offsets {
-		if isSafe(heading + off) {
-			return heading + off
+	mags := [3]float64{0.42, 0.85, 1.30}
+	for _, m := range mags {
+		okP, scP := isSafe(heading + m)
+		okN, scN := isSafe(heading - m)
+		if okP && okN {
+			if scN > scP {
+				return heading - m
+			}
+			return heading + m
+		}
+		if okP {
+			return heading + m
+		}
+		if okN {
+			return heading - m
 		}
 	}
 	return heading
 }
 
-// HighestClearanceNeighbor finds a nearby same-level passable cell with maximum clearance and
-// gentle slope so a vehicle wedged on a steep rim or rock edge steps out cleanly.
+// HighestClearanceNeighbor finds a nearby same-level passable cell with maximum clearance,
+// gentle slope, and low dynamic wreck/idle-unit cost so a vehicle wedged on a steep rim or
+// rock/boulder edge steps out cleanly toward open ground.
 func HighestClearanceNeighbor(ter *terrain.Terrain, grid *terrain.NavGrid, ci int, pos vec.Vec2, curZ float64, radiusCells int) (vec.Vec2, bool) {
 	if grid == nil || ter == nil {
 		return vec.Vec2{}, false
@@ -333,7 +409,8 @@ func HighestClearanceNeighbor(ter *terrain.Terrain, grid *terrain.NavGrid, ci in
 			idx := ny*grid.Cols + nx
 			clr := float64(grid.Clearance[ci][idx])
 			sl := float64(grid.CellSlope[idx])
-			score := math.Min(clr, 12.0) - sl*10.0 - pos.Dist(pt)*0.15
+			score := math.Min(clr, 12.0) - sl*10.0 - pos.Dist(pt)*0.15 -
+				float64(grid.WreckCost[idx])*0.18 - float64(grid.IdleUnitCost[idx])*0.12
 			if score > bestScore {
 				bestScore = score
 				bestPt = pt
@@ -372,7 +449,8 @@ func NearestSameLevelPassable(ter *terrain.Terrain, grid *terrain.NavGrid, ci in
 				if dz > 1.6 {
 					continue
 				}
-				score := pos.Dist(pt) + math.Max(0, dz)*2.5
+				idx := ny*grid.Cols + nx
+				score := pos.Dist(pt) + math.Max(0, dz)*2.5 + float64(grid.WreckCost[idx])*0.03
 				if score < bestScore {
 					bestScore = score
 					bestPt = pt

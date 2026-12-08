@@ -362,7 +362,7 @@ func (h *hudState) drawFactoryPopup(
 			qKey := primary.BuildQueue[s]
 			ctx.CenteredLabel(ui.R(sr.X, sr.Y, sr.W, sr.H-ctx.S(6)), queueAbbrev(qKey), 11, ctx.Style.TextPrimary)
 			if s == 0 {
-				ctx.ProgressBar(ui.R(sr.X+2, sr.Y+sr.H-6, sr.W-4, 4), float32(primary.BuildProgress), ctx.Style.Good)
+				ctx.ProgressBar(ui.R(sr.X+2, sr.Y+sr.H-5, sr.W-4, 3), float32(primary.BuildProgress), rl.NewColor(244, 248, 255, 245))
 			}
 			if hover && (ctx.MousePressed || ctx.RightPressed) {
 				world.Enqueue(sim.Command{

@@ -3,10 +3,13 @@ package client
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
+	"strings"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/client/ui"
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim"
 	"github.com/whisk/project-aa/vec"
 )
@@ -123,7 +126,11 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 		rect := unitScreenRect(u, alpha, rlCam, cam, 9.0)
 
 		barW := int32(28)
-		if u.Radius >= 2.5 {
+		if u.IsHQ {
+			barW = int32(math.Round(vec.Clamp(float64(rect.W)*0.84, 48, 180)))
+		} else if u.IsFactory {
+			barW = int32(math.Round(vec.Clamp(float64(rect.W)*0.96, 44, 170)))
+		} else if u.Radius >= 2.5 {
 			barW = 42
 		}
 		barH := int32(4)
@@ -131,49 +138,44 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 		by := int32(rect.Y) - barH - 5
 		nextY := by
 
+		// Primary bar (top): Health — wider (4px), green/yellow/orange over black.
 		if drawHP {
 			frac := float32(vec.Clamp(u.HP/u.MaxHP, 0, 1))
 			col := rl.NewColor(80, 225, 95, 235)
 			if frac < 0.35 {
-				col = rl.NewColor(245, 72, 64, 235)
+				col = rl.NewColor(246, 118, 48, 235)
 			} else if frac < 0.65 {
-				col = rl.NewColor(245, 198, 60, 235)
+				col = rl.NewColor(245, 204, 58, 235)
 			}
-			rl.DrawRectangle(bx-1, by-1, barW+2, barH+2, rl.NewColor(10, 14, 18, 210))
+			rl.DrawRectangle(bx-1, by-1, barW+2, barH+2, rl.NewColor(6, 8, 12, 230))
 			rl.DrawRectangle(bx, by, int32(float32(barW)*frac), barH, col)
 			nextY = by + barH + 2
 		}
 
+		// Secondary bars (below health): Reload / Build / Factory progress — thinner (2px), white over black.
+		drawSecondaryProgress := func(frac float64) {
+			const secH int32 = 2
+			rl.DrawRectangle(bx-1, nextY-1, barW+2, secH+2, rl.NewColor(6, 8, 12, 232))
+			rl.DrawRectangle(bx, nextY, int32(float64(barW)*vec.Clamp(frac, 0, 1)), secH, rl.NewColor(244, 248, 255, 245))
+			nextY += secH + 2
+		}
+
 		if showRecharge {
-			const rechargeH int32 = 3
-			frac := rechargeBarFraction(u.ReloadRemaining, u.ReloadTotal)
-			rl.DrawRectangle(bx-1, nextY-1, barW+2, rechargeH+2, rl.NewColor(10, 14, 18, 220))
-			rl.DrawRectangle(bx, nextY, int32(float32(barW)*frac), rechargeH, rl.NewColor(246, 186, 56, 240))
-			nextY += rechargeH + 2
+			drawSecondaryProgress(float64(rechargeBarFraction(u.ReloadRemaining, u.ReloadTotal)))
 		}
 
 		if u.UnderConstruction {
-			frac := float32(vec.Clamp(u.BuildProgress, 0, 1))
-			rl.DrawRectangle(bx-1, nextY-1, barW+2, 4, rl.NewColor(10, 14, 18, 220))
-			rl.DrawRectangle(bx, nextY, int32(float32(barW)*frac), 2, rl.NewColor(84, 224, 248, 245))
-			nextY += 4
+			drawSecondaryProgress(u.BuildProgress)
 		} else if u.Sinking {
 			frac := float32(vec.Clamp(1.0-u.SinkProgress, 0, 1))
-			rl.DrawRectangle(bx-1, nextY-1, barW+2, 4, rl.NewColor(10, 14, 18, 210))
+			rl.DrawRectangle(bx-1, nextY-1, barW+2, 4, rl.NewColor(6, 8, 12, 225))
 			rl.DrawRectangle(bx, nextY, int32(float32(barW)*frac), 2, rl.NewColor(70, 185, 255, 240))
 			nextY += 4
 		}
 
 		if showBuildTimer {
 			accent := ui.TeamAccent(u.Team)
-			if !drawHP {
-				// Indestructible sector factories have no HP bar: anchor a slim build-progress bar
-				// at the exact same bar height so the countdown pill sits neatly underneath it.
-				pFrac := float32(vec.Clamp(u.BuildProgress, 0, 1))
-				rl.DrawRectangle(bx-1, by-1, barW+2, barH+2, rl.NewColor(10, 14, 18, 215))
-				rl.DrawRectangle(bx, by, int32(float32(barW)*pFrac), barH, accent)
-				nextY = by + barH + 2
-			}
+			drawSecondaryProgress(u.BuildProgress)
 			timerTxt := formatBuildCountdown(u.BuildTimeLeftSec)
 			const timerFontSize int32 = 12
 			sz := ui.MeasureTextBold(timerTxt, timerFontSize)
@@ -218,5 +220,336 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 			ty := float32(gy) + (float32(gh)-sz.Y)*0.5
 			ui.DrawTextBold(groupLbl, tx, ty, grpFontSize, rl.RayWhite)
 		}
+	}
+}
+
+type unitTooltipInfo struct {
+	Title    string
+	Badge    string
+	Line1    string
+	Line2    string
+	TypeKey  string
+	Team     int
+	ShowHP   bool
+	HPFrac   float32
+}
+
+// buildUnitTooltipInfo constructs concise, readable identification & status lines for hovering or
+// selecting a single living unit, turret, HQ, or factory.
+func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int) unitTooltipInfo {
+	if u == nil || gd == nil {
+		return unitTooltipInfo{}
+	}
+	uDef, hasDef := gd.Units.Units[u.TypeKey]
+	title := u.TypeKey
+	if hasDef && uDef.Name != "" {
+		title = uDef.Name
+	}
+
+	badge := "NEUTRAL"
+	if u.Team == 0 {
+		badge = "BLUE"
+	} else if u.Team == 1 {
+		badge = "RED"
+	}
+
+	info := unitTooltipInfo{
+		Title:   title,
+		Badge:   badge,
+		TypeKey: u.TypeKey,
+		Team:    u.Team,
+	}
+
+	// Line 1: HP / construction / speed / production status
+	if u.Indestructible {
+		if u.IsFactory {
+			if len(u.BuildQueue) > 0 && u.BuildTimeLeftSec > 0 {
+				if playerTeam < 0 || u.Team == playerTeam {
+					itemName := u.BuildQueue[0]
+					if idDef, ok := gd.Units.Units[itemName]; ok && idDef.Name != "" {
+						itemName = idDef.Name
+					}
+					info.Line1 = fmt.Sprintf("Building %s (%s)", itemName, formatBuildCountdown(u.BuildTimeLeftSec))
+				} else {
+					info.Line1 = fmt.Sprintf("Producing (%s)", formatBuildCountdown(u.BuildTimeLeftSec))
+				}
+			} else if u.Team < 0 {
+				info.Line1 = "Neutral factory (capture sector to claim)"
+			} else {
+				info.Line1 = "Indestructible  •  Idle"
+			}
+		} else {
+			info.Line1 = "Indestructible"
+		}
+	} else if u.MaxHP > 0 {
+		info.ShowHP = true
+		info.HPFrac = float32(vec.Clamp(u.HP/u.MaxHP, 0, 1))
+		hpTxt := fmt.Sprintf("HP %.0f / %.0f", math.Ceil(u.HP), math.Round(u.MaxHP))
+		if u.UnderConstruction {
+			info.Line1 = fmt.Sprintf("Constructing %d%%  •  %s", int(math.Round(vec.Clamp(u.BuildProgress, 0, 1)*100)), hpTxt)
+		} else if u.IsFactory {
+			if len(u.BuildQueue) > 0 && u.BuildTimeLeftSec > 0 {
+				if playerTeam < 0 || u.Team == playerTeam {
+					itemName := u.BuildQueue[0]
+					if idDef, ok := gd.Units.Units[itemName]; ok && idDef.Name != "" {
+						itemName = idDef.Name
+					}
+					info.Line1 = fmt.Sprintf("%s  •  Building %s (%s)", hpTxt, itemName, formatBuildCountdown(u.BuildTimeLeftSec))
+				} else {
+					info.Line1 = fmt.Sprintf("%s  •  Producing (%s)", hpTxt, formatBuildCountdown(u.BuildTimeLeftSec))
+				}
+			} else {
+				info.Line1 = hpTxt + "  •  Idle"
+			}
+		} else if !uDef.Static && uDef.Speed > 0 {
+			info.Line1 = fmt.Sprintf("%s  •  Speed %.1f", hpTxt, uDef.Speed)
+		} else {
+			info.Line1 = hpTxt
+		}
+	}
+
+	// Line 2: Weapon / role summary
+	if hasDef && uDef.Weapon != "" {
+		if wDef, ok := gd.Weapons.Weapons[uDef.Weapon]; ok {
+			var parts []string
+			switch {
+			case wDef.Kind == "bullet":
+				parts = append(parts, fmt.Sprintf("MG %.0f / %.2fs", wDef.Damage, wDef.ReloadSec))
+				if wDef.ArmoredMult > 0 && wDef.ArmoredMult < 0.5 {
+					parts = append(parts, "anti-soft")
+				}
+			case wDef.Kind == "artillery":
+				parts = append(parts, fmt.Sprintf("Howitzer %.0f / %.1fs", wDef.Damage, wDef.ReloadSec))
+			case wDef.Salvo > 1:
+				parts = append(parts, fmt.Sprintf("Twin %dx%.0f / %.1fs", wDef.Salvo, wDef.Damage, wDef.ReloadSec))
+			default:
+				parts = append(parts, fmt.Sprintf("Cannon %.0f / %.1fs", wDef.Damage, wDef.ReloadSec))
+			}
+			if uDef.FireWhenStopped {
+				parts = append(parts, "fires stopped")
+			}
+			if shouldShowRechargeBar(u) {
+				parts = append(parts, fmt.Sprintf("reloading %.1fs", u.ReloadRemaining))
+			}
+			info.Line2 = strings.Join(parts, "  •  ")
+		}
+	} else if u.IsHQ {
+		info.Line2 = "Command HQ  •  Produces vehicles"
+	} else if u.IsFactory {
+		info.Line2 = "Sector Factory  •  Produces vehicles"
+	}
+	return info
+}
+
+// buildSelectionSummaryLines formats a compact multi-unit breakdown ("2x Scout buggy, 1x Light tank").
+func buildSelectionSummaryLines(selected []*sim.UnitSnapshot, gd *data.GameData) (string, string) {
+	if len(selected) == 0 {
+		return "", ""
+	}
+	counts := make(map[string]int, 6)
+	for _, u := range selected {
+		counts[u.TypeKey]++
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	orderRank := func(k string) int {
+		switch k {
+		case "scout_buggy":
+			return 0
+		case "light_tank":
+			return 1
+		case "medium_tank":
+			return 2
+		case "heavy_tank":
+			return 3
+		case "artillery":
+			return 4
+		case "gun_turret":
+			return 5
+		case "hq":
+			return 6
+		case "factory":
+			return 7
+		default:
+			return 99
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ri, rj := orderRank(keys[i]), orderRank(keys[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return keys[i] < keys[j]
+	})
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		name := k
+		if gd != nil {
+			if uDef, ok := gd.Units.Units[k]; ok && uDef.Name != "" {
+				name = uDef.Name
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%dx %s", counts[k], name))
+	}
+	return fmt.Sprintf("Selected (%d)", len(selected)), strings.Join(parts, ", ")
+}
+
+func drawTooltipCard(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOffset float32) {
+	titleSz := ui.MeasureTextBold(info.Title, 14)
+	badgeSz := ui.MeasureTextBold(info.Badge, 10)
+	l1Sz := ui.MeasureText(info.Line1, 12)
+	l2Sz := ui.MeasureText(info.Line2, 11)
+
+	textW := titleSz.X + badgeSz.X + ctx.S(24)
+	if l1Sz.X > textW {
+		textW = l1Sz.X
+	}
+	if l2Sz.X > textW {
+		textW = l2Sz.X
+	}
+	iconSize := ctx.S(34)
+	pad := ctx.S(10)
+	cardW := pad + iconSize + ctx.S(10) + textW + pad
+	if cardW < ctx.S(190) {
+		cardW = ctx.S(190)
+	}
+	cardH := ctx.S(46)
+	if info.Line2 != "" {
+		cardH += ctx.S(16)
+	}
+	if info.ShowHP {
+		cardH += ctx.S(8)
+	}
+
+	// Clamp cleanly inside screen bounds
+	if x+cardW > ctx.ScreenW-ctx.S(8) {
+		x = ctx.ScreenW - cardW - ctx.S(8)
+	}
+	if x < ctx.S(8) {
+		x = ctx.S(8)
+	}
+	if y+cardH > ctx.ScreenH-ctx.S(8) {
+		y = ctx.ScreenH - cardH - ctx.S(8)
+	}
+	if y < topOffset+ctx.S(8) {
+		y = topOffset + ctx.S(8)
+	}
+
+	accent := ui.TeamAccent(info.Team)
+	r := ui.R(x, y, cardW, cardH)
+	rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), rl.NewColor(12, 17, 24, 236))
+	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), accent)
+
+	ctx.UnitIcon(ui.R(r.X+pad, r.Y+ctx.S(8), iconSize, iconSize), info.TypeKey, accent)
+
+	tx := r.X + pad + iconSize + ctx.S(10)
+	ty := r.Y + ctx.S(7)
+	ctx.BoldLabel(tx, ty, info.Title, 14, rl.RayWhite)
+
+	// Team badge top-right inside card
+	bw := badgeSz.X + ctx.S(10)
+	bh := ctx.S(15)
+	bx := r.X + r.W - bw - pad
+	by := r.Y + ctx.S(7)
+	rl.DrawRectangle(int32(bx), int32(by), int32(bw), int32(bh), rl.NewColor(20, 28, 38, 235))
+	rl.DrawRectangleLines(int32(bx), int32(by), int32(bw), int32(bh), accent)
+	ui.DrawTextBold(info.Badge, bx+ctx.S(5), by+ctx.S(2), 10, accent)
+
+	curY := ty + ctx.S(18)
+	if info.ShowHP {
+		barW := r.W - (tx - r.X) - pad
+		col := rl.NewColor(80, 225, 95, 235)
+		if info.HPFrac < 0.35 {
+			col = rl.NewColor(245, 72, 64, 235)
+		} else if info.HPFrac < 0.65 {
+			col = rl.NewColor(245, 198, 60, 235)
+		}
+		ctx.ProgressBar(ui.R(tx, curY, barW, ctx.S(4)), info.HPFrac, col)
+		curY += ctx.S(8)
+	}
+	if info.Line1 != "" {
+		ctx.Label(tx, curY, info.Line1, 12, ctx.Style.TextPrimary)
+		curY += ctx.S(15)
+	}
+	if info.Line2 != "" {
+		ctx.Label(tx, curY, info.Line2, 11, ctx.Style.TextMuted)
+	}
+}
+
+func tooltipCardHeight(ctx *ui.Context, info unitTooltipInfo) float32 {
+	cardH := ctx.S(46)
+	if info.Line2 != "" {
+		cardH += ctx.S(16)
+	}
+	if info.ShowHP {
+		cardH += ctx.S(8)
+	}
+	return cardH
+}
+
+// drawUnitHoverAndSelectionTooltip renders a single fixed bottom-left inspector dock (zero
+// battlefield overlap): shows the unit/building currently under the cursor while hovering,
+// otherwise shows the active single-unit or multi-unit selection.
+func drawUnitHoverAndSelectionTooltip(
+	ctx *ui.Context,
+	view sim.View,
+	snaps []sim.UnitSnapshot,
+	alpha float64,
+	hoverPos vec.Vec3,
+	hoverOK bool,
+	cam *Camera,
+	sel *selectionState,
+	topOffset float32,
+	playerTeam int,
+) {
+	if ctx == nil || view == nil || len(snaps) == 0 {
+		return
+	}
+	gd := view.GameData()
+
+	// 1. Hover priority: show hovered unit/building cleanly in the bottom-left dock
+	if !ctx.ConsumedMouse && (sel == nil || !sel.boxDragging) && cam != nil {
+		rlCam := cam.RaylibCamera()
+		if hovered := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, ctx.MouseX, ctx.MouseY); hovered != nil {
+			info := buildUnitTooltipInfo(hovered, gd, playerTeam)
+			cardH := tooltipCardHeight(ctx, info)
+			drawTooltipCard(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), info, topOffset)
+			return
+		}
+	}
+
+	// 2. Fallback: show active selection in the same bottom-left dock
+	if sel == nil || len(sel.selected) == 0 {
+		return
+	}
+	var selected []*sim.UnitSnapshot
+	for i := range snaps {
+		u := &snaps[i]
+		if sel.selected[u.ID] && u.Kind.IsSelectable() {
+			selected = append(selected, u)
+		}
+	}
+	if len(selected) == 1 {
+		info := buildUnitTooltipInfo(selected[0], gd, playerTeam)
+		cardH := tooltipCardHeight(ctx, info)
+		drawTooltipCard(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), info, topOffset)
+	} else if len(selected) > 1 {
+		title, summary := buildSelectionSummaryLines(selected, gd)
+		tSz := ui.MeasureTextBold(title, 13)
+		sSz := ui.MeasureText(summary, 12)
+		pad := ctx.S(10)
+		cw := math.Max(float64(tSz.X), float64(sSz.X)) + float64(pad*2)
+		if cw < float64(ctx.S(180)) {
+			cw = float64(ctx.S(180))
+		}
+		ch := ctx.S(46)
+		r := ui.R(ctx.S(12), ctx.ScreenH-ch-ctx.S(12), float32(cw), ch)
+		accent := ui.TeamAccent(selected[0].Team)
+		rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), rl.NewColor(12, 17, 24, 232))
+		rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), accent)
+		ctx.BoldLabel(r.X+pad, r.Y+ctx.S(7), title, 13, accent)
+		ctx.Label(r.X+pad, r.Y+ctx.S(25), summary, 12, ctx.Style.TextPrimary)
 	}
 }

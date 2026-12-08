@@ -190,19 +190,49 @@ func (h *HPAStar) findPath(class data.SizeClass, start, goal vec.Vec2) ([]vec.Ve
 		return nil, false, 1, false
 	}
 	startComp := ng.ComponentAt(ci, sx, sy)
+	var escPt vec.Vec2
+	hasEsc := false
+
+	// If start sits inside a tiny isolated clearance pocket (e.g. a narrow diagonal crease between
+	// two structures where the physical hull still fits), escape into the goal's component directly
+	// if it lies within a few cells with a physically clear, cliff-free, dry squeeze path.
+	if gnx, gny, okGN := ng.NearestPassable(ci, goal, 24); okGN {
+		goalComp := ng.ComponentAt(ci, gnx, gny)
+		if goalComp > 0 && goalComp != startComp {
+			if esx, esy, okEsc := ng.NearestInComponent(ci, start, goalComp, 6); okEsc {
+				candEsc := ng.CellCenter(esx, esy)
+				if ng.CanSqueezeBetween(ci, start, candEsc) {
+					sx, sy = esx, esy
+					startComp = goalComp
+					escPt = candEsc
+					hasEsc = true
+				}
+			}
+		}
+	}
+
 	gx, gy, okG := ng.NearestInComponent(ci, goal, startComp, 40)
 	if !okG {
 		return nil, false, 1, false
 	}
+	prependEsc := func(wps []vec.Vec2) []vec.Vec2 {
+		if !hasEsc {
+			return wps
+		}
+		if len(wps) > 0 && wps[0].Dist(escPt) <= 1.0 {
+			return wps
+		}
+		return append([]vec.Vec2{escPt}, wps...)
+	}
 	if sx == gx && sy == gy {
-		return []vec.Vec2{ng.CellCenter(gx, gy)}, true, 1, false
+		return prependEsc([]vec.Vec2{ng.CellCenter(gx, gy)}), true, 1, false
 	}
 
 	// Fast line-of-sight check: if completely clear, return straight 2-point path in O(dist)
 	startPt := ng.CellCenter(sx, sy)
 	goalPt := ng.CellCenter(gx, gy)
 	if ng.HasLineOfSight(ci, startPt, goalPt) {
-		return []vec.Vec2{goalPt}, true, 1, false
+		return prependEsc([]vec.Vec2{goalPt}), true, 1, false
 	}
 
 	// Short / medium local queries: direct bounded A* on the 2-unit grid is exact and ultra-fast
@@ -225,14 +255,14 @@ func (h *HPAStar) findPath(class data.SizeClass, start, goal vec.Vec2) ([]vec.Ve
 		if !ok {
 			return nil, false, exp, false
 		}
-		return cellsToSmoothedWaypoints(ng, ci, cells, goalPt), true, exp, false
+		return prependEsc(cellsToSmoothedWaypoints(ng, ci, cells, goalPt)), true, exp, false
 	}
 
 	// Long-distance cross-map queries (up to 2048x2048): HPA* cluster-portal search + corridor refinement
 	h.ensureGraph(ci)
 	wps, ok, exp := h.findPathHPA(ci, sx, sy, gx, gy, goalPt)
 	if ok {
-		return wps, true, exp, false
+		return prependEsc(wps), true, exp, false
 	}
 
 	// Fallback to full-grid A* if abstract portals ever fail on a narrow dynamic detour
@@ -240,7 +270,7 @@ func (h *HPAStar) findPath(class data.SizeClass, start, goal vec.Vec2) ([]vec.Ve
 	if !ok2 {
 		return nil, false, exp + exp2, true
 	}
-	return cellsToSmoothedWaypoints(ng, ci, cells, goalPt), true, exp + exp2, true
+	return prependEsc(cellsToSmoothedWaypoints(ng, ci, cells, goalPt)), true, exp + exp2, true
 }
 
 func (h *HPAStar) ensureGraph(ci int) {

@@ -132,8 +132,9 @@ func TestSectorCaptureFlipsFactoryClearsQueueKeepsTurretOwner(t *testing.T) {
 		t.Fatalf("expected blue gun_turret placed in sector 1, got %+v", turret)
 	}
 
-	// Move Blue tank away, place Red tank on flag -> direct Blue->Red flip in 3s clears factory queue,
-	// flips factory to Red, but keeps Blue's turret owned by Blue!
+	// Move Blue tank away, place Red tank on flag -> direct Blue->Red flip in 3s preserves the
+	// active in-progress unit & its build progress (drops trailing queue), flips factory to Red,
+	// and keeps Blue's turret owned by Blue!
 	w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{blueCap}, Target: vec.V2(40, 64)})
 	redCap := w.SpawnUnit("light_tank", 1, vec.V2(128, 62), math.Pi, false)
 	w.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{redCap}})
@@ -144,8 +145,9 @@ func TestSectorCaptureFlipsFactoryClearsQueueKeepsTurretOwner(t *testing.T) {
 		t.Fatalf("expected red to flip sector 1 directly from blue, owner=%d", w.SectorOwner(1))
 	}
 	fac = findStructureByType(w, "factory", 1)
-	if fac.Team != 1 || len(fac.BuildQueue) != 0 {
-		t.Fatalf("expected factory to flip to red with cleared queue, got team=%d queue=%v", fac.Team, fac.BuildQueue)
+	if fac.Team != 1 || len(fac.BuildQueue) != 1 || fac.BuildQueue[0] != "medium_tank" || fac.BuildProgress <= 0.05 {
+		t.Fatalf("expected factory to flip to red keeping active medium_tank progress, got team=%d queue=%v prog=%.3f",
+			fac.Team, fac.BuildQueue, fac.BuildProgress)
 	}
 	turret = findStructureByType(w, "gun_turret", -1)
 	if turret == nil || turret.Team != 0 {
@@ -380,4 +382,202 @@ func TestUnderConstructionTurretDestroyedByHeavyTank(t *testing.T) {
 		t.Fatalf("expected single heavy tank to destroy under-construction turret, still alive hp=%.1f/%.1f prog=%.2f",
 			rem.HP, rem.MaxHP, rem.BuildProgress)
 	}
+}
+
+func TestFlagCaptureQOLSnapHullRadiusAndShiftQueuePause(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	// 1. Hull-radius overlap: a tank whose center sits at FlagCaptureRadius + 0.5*Radius still captures!
+	ter1 := newSectorTestTerrain(gd)
+	w1 := sim.NewWorld(ter1, gd, sim.WorldConfig{Seed: 601, PhysFactory: box2d.New})
+	defer w1.Destroy()
+	flag1 := ter1.Meta.Sectors[1].FlagPos
+	capR := gd.Economy.FlagCaptureRadius
+	ltDef := gd.Units.Units["light_tank"]
+	edgePos := vec.V2(flag1.X-(capR+ltDef.Radius*0.5), flag1.Y)
+	ltID := w1.SpawnUnit("light_tank", 0, edgePos, 0, false)
+	w1.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 0, UnitIDs: []uint32{ltID}})
+	for i := 0; i < 110; i++ {
+		w1.Step()
+	}
+	if w1.SectorOwner(1) != 0 {
+		t.Fatalf("expected hull touching flag ring (dist=%.2f, capR=%.2f, rad=%.2f) to capture sector 1, owner=%d",
+			edgePos.Dist(flag1), capR, ltDef.Radius, w1.SectorOwner(1))
+	}
+
+	// 2. Click-snap + multi-unit group capture + Shift-queue pause until capture completes!
+	ter2 := newSectorTestTerrain(gd)
+	w2 := sim.NewWorld(ter2, gd, sim.WorldConfig{Seed: 602, PhysFactory: box2d.New})
+	defer w2.Destroy()
+	buggy := w2.SpawnUnit("scout_buggy", 0, vec.V2(92, 64), 0, false)
+	// Click slightly off-center (+6.0u from flag1) -> snaps to flag1, then Shift-queue onward to open ground (154, 88)
+	offClick := vec.V2(flag1.X+6.0, flag1.Y)
+	afterDest := vec.V2(154, 88)
+	w2.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{buggy}, Target: offClick})
+	w2.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{buggy}, Target: afterDest, Queue: true})
+
+	capturedAtTick := -1
+	for tick := 0; tick < 500; tick++ {
+		w2.Step()
+		if capturedAtTick < 0 && w2.SectorOwner(1) == 0 {
+			capturedAtTick = tick
+		}
+	}
+	if capturedAtTick < 0 {
+		t.Fatalf("expected Shift-queued scout_buggy to pause at flag 1 and capture it before continuing")
+	}
+	var finalPos vec.Vec2
+	for _, u := range w2.Units() {
+		if u.ID == buggy {
+			finalPos = u.Pos
+		}
+	}
+	if finalPos.Dist(afterDest) > 10.0 {
+		t.Fatalf("expected scout_buggy to resume Shift-queued waypoint %v after capture (tick %d), ended at %v",
+			afterDest, capturedAtTick, finalPos)
+	}
+
+	// 3. Multi-unit group right-clicking a flag puts closest member dead-center so it captures reliably
+	ter3 := newSectorTestTerrain(gd)
+	w3 := sim.NewWorld(ter3, gd, sim.WorldConfig{Seed: 603, PhysFactory: box2d.New})
+	defer w3.Destroy()
+	u1 := w3.SpawnUnit("light_tank", 0, vec.V2(96, 58), 0, false)
+	u2 := w3.SpawnUnit("medium_tank", 0, vec.V2(96, 64), 0, false)
+	u3 := w3.SpawnUnit("heavy_tank", 0, vec.V2(96, 70), 0, false)
+	w3.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{u1, u2, u3}, Target: flag1})
+	for i := 0; i < 320; i++ {
+		w3.Step()
+	}
+	if w3.SectorOwner(1) != 0 {
+		t.Fatalf("expected 3-unit group move onto flag to capture sector 1, owner=%d", w3.SectorOwner(1))
+	}
+}
+
+// TestAssaultTankExitsHQCleanlyWithStarterAndCloseTurrets reproduces the phase1_huge HQ + starter
+// gun_turret geometry (and a tight diagonal micro-pocket between an HQ and a close turret) and
+// verifies Assault tanks never spawn trapped or fail with path_unreachable.
+func TestAssaultTankExitsHQCleanlyWithStarterAndCloseTurrets(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	// 1. Exact phase1_huge starter setup: Assault tank produced at Blue HQ with NE rally (264.6, 410.7)
+	t.Run("Phase1HugeStarterHQExit", func(t *testing.T) {
+		pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_huge")
+		if err != nil {
+			t.Fatalf("ReadPackageFS(phase1_huge): %v", err)
+		}
+		ter := terrain.New(pkg, gd)
+		w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 42, PhysFactory: box2d.New, DisableCombat: true})
+		defer w.Destroy()
+		w.SpawnStarterSquads()
+
+		hq := findStructureByType(w, "hq", 0)
+		if hq == nil {
+			t.Fatalf("missing Blue HQ on phase1_huge")
+		}
+		rally := vec.V2(264.6, 410.7)
+		w.Enqueue(sim.Command{Kind: sim.CmdSetRally, Player: 0, UnitIDs: []uint32{hq.ID}, Target: rally})
+		w.Enqueue(sim.Command{Kind: sim.CmdQueueUnit, Player: 0, UnitIDs: []uint32{hq.ID}, Arg: "heavy_tank"})
+
+		var spawnedID uint32
+		var unreachAnoms, stuckAnoms int
+		// Build time is ~88s at 100% eff; with 300 stored + 8/s income, allow enough ticks to produce & roll out
+		for tick := 0; tick < 4800; tick++ {
+			w.Step()
+			for _, ev := range w.DrainEvents() {
+				if ev.Kind == "path_unreachable" {
+					unreachAnoms++
+				} else if ev.Kind == "unit_stuck" {
+					stuckAnoms++
+				}
+			}
+			if spawnedID == 0 {
+				for _, u := range w.Units() {
+					if u.Kind == sim.EntityVehicle && u.Team == 0 && u.TypeKey == "heavy_tank" {
+						spawnedID = u.ID
+						break
+					}
+				}
+			} else {
+				// Run 300 ticks (10s) after spawn to verify it clears the HQ area cleanly
+				var pos vec.Vec2
+				for _, u := range w.Units() {
+					if u.ID == spawnedID {
+						pos = u.Pos
+						break
+					}
+				}
+				if pos.Dist(hq.Pos) > 55.0 {
+					break
+				}
+			}
+		}
+		if spawnedID == 0 {
+			t.Fatalf("HQ did not produce heavy_tank within budget")
+		}
+		if unreachAnoms > 0 || stuckAnoms > 0 {
+			t.Fatalf("unexpected anomalies exiting HQ: path_unreachable=%d unit_stuck=%d", unreachAnoms, stuckAnoms)
+		}
+		var finalPos vec.Vec2
+		for _, u := range w.Units() {
+			if u.ID == spawnedID {
+				finalPos = u.Pos
+			}
+		}
+		if finalPos.Dist(hq.Pos) < 45.0 {
+			t.Fatalf("Assault tank stuck near HQ: pos=(%.1f,%.1f) hq=(%.1f,%.1f) dist=%.1f",
+				finalPos.X, finalPos.Y, hq.Pos.X, hq.Pos.Y, finalPos.Dist(hq.Pos))
+		}
+	})
+
+	// 2. Forced micro-pocket: Assault tank explicitly placed in the exact tight diagonal crease
+	// between HQ and a close turret at (+12.5, -9.5) must escape cleanly on both long and short orders.
+	t.Run("ForcedTightHQTurretMicroPocketEscape", func(t *testing.T) {
+		ter := newSectorTestTerrain(gd)
+		w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 701, PhysFactory: box2d.New, DisableCombat: true})
+		defer w.Destroy()
+
+		hq := findStructureByType(w, "hq", 0)
+		if hq == nil {
+			t.Fatalf("missing blue HQ")
+		}
+		// Place a close turret at the exact legacy (+12.5, -9.5) offset that created a Class-L diagonal pinch
+		turPos := hq.Pos.Add(vec.V2(12.5, -9.5))
+		w.Enqueue(sim.Command{Kind: sim.CmdBuildDefence, Player: 0, Arg: "gun_turret", Target: turPos})
+		w.Step()
+
+		// Spawn Assault tank right inside the crease at (+9.12, -5.10) from HQ
+		trappedPos := hq.Pos.Add(vec.V2(9.12, -5.10))
+		tankID := w.SpawnUnit("heavy_tank", 0, trappedPos, -0.5, false)
+		dest := hq.Pos.Add(vec.V2(68.0, 2.0))
+		w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{tankID}, Target: dest})
+
+		unreach := 0
+		for tick := 0; tick < 360; tick++ { // 12s
+			w.Step()
+			for _, ev := range w.DrainEvents() {
+				if ev.Kind == "path_unreachable" {
+					unreach++
+				}
+			}
+		}
+		if unreach > 0 {
+			t.Fatalf("Assault tank in tight HQ+turret crease hit %d path_unreachable anomalies", unreach)
+		}
+		var pos vec.Vec2
+		for _, u := range w.Units() {
+			if u.ID == tankID {
+				pos = u.Pos
+			}
+		}
+		if pos.Dist(dest) > 12.0 {
+			t.Fatalf("Assault tank failed to escape tight HQ+turret crease: pos=(%.1f,%.1f) dest=(%.1f,%.1f)",
+				pos.X, pos.Y, dest.X, dest.Y)
+		}
+	})
 }

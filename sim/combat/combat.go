@@ -386,3 +386,26 @@ func StepProjectile(
 	}
 	return HitResult{Kind: HitNone}
 }
+
+func facingArcMultiplier(facingAngle float64, hitDir vec.Vec2, fa data.FacingArmorConfig) float64 {
+	// Incoming projectile velocity points opposite facing forward when striking the frontal arc.
+	dot := vec.FromAngle(facingAngle).Dot(hitDir)
+	switch {
+	case dot <= -0.5: // front ±60 deg
+		return fa.Front
+	case dot >= 0.5: // rear ±60 deg
+		return fa.Rear
+	default: // side flanks
+		return fa.Side
+	}
+}
+
+// FacingArmorMultiplier computes the 50/50 hull + turret directional armor damage multiplier
+// for a vehicle struck by a projectile traveling along hitVel.
+func FacingArmorMultiplier(hullAngle, turretAngle float64, hitVel vec.Vec2, fa data.FacingArmorConfig) float64 {
+	if fa.Front <= 0 || hitVel.LenSq() <= 1e-6 {
+		return 1.0
+	}
+	hitDir := hitVel.Norm()
+	return 0.5*facingArcMultiplier(hullAngle, hitDir, fa) + 0.5*facingArcMultiplier(turretAngle, hitDir, fa)
+}

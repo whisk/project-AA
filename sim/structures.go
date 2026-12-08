@@ -253,7 +253,14 @@ func (w *World) CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool,
 			continue
 		}
 		d := pos.Dist(u.Pos)
-		if d < u.Radius+uDef.Radius+1.2 {
+		minClear := u.Radius + uDef.Radius + 1.2
+		if u.Kind == EntityStructure {
+			if sDef, exists := w.gd.Units.Units[u.TypeKey]; exists && sDef.IsFactory {
+				// Keep factory/HQ rollout aprons clear enough for Assault tanks to exit cleanly
+				minClear = u.Radius + uDef.Radius + 4.5
+			}
+		}
+		if d < minClear {
 			return false, "Space blocked"
 		}
 		if u.Kind.IsAlive() && u.Team >= 0 && u.Team != player && d < enemyClearDist+u.Radius {
@@ -412,7 +419,7 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 		for _, id := range w.order {
 			u := w.units[id]
 			if u.Kind == EntityVehicle && !u.Sinking && (u.Team == 0 || u.Team == 1) {
-				actors = append(actors, capture.Actor{Team: u.Team, Pos: u.Pos})
+				actors = append(actors, capture.Actor{Team: u.Team, Pos: u.Pos, Radius: u.Radius})
 			}
 		}
 		flips := w.capture.Step(dt, actors)
@@ -426,7 +433,8 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 			}
 			w.emitEvent(SeverityInfo, "sector_flip", fl.NewOwner, 0, fPos,
 				fmt.Sprintf("sector %d flipped %d -> %d", fl.SectorID, fl.OldOwner, fl.NewOwner))
-			// Flip any factory in the captured sector and clear its queue; turrets keep their owner!
+			// Flip any factory in the captured sector while preserving its active in-progress unit
+			// and build progress (classic Z-style factory steal!); turrets keep their owner.
 			for _, id := range w.order {
 				u := w.units[id]
 				if u.Kind != EntityStructure || u.SectorID != fl.SectorID {
@@ -435,9 +443,9 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 				fDef := w.gd.Units.Units[u.TypeKey]
 				if fDef.IsFactory && !fDef.IsHQ {
 					u.Team = fl.NewOwner
-					u.buildQueue = nil
-					u.buildSpent = 0
-					u.buildDrawRate = 0
+					if len(u.buildQueue) > 1 {
+						u.buildQueue = u.buildQueue[:1]
+					}
 					u.repeatQueue = false
 					u.rallyPos = w.defaultRallyPos(u.Pos, u.Radius)
 					u.hasRally = true
@@ -568,11 +576,18 @@ func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {
 	baseAngle := dir.Angle()
 	spawnPos := fac.Pos.Add(dir.Scale(spawnDist))
 
-	// Fan angles around the exit direction to find a clear, passable spawn spot
+	// Fan angles around the exit direction to find a clear, passable spawn spot connected
+	// to the factory's rally component (so large Assault tanks never spawn inside isolated pockets).
 	ci := terrain.ClassIndex(uDef.Class)
+	var rallyComp int32
+	if w.nav != nil {
+		if rx, ry, okR := w.nav.NearestPassable(ci, rally, 24); okR {
+			rallyComp = w.nav.ComponentAt(ci, rx, ry)
+		}
+	}
 	found := false
-	for ring := 0; ring < 2 && !found; ring++ {
-		d := spawnDist + float64(ring)*3.2
+	for ring := 0; ring < 3 && !found; ring++ {
+		d := spawnDist + float64(ring)*3.0
 		for step := 0; step < 12; step++ {
 			off := 0.0
 			if step > 0 {
@@ -590,6 +605,9 @@ func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {
 			if w.nav != nil {
 				cx, cy := w.nav.WorldToCell(cand)
 				if !w.nav.Passable(ci, cx, cy) {
+					continue
+				}
+				if rallyComp > 0 && w.nav.ComponentAt(ci, cx, cy) != rallyComp {
 					continue
 				}
 			}
@@ -612,8 +630,16 @@ func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {
 		}
 	}
 	if !found && w.nav != nil {
-		if cx, cy, ok := w.nav.NearestPassable(ci, spawnPos, 14); ok {
-			spawnPos = w.nav.CellCenter(cx, cy)
+		if rallyComp > 0 {
+			if cx, cy, ok := w.nav.NearestInComponent(ci, spawnPos, rallyComp, 20); ok {
+				spawnPos = w.nav.CellCenter(cx, cy)
+				found = true
+			}
+		}
+		if !found {
+			if cx, cy, ok := w.nav.NearestPassable(ci, spawnPos, 14); ok {
+				spawnPos = w.nav.CellCenter(cx, cy)
+			}
 		}
 	}
 

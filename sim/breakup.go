@@ -646,6 +646,8 @@ func (w *World) breakApartRock(
 	var outward vec.Vec2
 	if cause == BreakExternalBlast && hasBlastPos && parentPos.Dist(blastPos) > 0.1 {
 		outward = parentPos.Sub(blastPos).Norm()
+	} else if cause == BreakImpact && u.lastHitDir.LenSq() > 1e-4 {
+		outward = u.lastHitDir.Norm()
 	} else {
 		outward = w.randDir()
 	}
@@ -656,7 +658,18 @@ func (w *World) breakApartRock(
 			off := outward.Scale(0.2 + w.randUnit()*0.6).Add(perp.Scale(w.randSigned() * origR * 0.55))
 			sPos := parentPos.Add(off)
 			sMass := 2.0 + w.randUnit()*1.4
-			sVel, sVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, sPos, baseVel, baseVZ, sMass, 1.05)
+			var sVel vec.Vec2
+			var sVZ float64
+			if cause == BreakImpact {
+				sideSign := 1.0
+				if i%2 == 1 {
+					sideSign = -1.0
+				}
+				sVel = baseVel.Scale(0.35).Add(perp.Scale(sideSign * (2.6 + w.randUnit()*2.8))).Add(outward.Scale(0.8 + w.randUnit()*1.8))
+				sVZ = 1.6 + w.randUnit()*1.6
+			} else {
+				sVel, sVZ = w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, sPos, baseVel, baseVZ, sMass, 1.05)
+			}
 			r := (0.35 + w.randUnit()*0.20) * baseScale
 			w.spawnRockPiece(PartRockShard, 3, sPos, z+0.35, r, r*1.1, sVel, w.randSigned()*9.5, sVZ, sMass, 12.0)
 		}
@@ -681,7 +694,23 @@ func (w *World) breakApartRock(
 		spawnGravel(3, 1.15)
 
 	case PartBoulder:
-		// Split dynamic boulder into 3 persistent medium fractured stones + 2 gravel shards
+		// Split dynamic boulder into 2-3 persistent medium fractured stones + gravel shards.
+		// Under tank crushing (BreakImpact), chunks crumble cleanly off both flanks instead of
+		// launching upward or directly back in front of the tank's nose.
+		if cause == BreakImpact {
+			sideSigns := [2]float64{-1.0, 1.0}
+			for _, side := range sideSigns {
+				cPos := parentPos.Add(perp.Scale(side * (origR*0.62 + 0.25))).Add(outward.Scale(origR * 0.15))
+				cR := vec.Clamp(origR*(0.46+w.randUnit()*0.08), 0.78, 1.25)
+				cH := vec.Clamp(origH*(0.50+w.randUnit()*0.12), 0.90, 1.75)
+				cMass := 14.0 + w.randUnit()*6.0
+				cVel := baseVel.Scale(0.35).Add(perp.Scale(side * (3.4 + w.randUnit()*2.0))).Add(outward.Scale(0.9 + w.randUnit()*1.2))
+				cVZ := 1.6 + w.randUnit()*1.4
+				w.spawnRockPiece(PartRockMedium, 2, cPos, z+0.3, cR, cH, cVel, w.randSigned()*6.0, cVZ, cMass, 85.0)
+			}
+			spawnGravel(3, 1.0)
+			return
+		}
 		count := 3
 		if origR < 1.6 {
 			count = 2

@@ -4,7 +4,7 @@
   "homeSectorIncome": 8,
   "sectorIncome": 3.5,
   "maxDefencesPerSector": 3,
-  "flagCaptureRadius": 4.0,
+  "flagCaptureRadius": 5.0,
   "flagCaptureSeconds": 3.0,
   "flagNoBuildRadius": 8.0,
   "buildStartHPFraction": 0.1,

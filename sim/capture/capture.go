@@ -15,8 +15,9 @@ type Config struct {
 
 // Actor is a minimal read-only projection of a living mobile vehicle participating in flag capture.
 type Actor struct {
-	Team int
-	Pos  vec.Vec2
+	Team   int
+	Pos    vec.Vec2
+	Radius float64 // hull collision radius; any hull overlap with CaptureRadius counts as inside
 }
 
 // SectorState holds authoritative ownership and capture progress for one map sector.
@@ -134,7 +135,7 @@ func (m *Manager) Step(dt float64, actors []Actor) []FlipEvent {
 	if m == nil || dt <= 0 || len(m.sectors) == 0 {
 		return nil
 	}
-	r2 := m.cfg.CaptureRadius * m.cfg.CaptureRadius
+	baseR := m.cfg.CaptureRadius
 	rate := dt / math.Max(0.05, m.cfg.CaptureSeconds)
 	var flips []FlipEvent
 
@@ -148,7 +149,11 @@ func (m *Manager) Step(dt float64, actors []Actor) []FlipEvent {
 			if a.Team != 0 && a.Team != 1 {
 				continue
 			}
-			if a.Pos.DistSq(s.FlagPos) <= r2 {
+			effR := baseR
+			if a.Radius > 0 {
+				effR += a.Radius
+			}
+			if a.Pos.DistSq(s.FlagPos) <= effR*effR {
 				if a.Team == 0 {
 					hasBlue = true
 				} else {

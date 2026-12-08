@@ -15,14 +15,15 @@
   },
   "weapons": {
     "buggy_mg": {
-      "kind": "ballistic",
+      "kind": "bullet",
       "range": 52,
-      "damage": 7,
-      "reloadSec": 0.28,
-      "shellSpeed": 160,
-      "spreadRad": 0.062,
-      "blastRadius": 0.5,
-      "blastImpulse": 4
+      "damage": 11,
+      "armoredMult": 0.10,
+      "reloadSec": 0.20,
+      "shellSpeed": 280,
+      "spreadRad": 0.052,
+      "blastRadius": 0.25,
+      "blastImpulse": 2
     },
     "light_cannon": {
       "kind": "ballistic",
@@ -50,7 +51,7 @@
       "minRange": 35,
       "damage": 95,
       "reloadSec": 4.8,
-      "shellSpeed": 108,
+      "shellSpeed": 119,
       "highArc": true,
       "spreadRad": 0.060,
       "blastRadius": 4.5,

@@ -545,7 +545,8 @@ func (a *AI) planTurrets(
 	if len(s.myTurrets) >= maxTotal || s.turretsUnderConstruct > 0 {
 		return nil
 	}
-	if econ.Stored < minStored || econ.Efficiency < minEff {
+	surplusReady := (econ.IncomeRate > econ.DemandRate+2.0 || len(s.myFactories) >= 2) && econ.Stored >= minStored*0.60
+	if econ.Efficiency < minEff || (econ.Stored < minStored && !surplusReady) {
 		return nil
 	}
 

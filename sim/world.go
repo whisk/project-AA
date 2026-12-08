@@ -112,11 +112,17 @@ type Unit struct {
 	pathPending    bool
 	repathForced   bool
 	inFormation    bool
-	stuckTicks     int
-	waitTicks      int
-	repathCooldown int
-	progressPos    vec.Vec2
-	lastPathTick   int64
+	stuckTicks         int
+	waitTicks          int
+	repathCooldown     int
+	unwedgeTicks       int
+	unwedgeHeading     float64
+	unwedgeBypass      vec.Vec2
+	hasUnwedgeBypass   bool
+	progressPos        vec.Vec2
+	lastPathTick       int64
+	rockPushTicks      int
+	rockPushedThisTick bool
 
 	// Combat weapon cooldown, staggered-salvo, targeting, and static bracketing/zeroing-in state
 	reloadTimer     float64
@@ -819,7 +825,8 @@ func (w *World) Step() {
 	// 6. Landing impact damage & suspension compression on touchdown
 	w.applyLandingImpacts()
 
-	// 7. Ramming / overrun contact damage (high mass ratio or violent collision)
+	// 7. Tank-vs-rock glacis sweeping & crushing, plus ramming/overrun contact damage
+	w.stepTankRockContacts(dt)
 	w.applyContactDamage()
 
 	// 7b. Turret aiming, nearest-target auto-targeting, ballistic firing & projectile impacts
@@ -898,15 +905,16 @@ func (w *World) Step() {
 	w.tick++
 }
 
-// rebuildTrafficCache builds a compact ascending-ID slice of living vehicles and dynamic
-// pushable boulders for zero-alloc local traffic avoidance in sim/nav.
+// rebuildTrafficCache builds a compact ascending-ID slice of living vehicles, dynamic
+// boulders/stone chunks, and persistent blocking wrecks for zero-alloc local avoidance in sim/nav.
 func (w *World) rebuildTrafficCache() {
 	w.trafficActors = w.trafficActors[:0]
 	for _, id := range w.order {
 		u := w.units[id]
 		isVeh := u.Kind.IsVehicle()
-		isBoulder := u.PartKind == PartBoulder && !u.Static
-		if !isVeh && !isBoulder {
+		isBoulder := (u.PartKind == PartBoulder || u.PartKind == PartRockMedium) && !u.Static
+		isWreck := u.Kind == EntityWreck && !u.Static && u.Radius >= 0.85
+		if !isVeh && !isBoulder && !isWreck {
 			continue
 		}
 		var nextWP vec.Vec2
@@ -924,6 +932,7 @@ func (w *World) rebuildTrafficCache() {
 			Mass:       u.Mass,
 			IsVehicle:  isVeh,
 			IsBoulder:  isBoulder,
+			IsWreck:    isWreck,
 			Stationary: stationary,
 			HasNextWP:  hasNext,
 		})
@@ -981,6 +990,177 @@ func (w *World) applyLandingImpacts() {
 	}
 }
 
+// stepTankRockContacts prevents Battle/Assault tanks from unrealistically rolling loose boulders
+// dead-center across the map: frontal pushing smoothly sweeps rocks off the angled glacis to the
+// clearer side, while pinned boulders and smaller fractured rock chunks crush into smaller debris.
+func (w *World) stepTankRockContacts(dt float64) {
+	contacts := w.phys.LastContacts()
+	if len(contacts) > 0 {
+		type pairKey struct{ a, b phys.BodyID }
+		type pairRec struct {
+			a, b   phys.BodyID
+			relSpd float64
+		}
+		idxByPair := make(map[pairKey]int, len(contacts))
+		merged := make([]pairRec, 0, len(contacts))
+		for _, ce := range contacts {
+			k := pairKey{ce.A, ce.B}
+			if idx, exists := idxByPair[k]; exists {
+				if ce.RelativeSpeed > merged[idx].relSpd {
+					merged[idx].relSpd = ce.RelativeSpeed
+				}
+			} else {
+				idxByPair[k] = len(merged)
+				merged = append(merged, pairRec{a: ce.A, b: ce.B, relSpd: ce.RelativeSpeed})
+			}
+		}
+
+		for _, rec := range merged {
+			uidA, okA := w.bodyToUnit[rec.a]
+			uidB, okB := w.bodyToUnit[rec.b]
+			if !okA || !okB {
+				continue
+			}
+			uA := w.units[uidA]
+			uB := w.units[uidB]
+			if uA == nil || uB == nil {
+				continue
+			}
+			var tank, rock *Unit
+			if uA.Kind.IsVehicle() && !uB.Static && (uB.PartKind == PartBoulder || uB.PartKind == PartRockMedium) {
+				tank, rock = uA, uB
+			} else if uB.Kind.IsVehicle() && !uA.Static && (uA.PartKind == PartBoulder || uA.PartKind == PartRockMedium) {
+				tank, rock = uB, uA
+			} else {
+				continue
+			}
+			if tank.Airborne || tank.Sinking || rock.Airborne {
+				continue
+			}
+			st, ok := w.phys.Body(tank.BodyID)
+			if !ok {
+				continue
+			}
+			fwd := vec.FromAngle(tank.Angle)
+			right := fwd.Perp()
+			rel := rock.Pos.Sub(tank.Pos)
+			ahead := rel.Dot(fwd)
+			lat := rel.Dot(right)
+			pushingFwd := ahead > 0.05 && ((st.HasDrive && st.DriveSpeed > 0.5) || tank.Vel.Dot(fwd) > 1.5)
+			if !pushingFwd {
+				continue
+			}
+
+			// Heavy pushers (Battle tank, Assault tank, and heavier; mass >= 35) sweep or crush rocks.
+			// Lighter vehicles (scout buggy, light tank) only gently deflect small fractured chunks.
+			isHeavyPusher := tank.Mass >= 35.0
+			if !isHeavyPusher && rock.PartKind != PartRockMedium {
+				continue
+			}
+
+			rock.rockPushedThisTick = true
+			rock.rockPushTicks++
+
+			// Choose deterministic lateral sweep side toward the rock's existing offset or clearer side.
+			clrR, clrL := 6.0, 6.0
+			if w.nav != nil {
+				probeR := rock.Pos.Add(right.Scale(rock.Radius + 1.8))
+				probeL := rock.Pos.Sub(right.Scale(rock.Radius + 1.8))
+				rcx, rcy := w.nav.WorldToCell(probeR)
+				lcx, lcy := w.nav.WorldToCell(probeL)
+				clrR = float64(w.nav.Clearance[0][rcy*w.nav.Cols+rcx])
+				clrL = float64(w.nav.Clearance[0][lcy*w.nav.Cols+lcx])
+			}
+			side := 1.0
+			if lat > 0.14 {
+				side = 1.0
+				if clrR < 1.2 && clrL > clrR+1.8 && lat < tank.Radius*0.55 {
+					side = -1.0
+				}
+			} else if lat < -0.14 {
+				side = -1.0
+				if clrL < 1.2 && clrR > clrL+1.8 && -lat < tank.Radius*0.55 {
+					side = 1.0
+				}
+			} else if math.Abs(clrR-clrL) > 0.5 {
+				if clrL > clrR {
+					side = -1.0
+				}
+			} else if (tank.ID^rock.ID)&1 == 1 {
+				side = -1.0
+			}
+
+			// Glacis lateral sweep after initial 9-tick (~0.30s) shove so the impact feels weighty
+			// (~4-9u forward push) while rocks deflect cleanly off the front corner instead of
+			// rolling dead-center in front of the tank across the map.
+			if rock.rockPushTicks >= 9 {
+				ramp := vec.Clamp(float64(rock.rockPushTicks-8)/10.0, 0.25, 1.0)
+				massRatio := vec.Clamp(tank.Mass/math.Max(18.0, rock.Mass), 0.65, 1.55)
+				targetLatSpd := (3.8 + 3.0*ramp) * massRatio
+				if !isHeavyPusher {
+					targetLatSpd *= 0.65
+				}
+				vLat := rock.Vel.Dot(right) * side
+				if vLat < targetLatSpd {
+					dvLat := math.Min(targetLatSpd-vLat, 1.8)
+					w.phys.ApplyBodyImpulse(rock.BodyID, right.Scale(side*rock.Mass*dvLat))
+					if rst, rok := w.phys.Body(rock.BodyID); rok {
+						rock.Vel = rst.Vel
+					}
+				}
+			}
+
+			if !isHeavyPusher {
+				continue
+			}
+
+			// Crushing damage: fractured medium chunks crumble quickly; loose boulders shatter
+			// when pinned against static obstacles/chokes or continuously ground head-on.
+			if rock.PartKind == PartRockMedium {
+				dmg := 240.0 * (tank.Mass / 52.0) * dt
+				if rec.relSpd >= 3.5 && rock.rockPushTicks <= 3 {
+					dmg += (rec.relSpd - 2.5) * (tank.Mass / 45.0) * 18.0
+				}
+				rock.HP -= dmg
+				rock.lastBreakCause = BreakImpact
+				rock.lastHitDir = fwd
+				rock.lastHitStrength = 0.45
+			} else {
+				// PartBoulder
+				if rec.relSpd >= 5.5 && rock.rockPushTicks <= 3 {
+					rock.HP -= (rec.relSpd - 4.5) * (tank.Mass / 52.0) * 14.0
+					rock.lastBreakCause = BreakImpact
+					rock.lastHitDir = fwd
+					rock.lastHitStrength = 0.45
+				}
+				pinned := rock.rockPushTicks >= 12 && math.Abs(rock.Vel.Dot(right)) < 2.2 && rock.Vel.Len() < 3.8
+				prolonged := rock.rockPushTicks >= 30
+				if pinned || prolonged {
+					rock.HP -= 190.0 * (tank.Mass / 52.0) * dt
+					rock.lastBreakCause = BreakImpact
+					rock.lastHitDir = fwd
+					rock.lastHitStrength = 0.45
+				}
+			}
+		}
+	}
+
+	for _, id := range w.order {
+		u := w.units[id]
+		if u.Static || (u.PartKind != PartBoulder && u.PartKind != PartRockMedium) {
+			continue
+		}
+		if u.rockPushedThisTick {
+			u.rockPushedThisTick = false
+		} else if u.rockPushTicks > 0 {
+			u.rockPushTicks -= 2
+			if u.rockPushTicks < 0 {
+				u.rockPushTicks = 0
+			}
+		}
+	}
+}
+
 func (w *World) applyContactDamage() {
 	overrunRatio := w.gd.Physics.OverrunMassRatio
 	if overrunRatio <= 1.0 {
@@ -1003,13 +1183,30 @@ func (w *World) applyContactDamage() {
 		if uA.Kind.IsAlive() && uB.Kind.IsAlive() && uA.Team == uB.Team {
 			continue
 		}
-		// Only living vehicles or genuinely fast-moving/falling boulders deal crushing damage on impact.
-		// Stationary or gently-nudged boulders must NOT crush tanks that merely bump into them.
+		// Only living vehicles or genuinely fast-approaching/falling boulders deal crushing damage on impact.
+		// Stationary, gently-nudged, or tank-swept boulders must NOT crush tanks that push them.
 		if !uA.Kind.IsAlive() && !uB.Kind.IsAlive() {
 			continue
 		}
-		aCrusher := uA.Kind.IsAlive() || (uA.PartKind == PartBoulder && (uA.Airborne || uA.Vel.Len() >= 4.5))
-		bCrusher := uB.Kind.IsAlive() || (uB.PartKind == PartBoulder && (uB.Airborne || uB.Vel.Len() >= 4.5))
+		boulderApproaching := func(boulder, veh *Unit) bool {
+			if boulder.PartKind != PartBoulder || boulder.rockPushTicks > 0 {
+				return false
+			}
+			if boulder.Airborne {
+				return true
+			}
+			if boulder.Vel.Len() < 4.5 {
+				return false
+			}
+			toVeh := veh.Pos.Sub(boulder.Pos)
+			if toVeh.LenSq() < 1e-4 {
+				return false
+			}
+			closing := boulder.Vel.Sub(veh.Vel).Dot(toVeh.Norm())
+			return closing > 4.5
+		}
+		aCrusher := uA.Kind.IsAlive() || boulderApproaching(uA, uB)
+		bCrusher := uB.Kind.IsAlive() || boulderApproaching(uB, uA)
 
 		if aCrusher && uA.Mass >= uB.Mass*overrunRatio {
 			uB.HP -= (ce.RelativeSpeed - 3.0) * (uA.Mass / math.Max(1, uB.Mass)) * 1.4

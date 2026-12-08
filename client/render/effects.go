@@ -33,6 +33,28 @@ func DrawProjectiles(view sim.View, ter *terrain.Terrain, alpha float64, minX, m
 		dy := p.VZ / spd3
 		dz := p.Vel.Y / spd3
 
+		// Small-arms machinegun bullets: sleek, ultra-thin high-velocity tracer needles
+		if p.Kind == "bullet" {
+			tailLen := vec.Clamp(spd3*0.026, 2.2, 6.4)
+			if traveled := pos.Dist(p.StartPos); traveled < tailLen {
+				tailLen = math.Max(0.20, traveled)
+			}
+			head := rl.NewVector3(float32(pos.X), float32(z), float32(pos.Y))
+			mid := rl.NewVector3(
+				float32(pos.X-dx*tailLen*0.35),
+				float32(z-dy*tailLen*0.35),
+				float32(pos.Y-dz*tailLen*0.35),
+			)
+			tail := rl.NewVector3(
+				float32(pos.X-dx*tailLen),
+				float32(z-dy*tailLen),
+				float32(pos.Y-dz*tailLen),
+			)
+			rl.DrawCylinderEx(tail, mid, 0.012, 0.042, 4, rl.NewColor(255, 214, 120, 155))
+			rl.DrawCylinderEx(mid, head, 0.042, 0.058, 4, rl.NewColor(255, 246, 210, 245))
+			continue
+		}
+
 		// Caliber- and speed-scaled shell core & sleek glowing tracer streak,
 		// clamped to distance traveled from muzzle so tracers never poke backward through the turret.
 		coreR := float32(0.24)
@@ -108,6 +130,22 @@ func DrawShots(view sim.View, alpha float64, minX, minY, maxX, maxY float64) {
 		}
 		age := curTick - float64(s.Tick)
 		if age < 0 || age > smokeDur {
+			continue
+		}
+		if s.BlastRadius <= 0.35 {
+			// Crisp small-arms MG muzzle spark (no heavy cannon flash or smoke cloud)
+			if age <= flashStart+flashSpan*0.65 {
+				ft := vec.Clamp((age-flashStart)/(flashSpan*0.65), 0, 1)
+				fa := uint8((1.0 - ft) * 225)
+				dir := vec.FromAngle(s.Angle)
+				base := rl.NewVector3(float32(s.Pos.X), float32(s.Z), float32(s.Pos.Y))
+				tip := rl.NewVector3(
+					float32(s.Pos.X+dir.X*(0.55+0.25*ft)),
+					float32(s.Z+0.02),
+					float32(s.Pos.Y+dir.Y*(0.55+0.25*ft)),
+				)
+				rl.DrawCylinderEx(base, tip, 0.09, 0.015, 5, rl.NewColor(255, 242, 180, fa))
+			}
 			continue
 		}
 		caliber := vec.Clamp(s.BlastRadius/2.0, 0.55, 1.6)

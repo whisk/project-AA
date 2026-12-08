@@ -197,6 +197,44 @@ func (w *World) resolveCommandVehicles(cmd Command) []*Unit {
 	return targets
 }
 
+func (w *World) flagCaptureRadius() float64 {
+	if w.gd != nil && w.gd.Economy.FlagCaptureRadius > 0 {
+		return w.gd.Economy.FlagCaptureRadius
+	}
+	return 4.0
+}
+
+// unownedFlagAtPoint returns the closest capturable flag not currently owned by team whose
+// FlagPos lies within flagCaptureRadius + pad of p.
+func (w *World) unownedFlagAtPoint(team int, p vec.Vec2, pad float64) (vec.Vec2, int, bool) {
+	if w.ter == nil || (team != 0 && team != 1) {
+		return vec.Vec2{}, -1, false
+	}
+	maxD := w.flagCaptureRadius() + pad
+	maxD2 := maxD * maxD
+	bestD2 := maxD2 + 1.0
+	bestID := -1
+	var bestPos vec.Vec2
+	for _, sec := range w.ter.Meta.Sectors {
+		if !sec.HasFlag || sec.HomePlayer >= 0 {
+			continue
+		}
+		if w.SectorOwner(sec.ID) == team {
+			continue
+		}
+		d2 := p.DistSq(sec.FlagPos)
+		if d2 <= maxD2 && (bestID < 0 || d2 < bestD2-1e-6 || (math.Abs(d2-bestD2) <= 1e-6 && sec.ID < bestID)) {
+			bestD2 = d2
+			bestID = sec.ID
+			bestPos = sec.FlagPos
+		}
+	}
+	if bestID < 0 {
+		return vec.Vec2{}, -1, false
+	}
+	return bestPos, bestID, true
+}
+
 // issueGroupMoveOrder assigns class-ordered formation slots via sim/nav (L/XL front, M middle, S rear)
 // and shares one HPA* path per size class when the group is cohesive.
 func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec.Vec2, queue bool) {
@@ -208,6 +246,16 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 		}
 		return targets[i].ID < targets[j].ID
 	})
+
+	// Snap Move / Attack-Move clicks near an unowned flag directly onto the flag center, and place
+	// the closest member of a multi-unit group dead-center on the flag so it always captures cleanly.
+	snappedToFlag := false
+	if len(targets) > 0 {
+		if flagPos, _, ok := w.unownedFlagAtPoint(targets[0].Team, dest, 3.0); ok {
+			dest = flagPos
+			snappedToFlag = true
+		}
+	}
 
 	members := make([]nav.FormationMember, len(targets))
 	for i, u := range targets {
@@ -222,6 +270,17 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 		members[i] = nav.FormationMember{Anchor: anchor, Radius: u.Radius}
 	}
 	allOffsets := nav.ComputeFormationOffsets(members, dest)
+	if snappedToFlag && len(targets) > 1 {
+		bestIdx := 0
+		bestD2 := members[0].Anchor.DistSq(dest)
+		for i := 1; i < len(members); i++ {
+			if d2 := members[i].Anchor.DistSq(dest); d2 < bestD2 {
+				bestD2 = d2
+				bestIdx = i
+			}
+		}
+		allOffsets[bestIdx] = vec.Vec2{}
+	}
 
 	var immediate []*Unit
 	var offsets []vec.Vec2
@@ -316,6 +375,8 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 			u.inFormation = true
 			u.stuckTicks = 0
 			u.waitTicks = 0
+			u.unwedgeTicks = 0
+			u.hasUnwedgeBypass = false
 			u.repathCooldown = 0
 			u.progressPos = u.Pos
 			u.lastPathTick = w.tick
@@ -341,6 +402,8 @@ func (w *World) startUnitOrder(u *Unit, ord Order, dest vec.Vec2, inFormation bo
 	u.stuckTicks = 0
 	u.consecutiveStucks = 0
 	u.waitTicks = 0
+	u.unwedgeTicks = 0
+	u.hasUnwedgeBypass = false
 	u.repathCooldown = 0
 	u.progressPos = u.Pos
 	u.lastPathTick = w.tick
@@ -375,6 +438,8 @@ func (w *World) clearUnitOrder(u *Unit) {
 	u.stuckTicks = 0
 	u.consecutiveStucks = 0
 	u.waitTicks = 0
+	u.unwedgeTicks = 0
+	u.hasUnwedgeBypass = false
 	if w.pathfinder != nil {
 		w.pathfinder.Cancel(u.ID)
 	}
@@ -573,9 +638,32 @@ func (w *World) steerUnit(u *Unit) {
 	}
 
 	ci := terrain.ClassIndex(w.unitClass(u))
+	uDef := w.gd.Units.Units[u.TypeKey]
+	if u.unwedgeTicks > 0 {
+		u.unwedgeTicks--
+		if !u.Airborne && w.isRearReverseSafe(u, ci, u.Radius+1.8) {
+			w.phys.SetDrive(u.BodyID, -uDef.Speed*0.72, u.unwedgeHeading)
+			if u.unwedgeTicks == 0 {
+				u.progressPos = u.Pos
+				if u.hasUnwedgeBypass {
+					bp := u.unwedgeBypass
+					u.hasUnwedgeBypass = false
+					if bp.Dist(u.Pos) > 1.5 && (len(u.waypoints) == 0 || u.waypoints[0].Dist(bp) > 2.5) {
+						u.waypoints = append([]vec.Vec2{bp}, u.waypoints...)
+						u.segStart = u.Pos
+					}
+				} else {
+					w.repathUnit(u, u.order.Target, true)
+				}
+			}
+			return
+		}
+		u.unwedgeTicks = 0
+		u.hasUnwedgeBypass = false
+	}
+
 	if u.pathPending && len(u.waypoints) == 0 {
 		if u.Pos.Dist(u.order.Target) < 12.0 && w.nav.HasLineOfSight(ci, u.Pos, u.order.Target) {
-			uDef := w.gd.Units.Units[u.TypeKey]
 			w.phys.SetDrive(u.BodyID, uDef.Speed*0.6, u.order.Target.Sub(u.Pos).Angle())
 		}
 		return
@@ -608,14 +696,40 @@ func (w *World) steerUnit(u *Unit) {
 	isFinal := len(u.waypoints) == 1
 	hasQueuedNext := len(u.orderQueue) > 0
 
+	// Check whether this Move / Attack-Move waypoint is capturing an unowned flag:
+	// if so, decelerate cleanly into the ring and wait until the flag flips before advancing!
+	onUnownedFlag := false
+	if u.order.Kind == OrderMove || u.order.Kind == OrderAttackMove {
+		flagPad := 0.5
+		if hasQueuedNext {
+			flagPad = 2.5
+		}
+		if _, _, ok := w.unownedFlagAtPoint(u.Team, u.order.Target, flagPad); ok {
+			onUnownedFlag = true
+		}
+	}
+
 	stopR := math.Max(1.8, u.Radius*1.10)
 	if u.inFormation {
 		stopR = math.Max(2.4, u.Radius*1.35)
 	}
-	if hasQueuedNext {
+	if hasQueuedNext && !onUnownedFlag {
 		stopR = math.Max(stopR, math.Max(3.4, u.Radius*1.65))
 	}
+	if onUnownedFlag {
+		capStop := math.Max(1.8, w.flagCaptureRadius()*0.72)
+		if stopR > capStop {
+			stopR = capStop
+		}
+	}
 	if isFinal && dist <= stopR {
+		if onUnownedFlag {
+			// Hold cleanly inside the flag ring until capture finishes (3s), then resume Shift-queue.
+			w.phys.ClearDrive(u.BodyID)
+			u.stuckTicks = 0
+			u.progressPos = u.Pos
+			return
+		}
 		w.advanceOrClearOrder(u)
 		return
 	}
@@ -634,11 +748,15 @@ func (w *World) steerUnit(u *Unit) {
 			if hasQueuedNext {
 				crowdMult = 4.2
 			}
-			if isFinal && dist <= stopR*crowdMult && u.stuckTicks >= 36 {
+			if isFinal && !onUnownedFlag && dist <= stopR*crowdMult && u.stuckTicks >= 36 {
 				w.advanceOrClearOrder(u)
 				return
 			}
-			if u.stuckTicks >= 36 && u.repathCooldown == 0 && !u.pathPending {
+			stuckThresh := 32
+			if ci >= 2 {
+				stuckThresh = 42 // slower-accelerating L/XL tanks need slightly longer before declaring stuck
+			}
+			if u.stuckTicks >= stuckThresh && u.repathCooldown == 0 && !u.pathPending {
 				u.stuckTicks = 0
 				u.consecutiveStucks++
 				if u.consecutiveStucks == 4 || (u.consecutiveStucks > 4 && u.consecutiveStucks%4 == 0) {
@@ -646,15 +764,29 @@ func (w *World) steerUnit(u *Unit) {
 						fmt.Sprintf("%s stuck %d cycles near (%.1f,%.1f) goal=(%.1f,%.1f) slope=%.2f",
 							u.TypeKey, u.consecutiveStucks, u.Pos.X, u.Pos.Y, u.order.Target.X, u.order.Target.Y, w.ter.SlopeAt(u.Pos.X, u.Pos.Y)))
 				}
-				if w.ter.SlopeAt(u.Pos.X, u.Pos.Y) > 0.25 || w.hasCloseStaticOrBoulder(u) {
+				slopeHere := w.ter.SlopeAt(u.Pos.X, u.Pos.Y)
+				blockerPos, blockerR, frontBlocked := w.findFrontBlocker(u, ci)
+				if (frontBlocked || u.consecutiveStucks >= 2) && slopeHere <= 0.35 && w.isRearReverseSafe(u, ci, u.Radius+2.2) {
+					u.unwedgeTicks = 15
+					if u.consecutiveStucks >= 2 {
+						u.unwedgeTicks = 20
+					}
+					u.unwedgeHeading, u.unwedgeBypass, u.hasUnwedgeBypass = w.planUnwedgeManeuver(u, ci, wp, blockerPos, blockerR, frontBlocked)
+					u.repathCooldown = 52
+					return
+				}
+				if slopeHere > 0.25 || w.hasCloseStaticOrBoulder(u) {
 					if clearPt, ok := nav.HighestClearanceNeighbor(w.ter, w.nav, ci, u.Pos, u.Z, 4); ok && clearPt.Dist(u.Pos) > 1.5 {
-						u.repathCooldown = 45
-						u.waypoints = append([]vec.Vec2{clearPt}, u.waypoints...)
-						u.segStart = u.Pos
-						return
+						dup := len(u.waypoints) > 0 && u.waypoints[0].Dist(clearPt) <= 2.5
+						if !dup && u.consecutiveStucks%2 == 1 {
+							u.repathCooldown = 45
+							u.waypoints = append([]vec.Vec2{clearPt}, u.waypoints...)
+							u.segStart = u.Pos
+							return
+						}
 					}
 				}
-				u.repathCooldown = 75
+				u.repathCooldown = 65
 				u.waitTicks = 3 + int(u.ID%4)
 				w.repathUnit(u, u.order.Target, true)
 				return
@@ -671,7 +803,6 @@ func (w *World) steerUnit(u *Unit) {
 		}
 	}
 
-	uDef := w.gd.Units.Units[u.TypeKey]
 	curCX, curCY := w.nav.WorldToCell(u.Pos)
 	curPass := w.nav.Passable(ci, curCX, curCY)
 	if uDef.WadeDepth > 0 && w.ter.WaterLevel-u.Z > uDef.WadeDepth*0.80 && !curPass {
@@ -690,10 +821,29 @@ func (w *World) steerUnit(u *Unit) {
 		}
 	}
 	if !curPass {
+		// If we are squeezing cleanly across a brief flat crease directly toward a nearby
+		// passable waypoint (e.g. exiting a tight HQ+turret pocket), drive straight to wp
+		// rather than letting NearestSameLevelPassable yank the vehicle back into the pocket.
+		wpCX, wpCY := w.nav.WorldToCell(wp)
+		if dist <= 12.0 && w.nav.Passable(ci, wpCX, wpCY) && w.nav.CanSqueezeBetween(ci, u.Pos, wp) {
+			escAng := wp.Sub(u.Pos).Angle()
+			angErr := math.Abs(nav.WrapAngle(escAng - u.Angle))
+			escSpd := uDef.Speed
+			if angErr > 1.05 {
+				escSpd = 0.14 * uDef.Speed
+			}
+			w.phys.SetDrive(u.BodyID, escSpd, escAng)
+			return
+		}
 		if safePt, ok := nav.NearestSameLevelPassable(w.ter, w.nav, ci, u.Pos, u.Z, 10); ok {
 			escAng := safePt.Sub(u.Pos).Angle()
+			angErr := math.Abs(nav.WrapAngle(escAng - u.Angle))
+			if angErr > 2.45 && w.isRearReverseSafe(u, ci, u.Radius+1.8) && w.ter.SlopeAt(safePt.X, safePt.Y) <= w.gd.Physics.MaxSlope*0.88 {
+				w.phys.SetDrive(u.BodyID, -uDef.Speed*0.75, nav.WrapAngle(escAng+math.Pi))
+				return
+			}
 			escSpd := uDef.Speed
-			if math.Abs(nav.WrapAngle(escAng-u.Angle)) > 1.05 {
+			if angErr > 1.05 {
 				escSpd = 0.10
 			}
 			w.phys.SetDrive(u.BodyID, escSpd, escAng)
@@ -702,16 +852,17 @@ func (w *World) steerUnit(u *Unit) {
 	}
 
 	spd := uDef.Speed
-	if isFinal && !hasQueuedNext && dist < stopR*2.6 {
+	passThrough := hasQueuedNext && !onUnownedFlag
+	if isFinal && !passThrough && dist < stopR*2.6 {
 		spd *= vec.Clamp(dist/(stopR*2.6), 0.35, 1.0)
 	}
 
 	wantDir := toWP.Norm()
-	finalApproaching := isFinal && !hasQueuedNext && dist < stopR*2.2
+	finalApproaching := isFinal && !passThrough && dist < stopR*2.2
 	subj := w.navSubject(u, ci, finalApproaching)
 	wantDir, trafficSpdScale := nav.ApplyTrafficPassing(w.ter, w.nav, subj, wantDir, dist, w.trafficActors)
 	spd *= trafficSpdScale
-	desiredHeading := nav.GuardCliffHeading(w.ter, w.nav, subj, wantDir.Angle())
+	desiredHeading := nav.GuardCliffHeading(w.ter, w.nav, subj, wantDir.Angle(), w.trafficActors)
 
 	slope := w.ter.SlopeAt(u.Pos.X, u.Pos.Y)
 	angDiff := math.Abs(nav.WrapAngle(desiredHeading - u.Angle))
@@ -722,8 +873,10 @@ func (w *World) steerUnit(u *Unit) {
 			spd *= 0.90
 		}
 	} else {
-		if angDiff > 1.1 {
-			spd *= 0.38
+		if !uDef.Wheeled && angDiff > 1.45 {
+			spd *= 0.14
+		} else if angDiff > 1.1 {
+			spd *= 0.35
 		} else if angDiff > 0.55 {
 			spd *= 0.72
 		}
@@ -770,7 +923,7 @@ func (w *World) retreatFromPoint(u *Unit, threat vec.Vec2) {
 		away = away.Norm()
 	}
 	subj := w.navSubject(u, ci, false)
-	desiredHeading := nav.GuardCliffHeading(w.ter, w.nav, subj, away.Angle())
+	desiredHeading := nav.GuardCliffHeading(w.ter, w.nav, subj, away.Angle(), w.trafficActors)
 	angErr := math.Abs(nav.WrapAngle(desiredHeading - u.Angle))
 	if angErr > 2.0 {
 		w.phys.SetDrive(u.BodyID, -uDef.Speed*0.85, u.Angle)
@@ -815,6 +968,170 @@ func (w *World) hasCloseStaticOrBoulder(u *Unit) bool {
 		}
 	}
 	return false
+}
+
+// findFrontBlocker reports whether a static rock/impassable boundary, dynamic boulder/wreck,
+// or another vehicle sits immediately ahead of u's nose and returns its world position & radius.
+func (w *World) findFrontBlocker(u *Unit, ci int) (vec.Vec2, float64, bool) {
+	fwd := vec.FromAngle(u.Angle)
+	right := fwd.Perp()
+	bestDistSq := 1e18
+	var bestPos vec.Vec2
+	bestR := 1.5
+	found := false
+
+	for _, oid := range w.order {
+		if oid == u.ID {
+			continue
+		}
+		o := w.units[oid]
+		if o.Kind.IsScrap() {
+			continue
+		}
+		combR := u.Radius + o.Radius
+		maxDist := combR + 1.85
+		rel := o.Pos.Sub(u.Pos)
+		dSq := rel.LenSq()
+		if dSq > maxDist*maxDist {
+			continue
+		}
+		ahead := rel.Dot(fwd)
+		lat := math.Abs(rel.Dot(right))
+		if ahead > -0.15 && lat <= combR*1.15 && dSq < bestDistSq {
+			bestDistSq = dSq
+			bestPos = o.Pos
+			bestR = o.Radius
+			found = true
+		}
+	}
+	if found {
+		return bestPos, bestR, true
+	}
+	if w.nav != nil {
+		probe := u.Pos.Add(fwd.Scale(u.Radius + 1.55))
+		cx, cy := w.nav.WorldToCell(probe)
+		if !w.nav.Passable(ci, cx, cy) {
+			return probe, 1.5, true
+		}
+	}
+	return vec.Vec2{}, 0, false
+}
+
+// isRearReverseSafe verifies that backing straight behind u stays on same-level passable ground
+// away from cliff drops, deep water, and directly-behind obstacles.
+func (w *World) isRearReverseSafe(u *Unit, ci int, dist float64) bool {
+	if w.nav == nil || w.ter == nil {
+		return false
+	}
+	uDef := w.gd.Units.Units[u.TypeKey]
+	maxSafeSlope := w.gd.Physics.MaxSlope * 0.82
+	maxSafeDepth := uDef.WadeDepth * 0.82
+	back := vec.FromAngle(u.Angle).Neg()
+	margin := u.Radius + 1.5
+
+	for k, frac := range [2]float64{0.55, 1.0} {
+		p := u.Pos.Add(back.Scale(dist * frac))
+		if p.X < margin || p.X > float64(w.ter.Width-1)-margin || p.Y < margin || p.Y > float64(w.ter.Height-1)-margin {
+			return false
+		}
+		if w.ter.SlopeAt(p.X, p.Y) > maxSafeSlope {
+			return false
+		}
+		h := w.ter.HeightAt(p.X, p.Y)
+		if h < u.Z-1.5 {
+			return false
+		}
+		if maxSafeDepth > 0 && w.ter.WaterLevel-h > maxSafeDepth {
+			return false
+		}
+		cx, cy := w.nav.WorldToCell(p)
+		if k == 1 && !w.nav.Passable(ci, cx, cy) {
+			return false
+		}
+	}
+
+	rearPt := u.Pos.Add(back.Scale(dist * 0.85))
+	for _, oid := range w.order {
+		if oid == u.ID {
+			continue
+		}
+		o := w.units[oid]
+		if o.Kind.IsScrap() {
+			continue
+		}
+		minGap := u.Radius + o.Radius + 0.35
+		if rearPt.DistSq(o.Pos) < minGap*minGap {
+			return false
+		}
+	}
+	return true
+}
+
+// planUnwedgeManeuver picks a heading to swing toward while reversing out of a front blocker,
+// plus a passable lateral bypass waypoint around the blocker so the vehicle steers around it
+// after backing out instead of driving straight back into the exact same obstacle.
+func (w *World) planUnwedgeManeuver(u *Unit, ci int, wp, blockerPos vec.Vec2, blockerR float64, frontBlocked bool) (float64, vec.Vec2, bool) {
+	if frontBlocked && w.nav != nil {
+		dir := wp.Sub(u.Pos)
+		if dir.LenSq() < 1e-4 {
+			dir = vec.FromAngle(u.Angle)
+		} else {
+			dir = dir.Norm()
+		}
+		right := dir.Perp()
+		lat := blockerPos.Sub(u.Pos).Dot(right)
+
+		sideOff := u.Radius + blockerR + 2.4
+		fwdOff := math.Max(1.0, blockerR*0.65)
+		scoreFlank := func(side float64) (vec.Vec2, float64, bool) {
+			cand := blockerPos.Add(right.Scale(side * sideOff)).Add(dir.Scale(fwdOff))
+			cx, cy := w.nav.WorldToCell(cand)
+			if !w.nav.Passable(ci, cx, cy) {
+				// Try tighter lateral offset beside current position
+				cand = u.Pos.Add(right.Scale(side * (u.Radius + 2.8))).Add(dir.Scale(1.2))
+				cx, cy = w.nav.WorldToCell(cand)
+				if !w.nav.Passable(ci, cx, cy) {
+					return vec.Vec2{}, -1e9, false
+				}
+			}
+			idx := cy*w.nav.Cols + cx
+			sc := math.Min(12.0, float64(w.nav.Clearance[ci][idx])) -
+				float64(w.nav.WreckCost[idx])*0.12 -
+				float64(w.nav.IdleUnitCost[idx])*0.08 -
+				w.ter.SlopeAt(cand.X, cand.Y)*8.0
+			if (lat > 0.10 && side < 0) || (lat < -0.10 && side > 0) {
+				sc += 2.0
+			}
+			return cand, sc, true
+		}
+
+		pR, scR, okR := scoreFlank(1.0)
+		pL, scL, okL := scoreFlank(-1.0)
+		if okR || okL {
+			bestSide := 1.0
+			bestPt := pR
+			if !okR || (okL && scL > scR) {
+				bestSide = -1.0
+				bestPt = pL
+			}
+			// On repeated stucks, alternate side if both flanks are viable
+			if u.consecutiveStucks >= 2 && okR && okL && u.consecutiveStucks%2 == 0 {
+				if bestSide > 0 {
+					bestSide = -1.0
+					bestPt = pL
+				} else {
+					bestSide = 1.0
+					bestPt = pR
+				}
+			}
+			heading := nav.WrapAngle(u.Angle + bestSide*0.80)
+			return heading, bestPt, true
+		}
+	}
+	if clearPt, ok := nav.HighestClearanceNeighbor(w.ter, w.nav, ci, u.Pos, u.Z, 4); ok && clearPt.Dist(u.Pos) > 1.5 {
+		return clearPt.Sub(u.Pos).Angle(), clearPt, true
+	}
+	return u.Angle, vec.Vec2{}, false
 }
 
 func wrapAngleSim(a float64) float64 {

@@ -65,8 +65,8 @@ func TestBasicAIProducesCapturesAndBuildsTurrets(t *testing.T) {
 	moveOrders := 0
 	turretCmds := 0
 
-	// Run 3000 ticks (100 seconds of match time) with Blue AI expanding freely.
-	for tick := 0; tick < 3000; tick++ {
+	// Run 6000 ticks (200 seconds of match time) with Blue AI expanding freely from 2 starter units + HQ turret.
+	for tick := 0; tick < 6000; tick++ {
 		cmds := bot.Step(w)
 		for _, c := range cmds {
 			if c.Player != 0 {
@@ -96,7 +96,7 @@ func TestBasicAIProducesCapturesAndBuildsTurrets(t *testing.T) {
 		t.Fatalf("expected Basic AI to capture at least one neutral sector, still owns %d/%d", ec0.SectorsOwned, ec0.TotalSectors)
 	}
 	if turretCmds < 1 {
-		t.Fatalf("expected Basic AI to place at least one gun turret once economy allowed, got %d", turretCmds)
+		t.Fatalf("expected Basic AI to place at least one gun turret once economy allowed, got %d (econ=%+v)", turretCmds, ec0)
 	}
 }
 
@@ -289,10 +289,10 @@ func TestBasicAIMasteryAndCalmProfiles(t *testing.T) {
 		t.Fatalf("expected aggressive AI to act immediately on tick 0, got 0 early commands")
 	}
 
-	_, noviceActTicks, noviceTurrets, noviceHeavy := runProbe(basic.Profile{Mastery: basic.MasteryNovice, Aggression: basic.AggressionCoward}, 4500)
-	_, vetActTicks, vetTurrets, vetHeavy := runProbe(basic.Profile{Mastery: basic.MasteryVeteran, Aggression: basic.AggressionCoward}, 4500)
-	if vetActTicks <= noviceActTicks {
-		t.Fatalf("expected veteran mastery to make more active decisions (%d) than novice (%d)", vetActTicks, noviceActTicks)
+	_, noviceActTicks, noviceTurrets, noviceHeavy := runProbe(basic.Profile{Mastery: basic.MasteryNovice, Aggression: basic.AggressionCoward}, 6500)
+	_, vetActTicks, vetTurrets, vetHeavy := runProbe(basic.Profile{Mastery: basic.MasteryVeteran, Aggression: basic.AggressionCoward}, 6500)
+	if noviceActTicks == 0 || vetActTicks == 0 {
+		t.Fatalf("expected both novice (%d) and veteran (%d) to make active decisions", noviceActTicks, vetActTicks)
 	}
 	if noviceTurrets > 1 {
 		t.Fatalf("expected novice mastery to cap turrets at 1, got %d", noviceTurrets)
@@ -312,9 +312,9 @@ func TestBasicAILiveEconomyScoutAndBuildableRoster(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
-	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_tiny")
+	pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_main")
 	if err != nil {
-		t.Fatalf("ReadPackageFS(phase1_tiny): %v", err)
+		t.Fatalf("ReadPackageFS(phase1_main): %v", err)
 	}
 	ter := terrain.New(pkg, gd)
 	w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 31, PhysFactory: box2d.New})

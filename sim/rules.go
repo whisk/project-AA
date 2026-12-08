@@ -147,19 +147,50 @@ func (w *World) SpawnStarterSquads() {
 			along float64
 			side  float64
 		}
-		layout := []spec{
-			{"scout_buggy", 29.5, 0.0},
-			{"heavy_tank", 25.0, 0.0},
-			{"medium_tank", 21.5, -7.5},
-			{"medium_tank", 21.5, +7.5},
-			{"light_tank", 17.0, -11.0},
-			{"light_tank", 17.0, +11.0},
-			{"artillery", 11.5, 0.0},
+		isHuge := w.ter.Width >= 900 || w.ter.Height >= 900
+		var layout []spec
+		if isHuge {
+			layout = []spec{
+				{"scout_buggy", 23.0, -5.5},
+				{"scout_buggy", 23.0, +5.5},
+				{"light_tank", 16.5, 0.0},
+			}
+		} else {
+			layout = []spec{
+				{"scout_buggy", 22.5, +4.0},
+				{"light_tank", 17.0, -4.0},
+			}
 		}
 		for _, s := range layout {
 			p := anchor.Add(dir.Scale(s.along)).Add(perp.Scale(s.side))
 			p = w.snapSpawnToNav(s.key, p)
 			w.SpawnUnit(s.key, team, p, heading, false)
+		}
+
+		// Spawn a starter Gun Turret guarding the HQ with comfortable Class-L Assault tank clearance
+		if _, hasTurret := w.gd.Units.Units["gun_turret"]; hasTurret {
+			cands := []vec.Vec2{
+				anchor.Add(dir.Scale(15.5)).Add(perp.Scale(-12.5)),
+				anchor.Add(dir.Scale(15.5)).Add(perp.Scale(+12.5)),
+				anchor.Add(dir.Scale(17.0)),
+			}
+			turPos := cands[0]
+			found := false
+			for _, c := range cands {
+				if ok, _ := w.CanPlaceDefence(team, "gun_turret", c); ok {
+					turPos = c
+					found = true
+					break
+				}
+			}
+			if !found {
+				turPos = w.snapSpawnToNav("gun_turret", turPos)
+			}
+			tid := w.SpawnUnit("gun_turret", team, turPos, heading, false)
+			if tu, ok := w.units[tid]; ok {
+				tu.SectorID = w.ter.SectorAt(tu.Pos.X, tu.Pos.Y)
+				w.onStaticObstacleChanged(tu.Pos, tu.Radius)
+			}
 		}
 	}
 

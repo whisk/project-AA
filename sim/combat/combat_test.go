@@ -198,3 +198,29 @@ func TestWeaponGravityScalesHighArcSpeed(t *testing.T) {
 		t.Fatalf("expected high-ground max-range artillery shot (214.5u) to remain solvable")
 	}
 }
+
+func TestFacingArmor5050HullAndTurret(t *testing.T) {
+	fa := data.FacingArmorConfig{Front: 0.75, Side: 1.60, Rear: 2.20}
+	// Projectile traveling east (+X) strikes a west-facing target (angle=Pi) in the front,
+	// a south-facing target (angle=Pi/2) in the side, and an east-facing target (angle=0) in the rear.
+	hitVel := vec.V2(120, 0)
+
+	cases := []struct {
+		name   string
+		hull   float64
+		turret float64
+		want   float64
+	}{
+		{"front_hull_and_turret", math.Pi, math.Pi, 0.75},
+		{"side_hull_front_turret", math.Pi * 0.5, math.Pi, 0.5*1.60 + 0.5*0.75},
+		{"front_hull_rear_turret", math.Pi, 0.0, 0.5*0.75 + 0.5*2.20},
+		{"side_hull_and_turret", math.Pi * 0.5, -math.Pi * 0.5, 1.60},
+		{"rear_hull_and_turret", 0.0, 0.0, 2.20},
+	}
+	for _, tc := range cases {
+		got := FacingArmorMultiplier(tc.hull, tc.turret, hitVel, fa)
+		if math.Abs(got-tc.want) > 1e-6 {
+			t.Errorf("%s: FacingArmorMultiplier = %.4f, want %.4f", tc.name, got, tc.want)
+		}
+	}
+}

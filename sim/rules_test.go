@@ -142,3 +142,120 @@ func TestFactoryRolloutSceneOpensBayDoorAndSpawnsUnits(t *testing.T) {
 		t.Fatalf("expected factory rollout scene to open bay doors (%v) and roll out vehicles (%v)", sawDoorOpen, sawRollout)
 	}
 }
+
+func TestDefaultStarterCrewsByMapSize(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	checkMap := func(mapName string, wantBuggies, wantLights int) {
+		t.Helper()
+		pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/"+mapName)
+		if err != nil {
+			t.Fatalf("ReadPackageFS(%s): %v", mapName, err)
+		}
+		ter := terrain.New(pkg, gd)
+		w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 91, PhysFactory: box2d.New})
+		defer w.Destroy()
+		w.SpawnStarterSquads()
+
+		for team := 0; team < 2; team++ {
+			buggies, lights, others, turrets := 0, 0, 0, 0
+			var hqPos vec.Vec2
+			var turPos vec.Vec2
+			for _, u := range w.Units() {
+				if u.Team != team || !u.Kind.IsAlive() {
+					continue
+				}
+				if u.IsHQ {
+					hqPos = u.Pos
+				} else if u.TypeKey == "gun_turret" {
+					if u.UnderConstruction {
+						t.Fatalf("%s team %d starter HQ turret should start fully built", mapName, team)
+					}
+					turrets++
+					turPos = u.Pos
+				}
+				if u.Kind != sim.EntityVehicle {
+					continue
+				}
+				switch u.TypeKey {
+				case "scout_buggy":
+					buggies++
+				case "light_tank":
+					lights++
+				default:
+					others++
+				}
+			}
+			if buggies != wantBuggies || lights != wantLights || others != 0 {
+				t.Fatalf("%s team %d starter crew = (%d buggies, %d lights, %d others), want (%d, %d, 0)",
+					mapName, team, buggies, lights, others, wantBuggies, wantLights)
+			}
+			if turrets != 1 || turPos.Dist(hqPos) > 26.0 {
+				t.Fatalf("%s team %d expected 1 starter turret near HQ (got %d, dist=%.1f)", mapName, team, turrets, turPos.Dist(hqPos))
+			}
+		}
+	}
+	checkMap("phase1_tiny", 1, 1)
+	checkMap("phase1_main", 1, 1)
+	checkMap("phase1_huge", 2, 1)
+}
+
+func TestBuggyMachinegunVsSoftAndArmoredTargets(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	// Build a clean flat open arena with combat enabled (no hills or obstacles blocking LOF).
+	wBase, _, err := sim.BuildSandboxScene("factory", 101, gd, box2d.New)
+	if err != nil {
+		t.Fatalf("BuildSandboxScene: %v", err)
+	}
+	flatTer := wBase.Terrain()
+	wBase.Destroy()
+
+	// 1. Buggy vs enemy Buggy (soft) on flat open ground: rapid MG bullets should shred it quickly
+	wSoft := sim.NewWorld(flatTer, gd, sim.WorldConfig{Seed: 101, PhysFactory: box2d.New})
+	defer wSoft.Destroy()
+	b0 := wSoft.SpawnUnit("scout_buggy", 0, vec.V2(50, 90), 0, false)
+	b1 := wSoft.SpawnUnit("scout_buggy", 1, vec.V2(74, 90), 0, false)
+	wSoft.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 0, UnitIDs: []uint32{b0}})
+	wSoft.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{b1}})
+	softKilled := false
+	for tick := 0; tick < 120; tick++ {
+		wSoft.Step()
+		alive := false
+		for _, u := range wSoft.Units() {
+			if u.ID == b1 && u.Kind.IsAlive() {
+				alive = true
+			}
+		}
+		if !alive {
+			softKilled = true
+			break
+		}
+	}
+	if !softKilled {
+		t.Fatalf("expected scout_buggy MG to shred enemy soft-armored scout_buggy within 4s")
+	}
+
+	// 2. Buggy vs Assault Tank front (armored) on flat open ground: barely scratches HP
+	wArm := sim.NewWorld(flatTer, gd, sim.WorldConfig{Seed: 102, PhysFactory: box2d.New})
+	defer wArm.Destroy()
+	b2 := wArm.SpawnUnit("scout_buggy", 0, vec.V2(50, 90), 0, false)
+	tank := wArm.SpawnUnit("heavy_tank", 1, vec.V2(74, 90), 3.14159265, false)
+	wArm.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 0, UnitIDs: []uint32{b2}})
+	wArm.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{tank}})
+	for tick := 0; tick < 60; tick++ {
+		wArm.Step()
+	}
+	for _, u := range wArm.Units() {
+		if u.ID == tank {
+			lost := u.MaxHP - u.HP
+			if lost <= 0 || lost > 20.0 {
+				t.Fatalf("buggy MG dealt %.1f dmg to Assault Tank front in 2s (expected tiny scratch 0 < dmg <= 20)", lost)
+			}
+		}
+	}
+}

@@ -581,7 +581,7 @@ func (w *World) stepCombat(dt float64) {
 			if salvo < 1 {
 				salvo = 1
 			}
-			barrelSpacing := 0.76 // matches ±0.38u twin-barrel spacing in client/render/units.go
+			barrelSpacing := 0.54 // matches ±0.27u twin-barrel spacing in client/render/models/heavy_tank.go
 			if u.TypeKey == "super_heavy_tank" {
 				barrelSpacing = 1.20
 			}
@@ -741,13 +741,36 @@ func (w *World) stepCombat(dt float64) {
 	}
 }
 
+func (w *World) effectiveDirectDamage(p *combat.Projectile, target *Unit) float64 {
+	dmg := p.Damage
+	if dmg <= 0 || target == nil {
+		return 0
+	}
+	wDef := w.gd.Weapons.Weapons[p.WeaponKey]
+	uDef := w.gd.Units.Units[target.TypeKey]
+
+	// 1. Small-arms / anti-soft weapons deal reduced damage against armored targets (tanks, turrets, structures).
+	if wDef.ArmoredMult > 0 && !uDef.IsSoftArmor() {
+		dmg *= wDef.ArmoredMult
+	}
+
+	// 2. Directional 50/50 hull + turret armor on living mobile vehicles (front / side / rear).
+	if target.Kind == EntityVehicle && p.Vel.LenSq() > 1e-4 {
+		dmg *= combat.FacingArmorMultiplier(target.Angle, target.TurretAngle, p.Vel, w.gd.Weapons.FacingArmor)
+	}
+	return dmg
+}
+
 func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult) {
-	// 1. Direct entity hit takes full shell damage (no double-counting with blast splash)
+	isBullet := p.Kind == "bullet"
+
+	// 1. Direct entity hit takes scaled shell/bullet damage (no double-counting with blast splash)
 	var directID uint32
 	if hit.Kind == combat.HitEntity && hit.EntityID != 0 {
 		directID = hit.EntityID
 		if u, ok := w.units[directID]; ok && !u.Indestructible {
-			w.applyStructureOrUnitDamage(u, p.Damage)
+			dmg := w.effectiveDirectDamage(p, u)
+			w.applyStructureOrUnitDamage(u, dmg)
 			u.lastBlastPos = hit.Pos
 			u.hasBlastPos = true
 			u.lastBreakCause = BreakInternalCookOff
@@ -756,10 +779,30 @@ func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult
 			} else {
 				u.lastHitDir = w.randDir()
 			}
-			u.lastHitStrength = vec.Clamp(p.BlastImpulse/180.0, 0.35, 1.0)
-			u.blastKickTick = w.tick
-			w.kickBlastSuspension(u, u.lastHitStrength*0.85)
+			if isBullet {
+				u.lastHitStrength = 0.15
+			} else {
+				u.lastHitStrength = vec.Clamp(p.BlastImpulse/180.0, 0.35, 1.0)
+				u.blastKickTick = w.tick
+				w.kickBlastSuspension(u, u.lastHitStrength*0.85)
+			}
 		}
+	}
+
+	// Small-arms bullets do not create explosive radial shockwaves or cannon fireballs.
+	if isBullet {
+		bedZ := w.ter.HeightAt(hit.Pos.X, hit.Pos.Y)
+		if hit.Kind == combat.HitWater || bedZ < w.ter.WaterLevel-0.05 {
+			w.blasts = append(w.blasts, BlastEvent{
+				Tick:       w.tick,
+				Pos:        hit.Pos,
+				Z:          w.ter.WaterLevel + 0.10,
+				Radius:     0.65,
+				InWater:    true,
+				SplashOnly: true,
+			})
+		}
+		return
 	}
 
 	// 2. Radial blast knockback + splash damage (including friendly fire, water damping, terrain occlusion)

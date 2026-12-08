@@ -22,6 +22,7 @@ type WeaponDef struct {
 	Range         float64 `json:"range"`
 	MinRange      float64 `json:"minRange"`
 	Damage        float64 `json:"damage"`
+	ArmoredMult   float64 `json:"armoredMult,omitempty"` // optional damage multiplier vs armored targets (0 or 1 = full; <1 for small-arms MG)
 	Salvo         int     `json:"salvo"`
 	SalvoDelaySec float64 `json:"salvoDelaySec"` // 0 = simultaneous strictly-parallel salvo; > 0 = staggered alternating barrels
 	ReloadSec     float64 `json:"reloadSec"`

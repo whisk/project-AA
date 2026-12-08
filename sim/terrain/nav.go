@@ -269,6 +269,9 @@ func (ng *NavGrid) UpdateStaticObstacles(minX, minY, maxX, maxY float64, activeS
 }
 
 // SetWreckFootprints updates the dynamic wreck/boulder traversal penalty layer in O(wrecks) time.
+// Uses a high-cost inner core matching the obstacle body plus a softer outer clearance skirt so
+// S/M paths route cleanly past boulders & wrecks instead of grazing their corners, while still
+// permitting passage through narrow gaps when no open detour exists.
 func (ng *NavGrid) SetWreckFootprints(wrecks []WreckFootprint) {
 	for _, idx := range ng.stampedWrecks {
 		ng.WreckCost[idx] = 0
@@ -277,22 +280,31 @@ func (ng *NavGrid) SetWreckFootprints(wrecks []WreckFootprint) {
 
 	cs := float64(NavCellSize)
 	for _, wr := range wrecks {
-		rad := wr.Radius + 1.1
-		c0 := clampInt(int(math.Floor((wr.Pos.X-rad)/cs)), 0, ng.Cols-1)
-		c1 := clampInt(int(math.Floor((wr.Pos.X+rad)/cs)), 0, ng.Cols-1)
-		r0 := clampInt(int(math.Floor((wr.Pos.Y-rad)/cs)), 0, ng.Rows-1)
-		r1 := clampInt(int(math.Floor((wr.Pos.Y+rad)/cs)), 0, ng.Rows-1)
-		pen := uint8(60)
+		coreRad := wr.Radius + 1.1
+		outerRad := wr.Radius + 2.0
+		c0 := clampInt(int(math.Floor((wr.Pos.X-outerRad)/cs)), 0, ng.Cols-1)
+		c1 := clampInt(int(math.Floor((wr.Pos.X+outerRad)/cs)), 0, ng.Cols-1)
+		r0 := clampInt(int(math.Floor((wr.Pos.Y-outerRad)/cs)), 0, ng.Rows-1)
+		r1 := clampInt(int(math.Floor((wr.Pos.Y+outerRad)/cs)), 0, ng.Rows-1)
+		corePen := uint8(80)
+		outerPen := uint8(40)
 		if wr.Mass >= 50 {
-			pen = 140 // heavy wrecks & boulders strongly encourage S/M detouring
+			corePen = 140 // heavy wrecks & boulders strongly encourage S/M detouring
+			outerPen = 65
 		}
-		radSq := rad * rad
+		coreRadSq := coreRad * coreRad
+		outerRadSq := outerRad * outerRad
 		for cy := r0; cy <= r1; cy++ {
 			wy := float64(cy)*cs + cs*0.5
 			for cx := c0; cx <= c1; cx++ {
 				wx := float64(cx)*cs + cs*0.5
 				dx, dy := wx-wr.Pos.X, wy-wr.Pos.Y
-				if dx*dx+dy*dy <= radSq {
+				dSq := dx*dx + dy*dy
+				if dSq <= outerRadSq {
+					pen := outerPen
+					if dSq <= coreRadSq {
+						pen = corePen
+					}
 					idx := cy*ng.Cols + cx
 					if ng.WreckCost[idx] == 0 {
 						ng.stampedWrecks = append(ng.stampedWrecks, idx)
@@ -590,6 +602,43 @@ func (ng *NavGrid) nearestMatchingCell(ci, cx, cy int, wantComp int32, maxR int)
 		}
 	}
 	return bestX, bestY, bestX >= 0
+}
+
+// CanSqueezeBetween reports whether a unit of class ci can physically exit a tight clearance crease
+// (e.g. a diagonal 1-cell NavGrid pinch between an HQ and a nearby turret) along a short straight
+// segment a -> b without crossing cliffs, deep water, solid obstacle cores, or steep vertical lips.
+func (ng *NavGrid) CanSqueezeBetween(ci int, a, b vec.Vec2) bool {
+	dist := a.Dist(b)
+	if dist > 14.0 {
+		return false
+	}
+	if dist < 0.5 {
+		return true
+	}
+	wadeMax := float32(ng.ClassWadeDepth[ci] * 0.90)
+	// Physical hull half-width clearance floor (tighter than conservative NavGrid ClassRadii,
+	// yet strictly outside solid static structures/rocks).
+	minPhysClr := float32(math.Max(1.15, ng.ClassRadii[ci]*0.58))
+	steps := int(math.Ceil(dist / 0.75))
+	prevH := ng.Ter.HeightAt(a.X, a.Y)
+	for i := 1; i <= steps; i++ {
+		t := float64(i) / float64(steps)
+		p := a.Lerp(b, t)
+		cx, cy := ng.WorldToCell(p)
+		idx := cy*ng.Cols + cx
+		if ng.BaseBlocked[idx] || ng.ObstacleMask[idx] > 0 || ng.WaterDepth[idx] > wadeMax {
+			return false
+		}
+		if ng.Clearance[ci][idx] < minPhysClr {
+			return false
+		}
+		h := ng.Ter.HeightAt(p.X, p.Y)
+		if math.Abs(h-prevH) > 1.25 {
+			return false
+		}
+		prevH = h
+	}
+	return true
 }
 
 // HasLineOfSight tests whether a straight segment from a to b stays inside passable,

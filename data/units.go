@@ -36,6 +36,7 @@ type UnitDef struct {
 	Name            string        `json:"name"`
 	Class           SizeClass     `json:"class"`
 	Movement        MovementClass `json:"movement"`
+	Armor           string        `json:"armor,omitempty"` // "soft" (buggies, future robots) or default "armored" (tanks, structures)
 	Wheeled         bool          `json:"wheeled"`
 	Static          bool          `json:"static"`
 	IsEngineer      bool          `json:"isEngineer"`
@@ -67,6 +68,12 @@ func (u UnitDef) EffectiveModelKey(fallbackTypeKey string) string {
 		return u.ModelKey
 	}
 	return fallbackTypeKey
+}
+
+// IsSoftArmor reports whether u is unarmored / soft-skinned (e.g. buggies, infantry/robots),
+// taking full damage from small-arms machineguns.
+func (u UnitDef) IsSoftArmor() bool {
+	return u.Armor == "soft"
 }
 
 // UnitsConfig holds size-class radii and unit definitions.

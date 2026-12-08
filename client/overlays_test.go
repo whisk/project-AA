@@ -2,8 +2,10 @@ package client
 
 import (
 	"math"
+	"strings"
 	"testing"
 
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim"
 )
 
@@ -209,5 +211,51 @@ func TestFactoryPopupAndIdleFactories(t *testing.T) {
 	idleFacs := collectIdleFactories(snaps, 0)
 	if len(idleFacs) != 2 || idleFacs[0].ID != 1 || idleFacs[1].ID != 5 {
 		t.Fatalf("collectIdleFactories returned %v, want IDs [1 5]", idleFacs)
+	}
+}
+
+func TestBuildUnitTooltipInfoAndSelectionSummary(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	buggy := &sim.UnitSnapshot{ID: 1, Kind: sim.EntityVehicle, TypeKey: "scout_buggy", Team: 0, HP: 85, MaxHP: 85}
+	infoB := buildUnitTooltipInfo(buggy, gd, 0)
+	if infoB.Title != "Scout buggy" || infoB.Badge != "BLUE" || !infoB.ShowHP {
+		t.Fatalf("unexpected buggy tooltip: %+v", infoB)
+	}
+	if !strings.Contains(infoB.Line2, "MG") || !strings.Contains(infoB.Line2, "anti-soft") {
+		t.Fatalf("expected buggy MG anti-soft line, got %q", infoB.Line2)
+	}
+
+	enemyFac := &sim.UnitSnapshot{
+		ID: 2, Kind: sim.EntityStructure, TypeKey: "factory", Team: 1,
+		IsFactory: true, Indestructible: true,
+		BuildQueue: []string{"heavy_tank"}, BuildTimeLeftSec: 44.2,
+	}
+	infoEF := buildUnitTooltipInfo(enemyFac, gd, 0)
+	if infoEF.Title != "Factory" || infoEF.Badge != "RED" {
+		t.Fatalf("unexpected enemy factory tooltip: %+v", infoEF)
+	}
+	if strings.Contains(infoEF.Line1, "Assault") || !strings.Contains(infoEF.Line1, "0:45") {
+		t.Fatalf("enemy factory tooltip should show countdown without leaking unit type, got %q", infoEF.Line1)
+	}
+
+	ownFac := &sim.UnitSnapshot{
+		ID: 3, Kind: sim.EntityStructure, TypeKey: "factory", Team: 0,
+		IsFactory: true, Indestructible: true,
+		BuildQueue: []string{"medium_tank"}, BuildTimeLeftSec: 29.1,
+	}
+	infoOF := buildUnitTooltipInfo(ownFac, gd, 0)
+	if !strings.Contains(infoOF.Line1, "Battle tank") || !strings.Contains(infoOF.Line1, "0:30") {
+		t.Fatalf("own factory tooltip should show unit name + countdown, got %q", infoOF.Line1)
+	}
+
+	title, summary := buildSelectionSummaryLines([]*sim.UnitSnapshot{
+		{TypeKey: "light_tank"}, {TypeKey: "scout_buggy"}, {TypeKey: "scout_buggy"},
+	}, gd)
+	if title != "Selected (3)" || summary != "2x Scout buggy, 1x Light tank" {
+		t.Fatalf("unexpected selection summary: (%q, %q)", title, summary)
 	}
 }

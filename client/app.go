@@ -477,6 +477,13 @@ func Run(view sim.View, cfg AppConfig) error {
 			ph := uiCtx.S(28)
 			uiCtx.Badge(ui.R((uiCtx.ScreenW-pw)*0.5, uiCtx.S(14), pw, ph), "PAUSED", rl.NewColor(210, 62, 54, 225), rl.RayWhite)
 		}
+		if len(snaps) > 0 && !showHelp {
+			tipTeam := 0
+			if cfg.Sandbox || cfg.Spectator {
+				tipTeam = -1
+			}
+			drawUnitHoverAndSelectionTooltip(uiCtx, view, snaps, alpha, hoverPos, hoverOK, cam, sel, topOffset, tipTeam)
+		}
 
 		if perfMode > 0 {
 			perfTopY := int32(10)

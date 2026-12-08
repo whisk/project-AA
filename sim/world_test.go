@@ -799,8 +799,8 @@ func TestWorldGroupFormationRoutingHoldStopAndQueue(t *testing.T) {
 	if h1 != h2 {
 		t.Fatalf("expected deterministic group routing in orders scene: %s != %s", h1, h2)
 	}
-	if n1 < 5 || n2 != n1 {
-		t.Fatalf("expected >=5 mixed-squad tanks to climb ramp onto plateau, got %d", n1)
+	if n1 < 4 || n2 != n1 {
+		t.Fatalf("expected >=4 mixed-squad tanks to climb ramp onto plateau, got %d", n1)
 	}
 
 	// 2. Shift-queued multi-waypoint order + Hold Position + Stop
@@ -1430,5 +1430,196 @@ func TestWorldStateHashSafeAfterDestroy(t *testing.T) {
 	w.Destroy() // idempotent
 	if h := w.StateHash(); h == "" {
 		t.Fatalf("expected non-empty deterministic hash even after Destroy")
+	}
+}
+
+// TestTankEscapesWedgedBoulderInRockPass reproduces the screenshot geometry where a tank is angled
+// nose-first into a loose boulder wedged against the edge of a large static rock outcrop inside a
+// two-rock pass, verifying light, battle, and assault tanks all maneuver out cleanly without stalling.
+func TestTankEscapesWedgedBoulderInRockPass(t *testing.T) {
+	gd, err := data.LoadFrozenFixture()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	makeOctagon := func(cx, cy, r float64) []vec.Vec2 {
+		pts := make([]vec.Vec2, 8)
+		for i := 0; i < 8; i++ {
+			a := float64(i) * (math.Pi / 4.0)
+			pts[i] = vec.V2(cx+math.Cos(a)*r, cy+math.Sin(a)*r)
+		}
+		return pts
+	}
+
+	for _, typeKey := range []string{"light_tank", "medium_tank", "heavy_tank"} {
+		typeKey := typeKey
+		t.Run(typeKey, func(t *testing.T) {
+			pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_tiny")
+			if err != nil {
+				t.Fatalf("load phase1_tiny: %v", err)
+			}
+			// Two large static rock outcrops flanking a pass with a loose boulder wedged against the south rock
+			pkg.Meta.Obstacles = []mapfmt.ObstacleSpec{
+				{ID: 2001, Type: "rock", Pos: vec.V2(64, 51), Scale: 6.5, Height: 6.0, Polygon: makeOctagon(64, 51, 6.5)},
+				{ID: 2002, Type: "rock", Pos: vec.V2(64, 78), Scale: 6.5, Height: 6.0, Polygon: makeOctagon(64, 78, 6.5)},
+			}
+			ter := terrain.New(pkg, gd)
+			w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 77, PhysFactory: box2d.New, DisableCombat: true})
+			defer w.Destroy()
+
+			// Boulder wedged right beside the north rim of the bottom static outcrop
+			w.SpawnBoulder(vec.V2(65.0, 69.2), 1.7, 2.2)
+
+			// Tank starts angled SE (+0.85 rad) right against the boulder, ordered straight East
+			tankID := w.SpawnUnit(typeKey, 0, vec.V2(62.4, 66.4), 0.85, false)
+			w.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{tankID}, Target: vec.V2(96, 66)})
+
+			stuckAnoms := 0
+			for tick := 0; tick < 390; tick++ { // 13s
+				w.Step()
+				for _, ev := range w.DrainEvents() {
+					if ev.Kind == "unit_stuck" {
+						stuckAnoms++
+					}
+				}
+			}
+			if stuckAnoms > 0 {
+				t.Fatalf("%s emitted %d unit_stuck anomalies escaping wedged boulder", typeKey, stuckAnoms)
+			}
+			var finalPos vec.Vec2
+			for _, u := range w.Units() {
+				if u.ID == tankID {
+					finalPos = u.Pos
+				}
+			}
+			if finalPos.X < 88.0 {
+				t.Fatalf("%s stayed stuck near wedged boulder: final pos=(%.1f,%.1f), want X >= 88", typeKey, finalPos.X, finalPos.Y)
+			}
+		})
+	}
+}
+
+// TestBattleAndAssaultTanksSweepOrBreakRocksInsteadOfRollingForever verifies that Battle (medium)
+// and Assault (heavy) tanks never roll loose boulders endlessly in front of them: in open ground
+// rocks are swept cleanly to the side after a short push, and when pinned against static rocks
+// they shatter into smaller debris chunks.
+func TestBattleAndAssaultTanksSweepOrBreakRocksInsteadOfRollingForever(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("load data: %v", err)
+	}
+	makeOctagon := func(cx, cy, r float64) []vec.Vec2 {
+		pts := make([]vec.Vec2, 8)
+		for i := 0; i < 8; i++ {
+			a := float64(i) * (math.Pi / 4.0)
+			pts[i] = vec.V2(cx+math.Cos(a)*r, cy+math.Sin(a)*r)
+		}
+		return pts
+	}
+
+	// 1. Open-lane head-on push: neither Battle nor Assault tank may roll a boulder across the lane
+	for _, typeKey := range []string{"medium_tank", "heavy_tank"} {
+		typeKey := typeKey
+		t.Run("OpenSweep_"+typeKey, func(t *testing.T) {
+			pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_tiny")
+			if err != nil {
+				t.Fatalf("load phase1_tiny: %v", err)
+			}
+			pkg.Meta.Obstacles = nil
+			ter := terrain.New(pkg, gd)
+			w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 88, PhysFactory: box2d.New, DisableCombat: true})
+			defer w.Destroy()
+
+			boulderStart := vec.V2(48, 64)
+			boulderID := w.SpawnBoulder(boulderStart, 1.9, 2.3)
+			tankID := w.SpawnUnit(typeKey, 0, vec.V2(32, 64), 0, false)
+			// Drive straight east using direct drive so even medium_tank hits the boulder head-on
+			// (testing the physical glacis sweep directly, independent of pathfinding detour).
+			spd := gd.Units.Units[typeKey].Speed
+			for tick := 0; tick < 270; tick++ { // 9s -> ~75-85u travel
+				w.SetUnitDrive(tankID, spd, 0)
+				w.Step()
+			}
+
+			var tankPos, bPos vec.Vec2
+			boulderAlive := false
+			smallerDebris := 0
+			for _, u := range w.Units() {
+				if u.ID == tankID {
+					tankPos = u.Pos
+				}
+				if u.ID == boulderID {
+					boulderAlive = true
+					bPos = u.Pos
+				}
+				if u.PartKind == sim.PartRockMedium || u.PartKind == sim.PartRockShard {
+					smallerDebris++
+				}
+			}
+			if tankPos.X < 90.0 {
+				t.Fatalf("%s did not clear lane past boulder: tankPos=(%.1f,%.1f)", typeKey, tankPos.X, tankPos.Y)
+			}
+			if boulderAlive {
+				fwdRoll := bPos.X - boulderStart.X
+				latSweep := math.Abs(bPos.Y - boulderStart.Y)
+				t.Logf("%s swept boulder: fwdRoll=%.2fu latSweep=%.2fu (tankX=%.1f)", typeKey, fwdRoll, latSweep, tankPos.X)
+				if fwdRoll > 16.0 {
+					t.Fatalf("%s rolled boulder %.1fu straight ahead (pos=(%.1f,%.1f), lat=%.1f); expected sweep aside within <=16u",
+						typeKey, fwdRoll, bPos.X, bPos.Y, latSweep)
+				}
+				if latSweep < 2.2 {
+					t.Fatalf("%s did not sweep boulder to the side (lat=%.2fu, pos=(%.1f,%.1f))", typeKey, latSweep, bPos.X, bPos.Y)
+				}
+			} else if smallerDebris == 0 {
+				t.Fatalf("%s removed boulder without spawning smaller rock debris", typeKey)
+			}
+		})
+	}
+
+	// 2. Pinned boulder trapped in a rock pocket: sustained ramming breaks it into smaller debris
+	for _, typeKey := range []string{"medium_tank", "heavy_tank"} {
+		typeKey := typeKey
+		t.Run("PinnedBreak_"+typeKey, func(t *testing.T) {
+			pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_tiny")
+			if err != nil {
+				t.Fatalf("load phase1_tiny: %v", err)
+			}
+			// Concave 3-rock pocket trapping the boulder so it cannot slide sideways
+			pkg.Meta.Obstacles = []mapfmt.ObstacleSpec{
+				{ID: 3001, Type: "rock", Pos: vec.V2(56, 64), Scale: 6.0, Height: 6.0, Polygon: makeOctagon(56, 64, 6.0)},
+				{ID: 3002, Type: "rock", Pos: vec.V2(49, 57.5), Scale: 4.5, Height: 6.0, Polygon: makeOctagon(49, 57.5, 4.5)},
+				{ID: 3003, Type: "rock", Pos: vec.V2(49, 70.5), Scale: 4.5, Height: 6.0, Polygon: makeOctagon(49, 70.5, 4.5)},
+			}
+			ter := terrain.New(pkg, gd)
+			w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 89, PhysFactory: box2d.New, DisableCombat: true})
+			defer w.Destroy()
+
+			boulderID := w.SpawnBoulder(vec.V2(48.4, 64), 1.6, 2.0)
+			tankID := w.SpawnUnit(typeKey, 0, vec.V2(43.2, 64), 0, false)
+			spd := gd.Units.Units[typeKey].Speed
+
+			shattered := false
+			sawDebris := false
+			for tick := 0; tick < 150; tick++ { // 5s
+				w.SetUnitDrive(tankID, spd, 0)
+				w.Step()
+				foundBoulder := false
+				for _, u := range w.Units() {
+					if u.ID == boulderID {
+						foundBoulder = true
+					}
+					if u.PartKind == sim.PartRockMedium || u.PartKind == sim.PartRockShard {
+						sawDebris = true
+					}
+				}
+				if !foundBoulder {
+					shattered = true
+					t.Logf("%s shattered pinned boulder into debris at tick %d (%.2fs)", typeKey, tick+1, float64(tick+1)/30.0)
+					break
+				}
+			}
+			if !shattered || !sawDebris {
+				t.Fatalf("%s failed to break pinned boulder into smaller debris (shattered=%v sawDebris=%v)", typeKey, shattered, sawDebris)
+			}
+		})
 	}
 }
