@@ -232,7 +232,7 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
 - L/XL units can push through wrecks lighter than themselves. Smaller units route around them.
 ## Game rules
  
-**Capture.** Home sectors have no flag and cannot be captured (they belong permanently to their HQ's player). Every other sector has a flag with a small no-build radius around it. Any unit within 4 units of a flag captures it in 3 s while no enemy is within that radius. A contested capture pauses, and leaving resets progress. Enemy flags flip straight to your side. A flipped sector's factory flips with it, and its queue is cleared. Turrets keep their owner. Flags and factories can't be destroyed; the HQ can.
+**Capture.** Home sectors have no flag and cannot be captured (they belong permanently to their HQ's player). Every other sector has a flag with a small no-build radius around it. Any unit whose hull overlaps the capture ring (`5.0 u` radius + `unit.Radius`, with click-snap and Shift-queue pause-until-captured) captures it in 3 s while no enemy is within that radius. A contested capture pauses, and leaving resets progress. Enemy flags flip straight to your side. A flipped sector's factory flips with it while **preserving its active in-progress unit and build progress** (clearing trailing queued items & repeat and resetting its rally point to the apron). Turrets keep their owner. Flags and factories can't be destroyed; the HQ can.
  
 **Abandoned vehicles (Z-style).** The map places neutral tanks and turrets around the map (a mirrored set, a few per side, some in exposed spots). Neutral units don't move or fire, but they are physical bodies that can be pushed and damaged. The first player whose unit touches one (body contact) takes it over immediately. If both touch it in the same tick, the lower unit ID wins. Neutral units are not visible through fog: like other units, they are only seen while inside current vision.
  
@@ -245,8 +245,7 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
 - Direct fire needs vision of the target. Artillery can fire at any ground point, but only gets target positions from units that see them.
 - `-reveal` turns fog off in the player's view (for debugging and screenshots).
 **Economy (flow).**
-- One resource. You start with 300 stored, and the storage cap is 1000. Income above the cap is lost.
-- Income: home sector 8/s, other sectors 4/s.
+- One resource. Default live balance: `300` stored start, `1200` storage cap, `+8/s` home sector income, `+3.5/s` per captured sector (tight flow economy where running 2+ factories demands capturing multiple sectors; slower ~22–88 s vehicle build times). Income above the cap is lost.
 - Each active consumer draws `cost / build_time` per second. Consumers are: a factory building a unit, an engineer building a defence, an engineer repairing, and an engineer rebuilding a bridge segment.
 - Every tick: `available = stored + income`, `demand = sum of draws`, `ratio = min(1, available / demand)`. Each consumer progresses by its draw x ratio. Grant in ID order and clamp the last grant, so the sum never exceeds `available`. Then subtract what was spent and cap storage.
 - Top bar shows: stored / cap, +income, -demand, efficiency % (red below 100).
@@ -498,24 +497,24 @@ The smallest version that still feels like this game: territory, flow economy an
 5. **Sectors, economy, factories, turrets *(done)*:** isolated `sim/capture` and `sim/econ` packages, flags and capture (4u radius, 3s capture, contested pause, leave reset, direct flip), flow economy (`300/1000`, `+8/s` home / `+4/s` sector, proportional slowdown in ascending ID order), HQs & indestructible sector factories with queues (max 5), repeat toggle & rally points, contextual factory popup, thin top bar HUD with embedded OFL Chakra Petch font, Phase 1 `Build Turret` (`B`) placement ghost with `gun_turret` 3D mesh (10%→100% flow construction, 1.5× exposed damage + 2.5s build stall on hit, max 3/sector), HQ destruction win overlay, terrain-draped border-post striped sector boundaries (no terrain tinting), and default `1024×1024` `phase1_huge` match map.
 6. **Basic AI and a full match *(done)*:** swappable `ai.Player` interface (`ai/player.go`, including `ScriptPlayer`), deterministic scripted baseline AI (`ai/basic`, data-driven via `data/files/ai.json`: fixed Phase 1 mix, nearest-flag expansion prioritizing factories, perimeter turrets, proportional HQ/factory defense, coordinated `attackArmyValue` waves), interactive top-right Phase 1 minimap (`client/minimap.go`: terrain/cliffs/water, dynamic sector tint & striped borders, flags, structures, class-sized unit dots, pitch-aware camera rect, left-drag pan, right-click move/rally, `M` size cycle), `-headless` / `-ai-vs-ai` / `-no-ai` CLI flags, per-tick deterministic pointer caches in `sim` (`BenchmarkWorldStep_150Units50Wrecks` ~3.1 ms/tick), and full AI/script determinism tests. **Then stop, and play it for a while.**
 ### Phase 2: terrain variety, maps and units (~30-50 h)
-- **Maps:** the full refiner (roads, all surfaces, all obstacle zones, bridges), the procedural layout (`mapgen generate` with presets up to 2048x2048), importers (`mapgen import --to sketch|base`), `mapgen coarsen`, and a full-size default map of 1536 x 1536 or 2048 x 1536 with about 20 sectors.
+- **Maps:** the full refiner (roads, all surfaces, all obstacle zones, bridges), the procedural layout (`mapgen generate` with presets up to 2048x2048), importers (`mapgen import --to sketch|base`), `mapgen coarsen`, and a full-size default map of 1536 x 1536 or 2048 x 1536 with about 20 sectors. *(Per-map scenario `rules` — asymmetric spawns, abandoned vehicles, win conditions, economy/roster overrides — already shipped.)*
 - **Surfaces:** roads, mud, sand, snow (low friction), rubble, lava, biomes.
-- **Obstacles:** trees (blocking, cover, crushing, falling, vision), ruins and buildings, walls and fences, tank traps (destructible rocks and boulders were pulled forward into Phase 1).
+- **Obstacles:** trees (blocking, cover, crushing, falling, vision), ruins and buildings, walls and fences, tank traps *(destructible rocks, rolling boulders, and glacis boulder sweeping already shipped)*.
 - **Destructible bridges** (rebuilding comes in phase 3).
-- **New units and defences:** scout buggy, super-heavy tank (XL, overrun), heavy cannon (*artillery was pulled forward into Phase 1 Milestone 4*).
-- **Combat rules:** facing armour, escalation unlocks, abandoned vehicles.
-- **Smart units:** target scoring with overkill avoidance, the friendly-fire check, stances, line-of-fire repositioning, group speed matching, chokepoint queueing, size-aware split routing.
-- **Domination win.**
+- **New units and defences:** super-heavy tank (XL, overrun), heavy cannon *(Scout buggy with anti-soft MG bullets, compact Battle/Assault tank rebalance, Artillery, and Gun turret already shipped)*.
+- **Combat rules:** escalation unlocks *(50/50 hull+turret directional armor with configurable arcs, per-map abandoned vehicles, and escalation gating hooks already shipped)*.
+- **Smart units:** group speed matching, chokepoint queueing, size-aware split routing *(target scoring with overkill avoidance, Fire/Move stances & leashes, Patrol, defensive front-facing & 360° combat maneuvering, and lateral/high-ground LOF repositioning already shipped; friendly-fire hold intentionally omitted)*.
+- **Domination win** *(rule logic already shipped in `sim/rules.go`; HUD domination countdown banner remains)*.
 ### Phase 3: fog of war and engineers (~10-20 h)
 - **Engineers:** defence building (replacing the phase 1 top-bar placement), repairs, bridge rebuilding.
 - **Fog of war:** visibility grids, line of sight over the occluder raster (terrain, obstacles, tree canopy), spotting rules for artillery, `-reveal`.
-- **Feedback:** alerts and pings, range and sight circles, Shift order queueing in the sim and on screen.
+- **Feedback:** alerts and pings, sight circles *(weapon range rings & Shift order queueing already shipped)*.
 ### Phase 4: UI polish and screens (~8-15 h)
-- Full minimap (fog, pings, right-click orders, sizes), tooltips, context cursors, help overlay.
+- Full minimap (fog, pings), context cursors *(interactive minimap with sizes/right-click orders, fixed bottom-left hover/selection inspector dock with stance pills, universal factory build timers, always-visible control group badges, and `?` help overlay already shipped)*.
 - Setup, pause, settings and results screens, stats recording.
 ### Phase 5: strong AI (~25-60 h)
-1. **Part 1:** belief state, fairness limits, shared analysis, the strategy, operations and tactics layers, debug overlays, AI sandbox scenes.
-2. **Part 2:** `World.Clone`/`NewRegionWorld`, combat lookahead, adaptation, `cmd/tourney`, tuning.
+1. **Part 1:** belief state, fairness limits, shared analysis, the strategy, operations and tactics layers, AI sandbox scenes *(AI registry `-ai` and raylib-free `F1–F4`/`F7` debug overlay contract already shipped)*.
+2. **Part 2:** `World.Clone`/`NewRegionWorld`, combat lookahead, adaptation, tuning *(parallel headless `cmd/tourney` already shipped)*.
 ### Stretch
 Terrain craters from big blasts (heightmap deformation in the sim), command-log replay file and viewer, sound effects, then air units and tactical rockets (*real-time shadow mapping was completed in Phase 1 Milestone 2*).
  

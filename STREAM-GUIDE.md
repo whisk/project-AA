@@ -62,11 +62,12 @@ Before editing code, identify which workstream your task belongs to, stay within
   ```
 
 ### 4. Pathfinding & Navigation (Route Search, Clearance Grid, Formations & Local Steering)
-- **Owned Paths:** `sim/path/*`, `sim/nav/*`, `sim/terrain/nav.go`, `sim/terrain/nav_test.go`, `sim/path_gauntlet_test.go`
+- **Owned Paths:** `sim/path/*`, `sim/nav/*`, `sim/terrain/nav.go`, `sim/terrain/nav_test.go`, `sim/locomotion.go`, `sim/path_gauntlet_test.go`
 - **Off-Limits:** `sim/combat/*`, `sim/econ/*`, `client/*`
 - **How It Works:**
-  - `sim/path` implements `path.Pathfinder` (`HPAStar` + budgeted A*).
-  - `sim/nav` owns group formation slot math, route-hysteresis filtering, cliff/water heading guards, stuck clearance neighbor search, and local traffic/boulder/convoy steering.
+  - `sim/path` implements `path.Pathfinder` (`HPAStar` + budgeted A* + isolated-pocket escape).
+  - `sim/nav` owns group formation slot math, route-hysteresis filtering, cliff/water heading guards, stuck clearance neighbor search, and local traffic/boulder/wreck/convoy steering.
+  - `sim/locomotion.go` bridges `sim/nav` & `sim/path` to physics drive commands, reverse-and-bypass unwedge recovery, and waypoint following.
 - **Verification Gate:**
   ```sh
   go test ./sim/path/... ./sim/nav/... ./sim/terrain/...
@@ -99,7 +100,7 @@ Before editing code, identify which workstream your task belongs to, stay within
   ```
 
 ### 7. UI (Toolkit, HUD, Minimap, Overlays & Screens)
-- **Owned Paths:** `client/ui/*`, `client/hud.go`, `client/minimap.go`, `client/help_overlay.go`, `client/tactical_overlays.go`, `client/selection.go`, `client/input.go` (and future `client/screens/*`)
+- **Owned Paths:** `client/ui/*`, `client/hud.go`, `client/minimap.go`, `client/help_overlay.go`, `client/tactical_overlays.go`, `client/inspector_dock.go`, `client/selection.go`, `client/input.go` (and future `client/screens/*`)
 - **Off-Limits:** `sim/*`, `client/render/models/*`
 - **Verification Gate:**
   ```sh
@@ -115,8 +116,8 @@ Before editing code, identify which workstream your task belongs to, stay within
   go test ./telemetry/...
   ```
 
-### 9. Engine Core (World Pipeline, Hybrid Physics, Combat, Factory Rollout & 3D Scene Pipeline)
-- **Owned Paths:** `sim/world.go`, `sim/phys/*`, `sim/combat/*`, `sim/combat.go`, `sim/capture/*`, `sim/structures.go`, `sim/breakup.go`, `sim/suspension.go`, `sim/sandbox*.go`, `client/app.go`, `client/render/{shaders,shadow,effects,units}.go`, `cmd/rts/*`, `cmd/physbench/*`
+### 9. Engine Core (World Pipeline, Hybrid Physics, Combat, Behavior FSM, Factory Rollout & 3D Scene Pipeline)
+- **Owned Paths:** `sim/world.go`, `sim/phys/*`, `sim/combat/*`, `sim/combat.go`, `sim/behavior.go`, `sim/behavior_fsm.go`, `sim/behavior_maneuver.go`, `sim/orders.go`, `sim/capture/*`, `sim/structures.go`, `sim/breakup.go`, `sim/suspension.go`, `sim/sandbox*.go` (kept inside `sim` so proving grounds never pollute `World`'s exported API), `client/app.go`, `client/render/{shaders,shadow,effects,units}.go`, `cmd/rts/*`, `cmd/physbench/*`
 - **How It Works:**
   - Owns tick orchestration, physics & vertical layer, ballistics, breakup, and physical/visual factory bay rollout choreography (`-scene factory`).
 - **Verification Gate:**

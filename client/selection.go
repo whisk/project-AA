@@ -207,7 +207,7 @@ func (s *selectionState) handleInput(
 			s.patrolArmed = false
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdStop,
-				Player:  -1,
+				Player:  playerTeam,
 				UnitIDs: s.selectedIDs(),
 			})
 		}
@@ -217,7 +217,7 @@ func (s *selectionState) handleInput(
 			s.patrolArmed = false
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdHoldPosition,
-				Player:  -1,
+				Player:  playerTeam,
 				UnitIDs: s.selectedIDs(),
 			})
 		}
@@ -286,7 +286,7 @@ func (s *selectionState) handleInput(
 			}
 			world.Enqueue(sim.Command{
 				Kind:    cmdKind,
-				Player:  -1,
+				Player:  playerTeam,
 				UnitIDs: s.selectedIDs(),
 				Target:  hoverPos.XY(),
 				Queue:   shiftDown,
@@ -337,7 +337,7 @@ func (s *selectionState) handleInput(
 		if selectedOnlyFactories(snaps, s.selected) {
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdSetRally,
-				Player:  -1,
+				Player:  playerTeam,
 				UnitIDs: selIDs,
 				Target:  hoverPos.XY(),
 			})
@@ -349,7 +349,7 @@ func (s *selectionState) handleInput(
 		if picked != nil && picked.Team >= 0 && selTeam >= 0 && picked.Team != selTeam {
 			world.Enqueue(sim.Command{
 				Kind:         sim.CmdAttack,
-				Player:       -1,
+				Player:       playerTeam,
 				UnitIDs:      selIDs,
 				Target:       picked.Pos,
 				TargetUnitID: picked.ID,
@@ -359,7 +359,7 @@ func (s *selectionState) handleInput(
 		} else {
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdMove,
-				Player:  -1,
+				Player:  playerTeam,
 				UnitIDs: selIDs,
 				Target:  hoverPos.XY(),
 				Queue:   shiftDown,
