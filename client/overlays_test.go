@@ -185,13 +185,19 @@ func TestFactoryPopupAndIdleFactories(t *testing.T) {
 	if got := factoryPopupRowCount(5); got != 3 {
 		t.Errorf("factoryPopupRowCount(5) = %d, want 3", got)
 	}
+	if got := factoryPopupRowCount(7); got != 4 {
+		t.Errorf("factoryPopupRowCount(7) = %d, want 4", got)
+	}
 
 	wantLabels := map[string][2]string{
-		"scout_buggy": {"Buggy", "BG"},
-		"light_tank":  {"Light", "LT"},
-		"medium_tank": {"Battle", "BT"},
-		"heavy_tank":  {"Assault", "AT"},
-		"artillery":   {"Artillery", "ART"},
+		"scout_buggy":          {"Buggy", "BG"},
+		"light_tank":           {"Light", "LT"},
+		"medium_tank":          {"Battle", "BT"},
+		"heavy_tank":           {"Assault", "AT"},
+		"artillery":            {"Artillery", "ART"},
+		"long_range_artillery": {"Long Art", "LRA"},
+		"missile_launcher":     {"MLRS", "MLRS"},
+		"howitzer_turret":      {"Howitzer", "HOW"},
 	}
 	for key, pair := range wantLabels {
 		if got := shortUnitLabel(key, "fallback"); got != pair[0] {
@@ -370,5 +376,79 @@ func TestStancePillFormattingAndSelectionSummary(t *testing.T) {
 	sandboxSum := summarizeSelectionStances(selected, -1)
 	if len(sandboxSum.vehicleIDs) != 3 || sandboxSum.vehicleIDs[0] != 2 {
 		t.Fatalf("expected 3 vehicles in sandbox mode, got %v", sandboxSum.vehicleIDs)
+	}
+}
+
+func TestDeployBarDominationBannerAndDefenceToggle(t *testing.T) {
+	// 1. Deploy bar visibility helper
+	deployCases := []struct {
+		name string
+		snap sim.UnitSnapshot
+		want bool
+	}{
+		{"instant weapon hidden", sim.UnitSnapshot{Kind: sim.EntityVehicle, DeployTotal: 0, DeployProgress: 1}, false},
+		{"mlrs deploying shown", sim.UnitSnapshot{Kind: sim.EntityVehicle, DeployTotal: 3.0, DeployProgress: 0.64}, true},
+		{"mlrs deployed hidden", sim.UnitSnapshot{Kind: sim.EntityVehicle, DeployTotal: 3.0, DeployProgress: 1.0}, false},
+		{"dead wreck hidden", sim.UnitSnapshot{Kind: sim.EntityWreck, DeployTotal: 3.0, DeployProgress: 0.25}, false},
+	}
+	for _, tc := range deployCases {
+		if got := shouldShowDeployBar(&tc.snap); got != tc.want {
+			t.Errorf("%s: shouldShowDeployBar = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. Domination banner text & progress
+	if _, _, active := dominationBannerState(sim.DominationStatus{Active: false, Team: -1}); active {
+		t.Fatalf("expected inactive domination status to be hidden")
+	}
+	lblBlue, progBlue, activeBlue := dominationBannerState(sim.DominationStatus{Active: true, Team: 0, RemainingSec: 42.0, TotalSec: 60.0})
+	if !activeBlue || lblBlue != "BLUE DOMINATION — 0:42" || math.Abs(float64(progBlue-0.3)) > 1e-4 {
+		t.Fatalf("unexpected blue domination banner: active=%v lbl=%q prog=%.3f", activeBlue, lblBlue, progBlue)
+	}
+	lblRed, progRed, activeRed := dominationBannerState(sim.DominationStatus{Active: true, Team: 1, RemainingSec: 15.0, TotalSec: 60.0})
+	if !activeRed || lblRed != "RED DOMINATION — 0:15" || math.Abs(float64(progRed-0.75)) > 1e-4 {
+		t.Fatalf("unexpected red domination banner: active=%v lbl=%q prog=%.3f", activeRed, lblRed, progRed)
+	}
+
+	// 3. Defence placement toggle switches cleanly between gun_turret and howitzer_turret
+	var hud hudState
+	sel := newSelectionState()
+	sel.attackMoveArmed = true
+	hud.toggleDefence("gun_turret", sel)
+	if hud.armedDefenceKey != "gun_turret" || sel.attackMoveArmed {
+		t.Fatalf("expected gun_turret armed and attackMove cleared, got key=%q attackMove=%v", hud.armedDefenceKey, sel.attackMoveArmed)
+	}
+	hud.toggleDefence("howitzer_turret", sel)
+	if hud.armedDefenceKey != "howitzer_turret" {
+		t.Fatalf("expected switch to howitzer_turret, got %q", hud.armedDefenceKey)
+	}
+	hud.toggleDefence("howitzer_turret", sel)
+	if hud.armedDefenceKey != "" {
+		t.Fatalf("expected second toggle to disarm, got %q", hud.armedDefenceKey)
+	}
+
+	// 4. MLRS inspector tooltip (Wheeled + Rockets + Deploying % vs Setup)
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	mlrsDeploying := &sim.UnitSnapshot{
+		ID: 10, Kind: sim.EntityVehicle, TypeKey: "missile_launcher", Team: 0,
+		HP: 155, MaxHP: 155, DeployTotal: 3.0, DeployProgress: 0.64,
+	}
+	infoDep := buildUnitTooltipInfo(mlrsDeploying, gd, 0)
+	if !strings.Contains(infoDep.Line1, "Wheeled") {
+		t.Fatalf("expected MLRS Line1 to note Wheeled, got %q", infoDep.Line1)
+	}
+	if !strings.Contains(infoDep.Line2, "Rockets 4x") || !strings.Contains(infoDep.Line2, "Deploying 64%") {
+		t.Fatalf("expected MLRS deploying Line2, got %q", infoDep.Line2)
+	}
+	mlrsReady := &sim.UnitSnapshot{
+		ID: 11, Kind: sim.EntityVehicle, TypeKey: "missile_launcher", Team: 0,
+		HP: 155, MaxHP: 155, DeployTotal: 3.0, DeployProgress: 1.0,
+	}
+	infoReady := buildUnitTooltipInfo(mlrsReady, gd, 0)
+	if !strings.Contains(infoReady.Line2, "Setup: 3.0s") {
+		t.Fatalf("expected ready MLRS Line2 to show Setup: 3.0s, got %q", infoReady.Line2)
 	}
 }

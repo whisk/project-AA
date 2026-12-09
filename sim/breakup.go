@@ -304,7 +304,12 @@ func (w *World) breakApart(unitID uint32, cause BreakCause) {
 	right := fwd.Perp()
 	scaleR := uDef.Radius / 1.5 // 1.0 for light, 1.33 for med, 2.0 for heavy
 
-	if u.PartKind.IsRockPart() || u.PartKind == PartBuilding || u.Kind == EntityStructure {
+	if u.PartKind == PartTree {
+		w.fellTree(u, cause, parentPos, hasBlastPos, blastPos)
+		return
+	}
+	if u.PartKind.IsRockPart() || u.PartKind == PartBuilding || u.PartKind == PartRuin ||
+		u.PartKind == PartWall || u.PartKind == PartFence || u.PartKind == PartTankTrap || u.Kind == EntityStructure {
 		w.breakApartRock(u, cause, baseVel, baseVZ, parentPos, parentRadius, hasBlastPos, blastPos, hitPow)
 		return
 	}
@@ -621,6 +626,38 @@ func (w *World) spawnRockPiece(
 //   - Tier 0 (static PartRockOutcrop) -> 3 persistent dynamic PartBoulder chunks + 3 fading gravel shards
 //   - Tier 1 (dynamic PartBoulder)    -> 2-3 persistent dynamic PartRockMedium chunks + 2 fading gravel shards
 //   - Tier 2 (dynamic PartRockMedium) -> 2-3 small non-blocking Tier-3 PartRockShard gravel (fades out)
+// fellTree converts a standing PartTree into a non-blocking falling/felled stump+trunk (PartTreeFallen),
+// opening the lane in NavGrid and CanopyOccluder immediately so S/M vehicles and sight pass through.
+func (w *World) fellTree(u *Unit, cause BreakCause, parentPos vec.Vec2, hasBlastPos bool, blastPos vec.Vec2) {
+	if u.BodyID != 0 {
+		delete(w.bodyToUnit, u.BodyID)
+		w.phys.RemoveBody(u.BodyID)
+		u.BodyID = 0
+	}
+	var fallDir vec.Vec2
+	if cause == BreakExternalBlast && hasBlastPos && parentPos.Dist(blastPos) > 0.1 {
+		fallDir = parentPos.Sub(blastPos).Norm()
+	} else if u.lastHitDir.LenSq() > 1e-4 {
+		fallDir = u.lastHitDir.Norm()
+	} else {
+		fallDir = w.randDir()
+	}
+	u.Kind = EntityScrap
+	u.Static = false
+	u.Wreck = true
+	u.PartKind = PartTreeFallen
+	u.BreakTier = 3
+	u.Angle = fallDir.Angle()
+	u.PrevAngle = u.Angle
+	u.fallProgress = 0
+	u.prevFallProgress = 0
+	u.FadeTimer = 45.0
+	u.HP = 1
+	u.Scale = 1.0
+	u.PrevScale = 1.0
+	w.onStaticObstacleChanged(parentPos, math.Max(2.5, u.Radius*3.2))
+}
+
 func (w *World) breakApartRock(
 	u *Unit,
 	cause BreakCause,
@@ -638,6 +675,10 @@ func (w *World) breakApartRock(
 	origH := math.Max(1.0, u.Height)
 	kind := u.PartKind
 	wasStatic := u.Static
+	origPoly := u.Polygon
+	if kind == PartRuin || kind == PartBuilding {
+		w.ter.PaintSurfaceFootprint(origPoly, parentPos, origR, "rubble")
+	}
 	w.removeUnit(id)
 	if wasStatic {
 		w.onStaticObstacleChanged(parentPos, origR)
@@ -729,6 +770,44 @@ func (w *World) breakApartRock(
 
 	case PartRockMedium:
 		// Split medium stone into 3 small non-blocking gravel shards that gradually fade out
+		spawnGravel(3, 0.95)
+
+	case PartRuin, PartBuilding:
+		// Collapsed ruin/building leaves rubble surface (painted above) plus medium masonry chunks & dust shards
+		for i := 0; i < 3; i++ {
+			ang := float64(i)*(2.0*math.Pi/3.0) + w.randSigned()*0.3
+			off := outward.Scale(math.Abs(math.Cos(ang))*origR*0.45 + 0.2).Add(perp.Scale(math.Sin(ang) * origR * 0.55))
+			cPos := parentPos.Add(off)
+			cR := vec.Clamp(origR*0.26, 0.85, 1.45)
+			cH := vec.Clamp(origH*0.22, 0.9, 1.8)
+			cMass := 16.0 + w.randUnit()*8.0
+			cVel, cVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, cPos, baseVel, baseVZ, cMass, 0.85)
+			w.spawnRockPiece(PartRockMedium, 2, cPos, z+0.4, cR, cH, cVel, w.randSigned()*5.5, cVZ, cMass, 90.0)
+		}
+		spawnGravel(4, 1.15)
+
+	case PartWall:
+		// Concrete wall shatters into 2 medium chunks + gravel shards
+		for i := 0; i < 2; i++ {
+			side := -1.0
+			if i == 1 {
+				side = 1.0
+			}
+			cPos := parentPos.Add(perp.Scale(side * math.Min(origR*0.45, 1.8))).Add(outward.Scale(0.3))
+			cR := 0.95 + w.randUnit()*0.25
+			cH := 1.1 + w.randUnit()*0.3
+			cMass := 15.0 + w.randUnit()*6.0
+			cVel, cVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, cPos, baseVel, baseVZ, cMass, 0.9)
+			w.spawnRockPiece(PartRockMedium, 2, cPos, z+0.35, cR, cH, cVel, w.randSigned()*6.0, cVZ, cMass, 80.0)
+		}
+		spawnGravel(3, 1.0)
+
+	case PartFence:
+		// Low fence splinters into a few light non-blocking shards
+		spawnGravel(2, 0.72)
+
+	case PartTankTrap:
+		// Anti-tank trap breaks into metallic/stone debris shards
 		spawnGravel(3, 0.95)
 	}
 }

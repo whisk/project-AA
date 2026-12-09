@@ -16,10 +16,18 @@ func DrawProjectiles(view sim.View, ter *terrain.Terrain, alpha float64, minX, m
 	if len(projs) == 0 {
 		return
 	}
+	grav := 32.0
+	if gd := view.GameData(); gd != nil && gd.Physics.Gravity > 0 {
+		grav = gd.Physics.Gravity
+	}
 	for i := range projs {
 		p := &projs[i]
 		pos := p.PrevPos.Lerp(p.Pos, alpha)
-		if pos.X+6 < minX || pos.X-6 > maxX || pos.Y+6 < minY || pos.Y-6 > maxY {
+		cullPad := 6.0
+		if p.Kind == "rocket" {
+			cullPad = 28.0
+		}
+		if pos.X+cullPad < minX || pos.X-cullPad > maxX || pos.Y+cullPad < minY || pos.Y-cullPad > maxY {
 			continue
 		}
 		z := vec.Lerp(p.PrevZ, p.Z, alpha)
@@ -52,6 +60,13 @@ func DrawProjectiles(view sim.View, ter *terrain.Terrain, alpha float64, minX, m
 			)
 			rl.DrawCylinderEx(tail, mid, 0.012, 0.042, 4, rl.NewColor(255, 214, 120, 155))
 			rl.DrawCylinderEx(mid, head, 0.042, 0.058, 4, rl.NewColor(255, 246, 210, 245))
+			continue
+		}
+
+		// MLRS Rockets: crisp warhead+fuselage body, bright yellow-orange exhaust tail cone,
+		// and dense world-anchored white-gray exhaust smoke puffs along the curved flight arc.
+		if p.Kind == "rocket" {
+			drawRocketProjectile(p, ter, pos, z, dx, dy, dz, grav)
 			continue
 		}
 
@@ -106,6 +121,99 @@ func DrawProjectiles(view sim.View, ter *terrain.Terrain, alpha float64, minX, m
 	}
 }
 
+func drawRocketProjectile(
+	p *sim.ProjectileSnapshot,
+	ter *terrain.Terrain,
+	pos vec.Vec2,
+	z, dx, dy, dz, grav float64,
+) {
+	traveled := pos.Dist(p.StartPos)
+
+	// Ground shadow dot directly underneath rocket to communicate high-arc altitude from top-down
+	if ter != nil {
+		gz := ter.HeightAt(pos.X, pos.Y)
+		if z > gz+0.4 {
+			shadowY := float32(math.Max(gz, ter.WaterLevel)) + 0.08
+			shR := float32(vec.Clamp(0.50-(z-gz)*0.010, 0.24, 0.50))
+			rl.DrawCylinder(
+				rl.NewVector3(float32(pos.X), shadowY, float32(pos.Y)),
+				shR, shR, 0.03, 10, rl.NewColor(10, 14, 18, 95),
+			)
+		}
+	}
+
+	// Dense world-anchored white-gray exhaust smoke puffs trailing along the exact curved ballistic arc
+	horizSpd := p.Vel.Len()
+	if horizSpd > 4.0 && traveled > 1.4 {
+		const spacing = 2.6
+		const maxPuffs = 10
+		const maxTrailDist = spacing * maxPuffs
+		latestIdx := int(math.Floor(traveled / spacing))
+		for k := 0; k < maxPuffs; k++ {
+			puffIdx := latestIdx - k
+			if puffIdx < 0 {
+				break
+			}
+			distBehind := traveled - float64(puffIdx)*spacing
+			if distBehind < 1.3 || distBehind > maxTrailDist {
+				continue
+			}
+			tBack := distBehind / horizSpd
+			px := pos.X - p.Vel.X*tBack
+			py := pos.Y - p.Vel.Y*tBack
+			pz := z - p.VZ*tBack - 0.5*grav*tBack*tBack
+			if ter != nil {
+				minZ := math.Max(ter.HeightAt(px, py), ter.WaterLevel) + 0.25
+				if pz < minZ {
+					pz = minZ
+				}
+			}
+			ageFrac := vec.Clamp(distBehind/maxTrailDist, 0.0, 1.0)
+			seed := float64(p.ID*31+uint32(puffIdx)*17) * 0.73
+			wobble := (0.18 + 0.65*ageFrac)
+			px += math.Cos(seed) * wobble
+			py += math.Sin(seed*1.3) * wobble
+			pz += 0.35 * ageFrac
+
+			puffR := float32(0.36 + 1.05*ageFrac)
+			alpha := uint8(vec.Clamp((1.0-ageFrac)*(1.0-ageFrac*0.35)*195.0, 18.0, 205.0))
+			shadeR := uint8(vec.Lerp(246, 198, ageFrac))
+			shadeG := uint8(vec.Lerp(238, 202, ageFrac))
+			shadeB := uint8(vec.Lerp(224, 210, ageFrac))
+			rl.DrawSphere(rl.NewVector3(float32(px), float32(pz), float32(py)), puffR, rl.NewColor(shadeR, shadeG, shadeB, alpha))
+		}
+	}
+
+	// Distinct rocket body (silver-white fuselage + bright red-orange warhead nose cone)
+	noseTip := rl.NewVector3(float32(pos.X+dx*0.95), float32(z+dy*0.95), float32(pos.Y+dz*0.95))
+	bodyFront := rl.NewVector3(float32(pos.X+dx*0.32), float32(z+dy*0.32), float32(pos.Y+dz*0.32))
+	bodyLen := math.Min(1.35, math.Max(0.45, traveled))
+	bodyRear := rl.NewVector3(
+		float32(pos.X-dx*bodyLen),
+		float32(z-dy*bodyLen),
+		float32(pos.Y-dz*bodyLen),
+	)
+	rl.DrawCylinderEx(bodyRear, bodyFront, 0.24, 0.25, 6, rl.NewColor(232, 236, 242, 255))
+	rl.DrawCylinderEx(bodyFront, noseTip, 0.25, 0.04, 6, rl.NewColor(242, 82, 38, 255))
+
+	// Flickering glowing yellow-orange exhaust tail cone + white-hot nozzle flare
+	flicker := 0.88 + 0.12*math.Sin(traveled*2.1+float64(p.ID)*1.7)
+	flameLen := math.Min(4.8*flicker, math.Max(0.35, traveled*0.95))
+	flameMid := rl.NewVector3(
+		float32(pos.X-dx*(bodyLen+flameLen*0.48)),
+		float32(z-dy*(bodyLen+flameLen*0.48)),
+		float32(pos.Y-dz*(bodyLen+flameLen*0.48)),
+	)
+	flameTip := rl.NewVector3(
+		float32(pos.X-dx*(bodyLen+flameLen)),
+		float32(z-dy*(bodyLen+flameLen)),
+		float32(pos.Y-dz*(bodyLen+flameLen)),
+	)
+	rl.DrawCylinderEx(flameTip, bodyRear, 0.04, 0.44, 7, rl.NewColor(255, 134, 28, 205))
+	rl.DrawCylinderEx(flameMid, bodyRear, 0.09, 0.29, 6, rl.NewColor(255, 246, 184, 250))
+	rl.DrawSphere(bodyRear, 0.34, rl.NewColor(255, 232, 138, 245))
+}
+
 // DrawShots renders short-lived muzzle flashes and expanding gun-smoke puffs for recent shots.
 func DrawShots(view sim.View, alpha float64, minX, minY, maxX, maxY float64) {
 	shots := view.RecentShots()
@@ -130,6 +238,50 @@ func DrawShots(view sim.View, alpha float64, minX, minY, maxX, maxY float64) {
 		}
 		age := curTick - float64(s.Tick)
 		if age < 0 || age > smokeDur {
+			continue
+		}
+		if s.WeaponKey == "mlrs_rockets" {
+			// Bright rocket launch ignition flash + fiery rear backblast cone & billowing launch plume
+			dir := vec.FromAngle(s.Angle)
+			st := vec.Clamp((age-flashStart)/(smokeDur-flashStart), 0, 1)
+			// Forward launch flash at pod muzzle
+			if age <= flashStart+flashSpan*1.35 {
+				ft := vec.Clamp((age-flashStart)/(flashSpan*1.35), 0, 1)
+				fa := uint8((1.0 - ft) * 245)
+				muzzle := rl.NewVector3(float32(s.Pos.X), float32(s.Z), float32(s.Pos.Y))
+				fwdTip := rl.NewVector3(
+					float32(s.Pos.X+dir.X*(1.4+0.8*ft)),
+					float32(s.Z+0.7+0.4*ft),
+					float32(s.Pos.Y+dir.Y*(1.4+0.8*ft)),
+				)
+				rl.DrawSphere(muzzle, float32(0.55+0.28*ft), rl.NewColor(255, 248, 205, fa))
+				rl.DrawCylinderEx(muzzle, fwdTip, 0.36, 0.06, 8, rl.NewColor(255, 168, 48, uint8(float64(fa)*0.85)))
+
+				// Fiery backblast jet venting rearward & downward from the rear of the 36-deg rocket pod
+				rearOrigin := rl.NewVector3(
+					float32(s.Pos.X-dir.X*2.4),
+					float32(math.Max(0.35, s.Z-1.45)),
+					float32(s.Pos.Y-dir.Y*2.4),
+				)
+				rearTip := rl.NewVector3(
+					float32(s.Pos.X-dir.X*(4.8+1.8*ft)),
+					float32(math.Max(0.15, s.Z-2.55-0.35*ft)),
+					float32(s.Pos.Y-dir.Y*(4.8+1.8*ft)),
+				)
+				rl.DrawCylinderEx(rearOrigin, rearTip, 0.34, 0.78, 8, rl.NewColor(255, 146, 36, uint8(float64(fa)*0.82)))
+				rl.DrawSphere(rearOrigin, float32(0.52+0.22*ft), rl.NewColor(255, 236, 152, fa))
+			}
+			// Billowing white-gray launch & backblast smoke cloud
+			sa := uint8(vec.Clamp((1.0-st)*0.82, 0, 1) * 195)
+			for k := 0; k < 3; k++ {
+				kf := float64(k)
+				backDist := 2.4 + kf*1.45 + 2.8*st
+				bx := s.Pos.X - dir.X*backDist
+				by := s.Pos.Y - dir.Y*backDist
+				bz := math.Max(0.30, s.Z-1.4-kf*0.35+1.35*st)
+				sr := float32(0.58 + 0.32*kf + 1.15*st)
+				rl.DrawSphere(rl.NewVector3(float32(bx), float32(bz), float32(by)), sr, rl.NewColor(224, 224, 226, sa))
+			}
 			continue
 		}
 		if s.BlastRadius <= 0.35 {

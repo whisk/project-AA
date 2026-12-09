@@ -255,8 +255,8 @@ func Run(view sim.View, cfg AppConfig) error {
 			showHelp = false
 			escConsumed = true
 		}
-		if !escConsumed && hud.buildTurretArmed && rl.IsKeyPressed(rl.KeyEscape) {
-			hud.buildTurretArmed = false
+		if !escConsumed && hud.armedDefenceKey != "" && rl.IsKeyPressed(rl.KeyEscape) {
+			hud.armedDefenceKey = ""
 			escConsumed = true
 		}
 		perf.update(dt)
@@ -323,31 +323,31 @@ func Run(view sim.View, cfg AppConfig) error {
 			}
 			uiBlocked := inTopBar || minimapBlocked || uiHoveredLastFrame
 
-			// Phase 1 Turret placement hotkey (B outside sandbox/spectator) & placement click handling
-			if !cfg.Sandbox && !cfg.Spectator && rl.IsKeyPressed(rl.KeyB) {
-				hud.buildTurretArmed = !hud.buildTurretArmed
-				if hud.buildTurretArmed {
-					sel.attackMoveArmed = false
-					sel.attackGroundArmed = false
-					sel.patrolArmed = false
+			// Defence placement hotkeys (B = Gun Turret, N = Howitzer outside sandbox/spectator) & placement click handling
+			if !cfg.Sandbox && !cfg.Spectator {
+				if rl.IsKeyPressed(rl.KeyB) {
+					hud.toggleDefence("gun_turret", sel)
+				}
+				if rl.IsKeyPressed(rl.KeyN) {
+					hud.toggleDefence("howitzer_turret", sel)
 				}
 			}
 			placementHandled := false
-			if hud.buildTurretArmed && !uiBlocked {
+			if hud.armedDefenceKey != "" && !uiBlocked {
 				if act.OrderClick {
-					hud.buildTurretArmed = false
+					hud.armedDefenceKey = ""
 					placementHandled = true
 				} else if act.SelectClick && hoverOK {
-					if ok, _ := world.CanPlaceDefence(playerTeam, "gun_turret", hoverPos.XY()); ok {
+					if ok, _ := world.CanPlaceDefence(playerTeam, hud.armedDefenceKey, hoverPos.XY()); ok {
 						world.Enqueue(sim.Command{
 							Kind:   sim.CmdBuildDefence,
 							Player: playerTeam,
-							Arg:    "gun_turret",
+							Arg:    hud.armedDefenceKey,
 							Target: hoverPos.XY(),
 						})
 						sel.setPing(hoverPos, rl.NewColor(84, 232, 134, 255))
 						if !act.ShiftDown {
-							hud.buildTurretArmed = false
+							hud.armedDefenceKey = ""
 						}
 					}
 					placementHandled = true
@@ -374,6 +374,25 @@ func Run(view sim.View, cfg AppConfig) error {
 			}
 
 			if cfg.Sandbox {
+				if hoverOK && !act.CtrlDown && !act.CmdDown && !act.AltDown {
+					spawnTeam := sandbox.spawnTeam
+					if act.ShiftDown {
+						spawnTeam = 1 - spawnTeam
+					}
+					heading := 0.0
+					if spawnTeam == 1 {
+						heading = math.Pi
+					}
+					if rl.IsKeyPressed(rl.KeySix) {
+						world.Enqueue(sim.Command{Kind: sim.CmdSandboxSpawn, Player: spawnTeam, Target: hoverPos.XY(), Arg: "long_range_artillery", Value: heading})
+					}
+					if rl.IsKeyPressed(rl.KeySeven) {
+						world.Enqueue(sim.Command{Kind: sim.CmdSandboxSpawn, Player: spawnTeam, Target: hoverPos.XY(), Arg: "missile_launcher", Value: heading})
+					}
+					if rl.IsKeyPressed(rl.KeyEight) {
+						world.Enqueue(sim.Command{Kind: sim.CmdSandboxSpawn, Player: spawnTeam, Target: hoverPos.XY(), Arg: "howitzer_turret", Value: heading})
+					}
+				}
 				if nw := sandbox.handleInput(world, act, hoverPos, hoverOK, sel.count() > 0, cfg); nw != nil {
 					world.Destroy()
 					world = nw
@@ -382,7 +401,7 @@ func Run(view sim.View, cfg AppConfig) error {
 					sr.rebuildTerrain(view)
 					minimap.Rebuild(view)
 					sel.clear()
-					hud.buildTurretArmed = false
+					hud.armedDefenceKey = ""
 					snapsValid = false
 					accum = 0
 				}
@@ -479,6 +498,7 @@ func Run(view sim.View, cfg AppConfig) error {
 		if showTopBar {
 			hud.drawTopBar(uiCtx, view, snaps, sel, cam, 0, paused, cfg.Spectator, &showHelp)
 			topOffset = uiCtx.S(topBarHeightPx)
+			drawDominationBanner(uiCtx, view, topOffset, animTime)
 			if awaitingMatchStart && paused && view.Tick() == 0 {
 				if drawOpeningPauseBanner(uiCtx, topOffset, 0) {
 					paused = false
@@ -548,7 +568,7 @@ func Run(view sim.View, cfg AppConfig) error {
 						cfg.OnReset()
 					}
 					sel.clear()
-					hud.buildTurretArmed = false
+					hud.armedDefenceKey = ""
 					paused = cfg.StartPaused
 					awaitingMatchStart = cfg.StartPaused
 					snapsValid = false
@@ -648,6 +668,7 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 		var hud hudState
 		showHelp := false
 		hud.drawTopBar(uiCtx, view, snaps, nil, cam, 0, false, cfg.Spectator, &showHelp)
+		drawDominationBanner(uiCtx, view, uiCtx.S(topBarHeightPx), animTime)
 		mm := newMinimapWidget(view)
 		defer mm.Unload()
 		mm.Draw(uiCtx, view, snaps, cam, aspect, uiCtx.S(topBarHeightPx))
@@ -694,6 +715,7 @@ func buildRenderItemsInto(dst []render.UnitRenderItem, view sim.View, snaps []si
 			pos = bayStart.Lerp(pos, vec.Smoothstep(0.0, 1.0, rollProg))
 		}
 		items = append(items, render.UnitRenderItem{
+			ID:                u.ID,
 			ModelKey:          modelKey,
 			Wreck:             u.Wreck,
 			Team:              u.Team,
@@ -720,6 +742,7 @@ func buildRenderItemsInto(dst []render.UnitRenderItem, view sim.View, snaps []si
 			UnderConstruction: u.UnderConstruction,
 			BuildProgress:     u.BuildProgress,
 			DoorOpen:          vec.Lerp(u.PrevDoorOpen, u.DoorOpen, alpha),
+			FallProgress:      vec.Lerp(u.PrevFallProgress, u.FallProgress, alpha),
 		})
 	}
 	return items

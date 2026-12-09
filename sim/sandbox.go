@@ -285,8 +285,20 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 	case "factory":
 		return buildFactoryRolloutScene(seed+144, gd, factory)
 
+	case "trees":
+		return buildTreesScene(seed+155, gd, factory)
+
+	case "ruins":
+		return buildRuinsScene(seed+166, gd, factory)
+
+	case "traps":
+		return buildTrapsScene(seed+177, gd, factory)
+
+	case "artillery":
+		return buildArtilleryScene(seed+188, gd, factory)
+
 	default:
-		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, ballistics, factory, path, path_wild, path_city, path_maze, path_huge)", sceneName)
+		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, ballistics, factory, trees, ruins, traps, artillery, path, path_wild, path_city, path_maze, path_huge)", sceneName)
 	}
 }
 

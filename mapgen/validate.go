@@ -41,9 +41,7 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 	// Build impassable cell mask on the 2-unit grid: water, lava, cliffs, static obstacles.
 	impassable := make([]bool, sw*sh)
 	for cy := 0; cy < sh; cy++ {
-		wy := cy*mapfmt.SurfaceCellSize + 1
 		for cx := 0; cx < sw; cx++ {
-			wx := cx*mapfmt.SurfaceCellSize + 1
 			idx := cy*sw + cx
 			if pkg.Surfaces[idx] == SurfWater || pkg.Surfaces[idx] == SurfLava {
 				impassable[idx] = true
@@ -52,13 +50,72 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 			// Check the 2x2 heightmap pixels covered by this cell for any cliff-class slope.
 			if cellMaxSlope(pkg.Heights, w, h, cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize) > cfg.MaxSlope {
 				impassable[idx] = true
-				continue
 			}
-			pt := vec.V2(float64(wx), float64(wy))
-			for _, obs := range pkg.Meta.Obstacles {
-				if pointInConvexPoly(pt, obs.Polygon) {
+		}
+	}
+
+	// Bridges span water/lava: cells covered by a bridge segment are passable
+	// (narrow width ~6 -> S/M passable; wide width ~14 -> S/M/L/XL passable).
+	for _, br := range pkg.Meta.Bridges {
+		halfW := br.Width * 0.5
+		if halfW <= 0 {
+			halfW = 3.0
+		}
+		for _, seg := range br.Segments {
+			halfL := 4.5
+			poly := makeRectPoly(seg.Pos, halfL, halfW, seg.Angle)
+			r := math.Hypot(halfL, halfW) + 2.0
+			cx0 := clampInt(int(math.Floor(seg.Pos.X-r))/mapfmt.SurfaceCellSize, 0, sw-1)
+			cx1 := clampInt(int(math.Ceil(seg.Pos.X+r))/mapfmt.SurfaceCellSize, 0, sw-1)
+			cy0 := clampInt(int(math.Floor(seg.Pos.Y-r))/mapfmt.SurfaceCellSize, 0, sh-1)
+			cy1 := clampInt(int(math.Ceil(seg.Pos.Y+r))/mapfmt.SurfaceCellSize, 0, sh-1)
+			for cy := cy0; cy <= cy1; cy++ {
+				wy := float64(cy*mapfmt.SurfaceCellSize) + 1.0
+				for cx := cx0; cx <= cx1; cx++ {
+					wx := float64(cx*mapfmt.SurfaceCellSize) + 1.0
+					if pointInConvexPoly(vec.V2(wx, wy), poly) {
+						impassable[cy*sw+cx] = false
+					}
+				}
+			}
+		}
+	}
+
+	// Rasterize obstacle footprints via bounding boxes instead of scanning all obstacles per cell.
+	for _, obs := range pkg.Meta.Obstacles {
+		if len(obs.Polygon) < 3 {
+			continue
+		}
+		minX, maxX := obs.Polygon[0].X, obs.Polygon[0].X
+		minY, maxY := obs.Polygon[0].Y, obs.Polygon[0].Y
+		for _, p := range obs.Polygon[1:] {
+			if p.X < minX {
+				minX = p.X
+			}
+			if p.X > maxX {
+				maxX = p.X
+			}
+			if p.Y < minY {
+				minY = p.Y
+			}
+			if p.Y > maxY {
+				maxY = p.Y
+			}
+		}
+		cx0 := clampInt(int(math.Floor(minX))/mapfmt.SurfaceCellSize, 0, sw-1)
+		cx1 := clampInt(int(math.Ceil(maxX))/mapfmt.SurfaceCellSize, 0, sw-1)
+		cy0 := clampInt(int(math.Floor(minY))/mapfmt.SurfaceCellSize, 0, sh-1)
+		cy1 := clampInt(int(math.Ceil(maxY))/mapfmt.SurfaceCellSize, 0, sh-1)
+		for cy := cy0; cy <= cy1; cy++ {
+			wy := float64(cy*mapfmt.SurfaceCellSize + 1)
+			for cx := cx0; cx <= cx1; cx++ {
+				idx := cy*sw + cx
+				if impassable[idx] {
+					continue
+				}
+				wx := float64(cx*mapfmt.SurfaceCellSize + 1)
+				if pointInConvexPoly(vec.V2(wx, wy), obs.Polygon) {
 					impassable[idx] = true
-					break
 				}
 			}
 		}
@@ -99,6 +156,9 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 		if sec.HasFlag {
 			checkMarker(sec.Name+" flag", sec.FlagPos, sec.SketchCell, 2.0)
 		}
+	}
+	for _, veh := range pkg.Meta.AbandonedVehicles {
+		checkMarker(fmt.Sprintf("Vehicle %s", veh.Type), veh.Pos, veh.SketchCell, 2.0)
 	}
 
 	// Check reachability from HQ 0 to HQ 1 and all flags/factories for each size class.

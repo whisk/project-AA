@@ -32,9 +32,20 @@ func ClassIndex(c data.SizeClass) int {
 
 // ObstacleFootprint describes a live static obstacle on the map for clearance computation.
 type ObstacleFootprint struct {
-	Pos     vec.Vec2
-	Radius  float64
-	Polygon []vec.Vec2 // optional convex polygon; if empty, circle (Pos, Radius) is used
+	Pos            vec.Vec2
+	Radius         float64
+	Polygon        []vec.Vec2 // optional convex polygon; if empty, circle (Pos, Radius) is used
+	BlockClassMask uint8      // bitmask of blocked size classes (1<<ClassIndex); 0 defaults to all classes (0x0F)
+}
+
+// ClassMaskForCrushClasses returns the bitmask of size classes blocked by an obstacle
+// that can be crushed by crushClasses (e.g., crush ["L","XL"] -> blocks S and M -> 0x03).
+func ClassMaskForCrushClasses(crushClasses []data.SizeClass) uint8 {
+	mask := uint8(0x0F)
+	for _, sc := range crushClasses {
+		mask &^= 1 << uint(ClassIndex(sc))
+	}
+	return mask
 }
 
 // WreckFootprint describes a persistent wreck or boulder that smaller classes route around.
@@ -54,11 +65,11 @@ type NavGrid struct {
 	ClassRadii     [numClasses]float64
 	ClassWadeDepth [numClasses]float64
 
-	BaseBlocked  []bool    // true on cliff slopes or lava (terrain-intrinsic blockers)
-	CellSlope    []float32 // max terrain slope across the 2x2 heightmap pixels in each cell
-	CliffProx    []float32 // Euclidean distance (world units) to nearest cliff/lava cell
-	WaterDepth   []float32 // max water depth across the 2x2 heightmap pixels in each cell
-	ObstacleMask []uint16  // count of static obstacles covering each cell
+	BaseBlocked  []bool             // true on cliff slopes or lava (terrain-intrinsic blockers)
+	CellSlope    []float32          // max terrain slope across the 2x2 heightmap pixels in each cell
+	CliffProx    []float32          // Euclidean distance (world units) to nearest cliff/lava cell
+	WaterDepth   []float32          // max water depth across the 2x2 heightmap pixels in each cell
+	ObstacleMask [numClasses][]uint16 // per-size-class count of static obstacles blocking each cell
 
 	// Exact Euclidean clearance (world units) from cell centre to nearest impassable boundary
 	// per size class (honoring class-specific water wading depths).
@@ -93,9 +104,11 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 		CellSlope:    make([]float32, n),
 		CliffProx:    make([]float32, n),
 		WaterDepth:   make([]float32, n),
-		ObstacleMask: make([]uint16, n),
 		WreckCost:    make([]uint8, n),
 		IdleUnitCost: make([]uint8, n),
+	}
+	for ci := 0; ci < numClasses; ci++ {
+		ng.ObstacleMask[ci] = make([]uint16, n)
 	}
 
 	// Derive class radii and representative wading depths from GameData
@@ -178,9 +191,34 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 		}
 	} else {
 		for _, obs := range ter.Meta.Obstacles {
-			if (obs.Type == "building" || (obs.Type == "rock" && obs.Scale > 2.4)) && len(obs.Polygon) >= 3 {
-				ng.stampObstacle(ObstacleFootprint{Pos: obs.Pos, Radius: obs.Scale, Polygon: obs.Polygon}, 1)
+			switch obs.Type {
+			case "building", "ruin", "wall", "fence", "tank_trap":
+				var mask uint8 = 0x0F
+				if oDef, ok := gd.Obstacles.Obstacles[obs.Type]; ok {
+					mask = ClassMaskForCrushClasses(oDef.CrushClasses)
+				}
+				ng.stampObstacle(ObstacleFootprint{
+					Pos:            obs.Pos,
+					Radius:         obs.Scale,
+					Polygon:        obs.Polygon,
+					BlockClassMask: mask,
+				}, 1)
+			case "rock":
+				if obs.Scale > 2.4 && len(obs.Polygon) >= 3 {
+					ng.stampObstacle(ObstacleFootprint{Pos: obs.Pos, Radius: obs.Scale, Polygon: obs.Polygon, BlockClassMask: 0x0F}, 1)
+				}
 			}
+		}
+		treeMask := uint8(0x03) // default: blocks S & M, passable/crushable by L & XL
+		if tDef, ok := gd.Obstacles.Obstacles["tree"]; ok {
+			treeMask = ClassMaskForCrushClasses(tDef.CrushClasses)
+		}
+		for _, tr := range ter.Meta.Trees {
+			ng.stampObstacle(ObstacleFootprint{
+				Pos:            tr.Pos,
+				Radius:         math.Max(1.05, tr.TrunkRadius),
+				BlockClassMask: treeMask,
+			}, 1)
 		}
 	}
 
@@ -195,8 +233,9 @@ func (ng *NavGrid) RebuildAll() {
 	impassable := make([]bool, n)
 	for ci := 0; ci < numClasses; ci++ {
 		wadeMax := float32(ng.ClassWadeDepth[ci] * 0.88)
+		om := ng.ObstacleMask[ci]
 		for i := 0; i < n; i++ {
-			impassable[i] = ng.BaseBlocked[i] || ng.ObstacleMask[i] > 0 || ng.WaterDepth[i] > wadeMax
+			impassable[i] = ng.BaseBlocked[i] || om[i] > 0 || ng.WaterDepth[i] > wadeMax
 		}
 		computeBoundaryClearanceInto(impassable, ng.Cols, ng.Rows, float64(NavCellSize), ng.Clearance[ci])
 		ng.rebuildComponents(ci)
@@ -213,10 +252,13 @@ func (ng *NavGrid) UpdateStaticObstacles(minX, minY, maxX, maxY float64, activeS
 	r1 := clampInt(int(math.Ceil(maxY/float64(NavCellSize)))+1, 0, ng.Rows-1)
 
 	// Clear obstacle mask inside affected rectangle and re-stamp any overlapping active static obstacles
-	for cy := r0; cy <= r1; cy++ {
-		row := cy * ng.Cols
-		for cx := c0; cx <= c1; cx++ {
-			ng.ObstacleMask[row+cx] = 0
+	for ci := 0; ci < numClasses; ci++ {
+		om := ng.ObstacleMask[ci]
+		for cy := r0; cy <= r1; cy++ {
+			row := cy * ng.Cols
+			for cx := c0; cx <= c1; cx++ {
+				om[row+cx] = 0
+			}
 		}
 	}
 	for _, obs := range activeStatic {
@@ -240,12 +282,13 @@ func (ng *NavGrid) UpdateStaticObstacles(minX, minY, maxX, maxY float64, activeS
 
 	for ci := 0; ci < numClasses; ci++ {
 		wadeMax := float32(ng.ClassWadeDepth[ci] * 0.88)
+		om := ng.ObstacleMask[ci]
 		for ly := 0; ly < wh; ly++ {
 			gy := wr0 + ly
 			for lx := 0; lx < ww; lx++ {
 				gx := wc0 + lx
 				gi := gy*ng.Cols + gx
-				subImp[ly*ww+lx] = ng.BaseBlocked[gi] || ng.ObstacleMask[gi] > 0 || ng.WaterDepth[gi] > wadeMax
+				subImp[ly*ww+lx] = ng.BaseBlocked[gi] || om[gi] > 0 || ng.WaterDepth[gi] > wadeMax
 			}
 		}
 		computeLocalClearanceInto(subImp, ww, wh, wc0, wr0, ng.Cols, ng.Rows, float64(NavCellSize), subClr)
@@ -364,6 +407,18 @@ func (ng *NavGrid) stampObstacle(obs ObstacleFootprint, delta int) {
 }
 
 func (ng *NavGrid) stampObstacleClamped(obs ObstacleFootprint, minC, minR, maxC, maxR int) {
+	mask := obs.BlockClassMask
+	if mask == 0 {
+		mask = 0x0F
+	}
+	stampCell := func(idx int) {
+		for ci := 0; ci < numClasses; ci++ {
+			if (mask & (1 << uint(ci))) != 0 {
+				ng.ObstacleMask[ci][idx]++
+			}
+		}
+	}
+
 	cs := float64(NavCellSize)
 	rad := obs.Radius
 	if len(obs.Polygon) >= 3 {
@@ -383,34 +438,55 @@ func (ng *NavGrid) stampObstacleClamped(obs ObstacleFootprint, minC, minR, maxC,
 				maxY = p.Y
 			}
 		}
-		c0 := clampInt(int(math.Floor(minX/cs)), minC, maxC)
-		c1 := clampInt(int(math.Floor(maxX/cs)), minC, maxC)
-		r0 := clampInt(int(math.Floor(minY/cs)), minR, maxR)
-		r1 := clampInt(int(math.Floor(maxY/cs)), minR, maxR)
+		c0 := clampInt(int(math.Floor((minX-0.75)/cs)), minC, maxC)
+		c1 := clampInt(int(math.Floor((maxX+0.75)/cs)), minC, maxC)
+		r0 := clampInt(int(math.Floor((minY-0.75)/cs)), minR, maxR)
+		r1 := clampInt(int(math.Floor((maxY+0.75)/cs)), minR, maxR)
+		// Allow thin barriers (walls/fences < 2u thick) to reliably stamp crossed 2u nav cells.
+		edgePadSq := 0.0
+		if (maxX-minX) < 3.0 || (maxY-minY) < 3.0 {
+			edgePadSq = 0.72 * 0.72
+		}
 		for cy := r0; cy <= r1; cy++ {
 			wy := float64(cy)*cs + cs*0.5
 			for cx := c0; cx <= c1; cx++ {
 				wx := float64(cx)*cs + cs*0.5
-				if pointInPoly(vec.V2(wx, wy), obs.Polygon) {
-					ng.ObstacleMask[cy*ng.Cols+cx]++
+				pt := vec.V2(wx, wy)
+				if pointInPoly(pt, obs.Polygon) || (edgePadSq > 0 && distSqToPoly(pt, obs.Polygon) <= edgePadSq) {
+					stampCell(cy*ng.Cols + cx)
 				}
 			}
 		}
 		return
 	}
 
+	if rad < 0.45 {
+		rad = 0.45
+	}
 	c0 := clampInt(int(math.Floor((obs.Pos.X-rad)/cs)), minC, maxC)
 	c1 := clampInt(int(math.Floor((obs.Pos.X+rad)/cs)), minC, maxC)
 	r0 := clampInt(int(math.Floor((obs.Pos.Y-rad)/cs)), minR, maxR)
 	r1 := clampInt(int(math.Floor((obs.Pos.Y+rad)/cs)), minR, maxR)
 	radSq := rad * rad
+	halfCS := cs * 0.5
 	for cy := r0; cy <= r1; cy++ {
-		wy := float64(cy)*cs + cs*0.5
+		wy := float64(cy)*cs + halfCS
+		dy := math.Abs(wy - obs.Pos.Y)
+		if dy > halfCS {
+			dy -= halfCS
+		} else {
+			dy = 0
+		}
 		for cx := c0; cx <= c1; cx++ {
-			wx := float64(cx)*cs + cs*0.5
-			dx, dy := wx-obs.Pos.X, wy-obs.Pos.Y
+			wx := float64(cx)*cs + halfCS
+			dx := math.Abs(wx - obs.Pos.X)
+			if dx > halfCS {
+				dx -= halfCS
+			} else {
+				dx = 0
+			}
 			if dx*dx+dy*dy <= radSq {
-				ng.ObstacleMask[cy*ng.Cols+cx]++
+				stampCell(cy*ng.Cols + cx)
 			}
 		}
 	}
@@ -626,7 +702,7 @@ func (ng *NavGrid) CanSqueezeBetween(ci int, a, b vec.Vec2) bool {
 		p := a.Lerp(b, t)
 		cx, cy := ng.WorldToCell(p)
 		idx := cy*ng.Cols + cx
-		if ng.BaseBlocked[idx] || ng.ObstacleMask[idx] > 0 || ng.WaterDepth[idx] > wadeMax {
+		if ng.BaseBlocked[idx] || ng.ObstacleMask[ci][idx] > 0 || ng.WaterDepth[idx] > wadeMax {
 			return false
 		}
 		if ng.Clearance[ci][idx] < minPhysClr {

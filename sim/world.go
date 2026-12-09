@@ -113,7 +113,8 @@ type Unit struct {
 	hasPathGoal    bool
 	pathPending    bool
 	repathForced   bool
-	inFormation    bool
+	inFormation        bool
+	cohortSpeedCap     float64 // group speed matching cap (0 = uncapped / solo / Alt+right-click FullSpeed)
 	stuckTicks         int
 	waitTicks          int
 	repathCooldown     int
@@ -148,9 +149,12 @@ type Unit struct {
 	combatMoveSpeedFrac float64 // 0.25..1.00 fraction of max speed scaled by position quality gain
 	idleDriveActive     bool  // true while autonomous behavior owns phys drive (preserves manual SetUnitDrive)
 	reloadTimer      float64
-	salvoLeft        int     // remaining staggered barrels queued in current burst
-	salvoTimer       float64 // seconds until next staggered barrel fires
-	salvoBarrel      int     // next barrel index (0 = left, 1 = right)
+	deployTimer      float64 // accumulated stopped deploy/setup time (0..WeaponDef.SetupSec)
+	salvoLeft        int     // remaining staggered barrels/rockets queued in current burst
+	salvoTimer       float64 // seconds until next staggered barrel/rocket fires
+	salvoBarrel      int     // next barrel/tube index (0..Salvo-1)
+	fallProgress     float64 // 0..1 tipping progress for PartTreeFallen
+	prevFallProgress float64
 	targetID         uint32
 	targetScanCD     int
 	inFlightDmg      float64 // transient per-tick expected incoming friendly damage for overkill avoidance
@@ -379,10 +383,18 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 		}
 		reloadRem := 0.0
 		reloadTot := 0.0
+		deployProg := 1.0
+		deployTot := 0.0
 		if uDef.Weapon != "" {
-			if wDef, ok := w.gd.Weapons.Weapons[uDef.Weapon]; ok && wDef.ReloadSec > 0 {
-				reloadTot = wDef.ReloadSec
-				reloadRem = vec.Clamp(u.reloadTimer, 0, wDef.ReloadSec)
+			if wDef, ok := w.gd.Weapons.Weapons[uDef.Weapon]; ok {
+				if wDef.ReloadSec > 0 {
+					reloadTot = wDef.ReloadSec
+					reloadRem = vec.Clamp(u.reloadTimer, 0, wDef.ReloadSec)
+				}
+				if wDef.SetupSec > 0 {
+					deployTot = wDef.SetupSec
+					deployProg = vec.Clamp(u.deployTimer/wDef.SetupSec, 0, 1)
+				}
 			}
 		}
 		out = append(out, UnitSnapshot{
@@ -441,6 +453,10 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			BuildTimeLeftSec:  buildTimeLeft,
 			ReloadRemaining:   reloadRem,
 			ReloadTotal:       reloadTot,
+			DeployProgress:    deployProg,
+			DeployTotal:       deployTot,
+			FallProgress:      u.fallProgress,
+			PrevFallProgress:  u.prevFallProgress,
 			IsFactory:         uDef.IsFactory,
 			IsHQ:              uDef.IsHQ,
 			Indestructible:    u.Indestructible,
@@ -741,6 +757,7 @@ func (w *World) Step() {
 		u.PrevRecoil2 = u.Recoil2
 		u.prevDoorOpen = u.doorOpen
 		u.prevRolloutProgress = u.rolloutProgress
+		u.prevFallProgress = u.fallProgress
 		if u.rolloutProgress < 1.0 {
 			u.rolloutProgress = math.Min(1.0, u.rolloutProgress+dt/0.65)
 		}
@@ -765,6 +782,9 @@ func (w *World) Step() {
 	w.stepPathfindingAndSteering()
 	pathUS := time.Since(tPath).Microseconds()
 
+	// 3c. Crushable static obstacles (L/XL crushing trees & fences; XL crushing walls)
+	w.stepObstacleCrushing()
+
 	// 4. Advance hybrid 2D+vertical physics
 	tPhys := time.Now()
 	w.phys.StepTick()
@@ -777,6 +797,19 @@ func (w *World) Step() {
 	for _, id := range w.order {
 		u := w.units[id]
 		if u.Static {
+			continue
+		}
+		if u.PartKind == PartTreeFallen {
+			if u.fallProgress < 1.0 {
+				u.fallProgress = math.Min(1.0, u.fallProgress+dt/0.65)
+			}
+			u.FadeTimer -= dt
+			const shrinkWindow = 4.0
+			if u.FadeTimer <= 0 {
+				toRemove = append(toRemove, id)
+			} else if u.FadeTimer < shrinkWindow {
+				u.Scale = vec.Clamp(u.FadeTimer/shrinkWindow, 0.02, 1.0)
+			}
 			continue
 		}
 		st, ok := w.phys.Body(u.BodyID)
@@ -996,7 +1029,7 @@ func (w *World) rebuildCombatCaches() {
 	w.aliveTeam[1] = w.aliveTeam[1][:0]
 	for _, id := range w.order {
 		u := w.units[id]
-		if u.Kind.IsScrap() {
+		if u.Kind.IsScrap() || !u.PartKind.BlocksShells() {
 			continue
 		}
 		w.hittableUnits = append(w.hittableUnits, u)
@@ -1333,11 +1366,13 @@ func (w *World) removeUnit(unitID uint32) {
 	if !ok {
 		return
 	}
-	delete(w.bodyToUnit, u.BodyID)
+	if u.BodyID != 0 {
+		delete(w.bodyToUnit, u.BodyID)
+		w.phys.RemoveBody(u.BodyID)
+	}
 	if w.pathfinder != nil {
 		w.pathfinder.Cancel(unitID)
 	}
-	w.phys.RemoveBody(u.BodyID)
 	delete(w.units, unitID)
 	idx := sort.Search(len(w.order), func(i int) bool { return w.order[i] >= unitID })
 	if idx < len(w.order) && w.order[idx] == unitID {
@@ -1407,6 +1442,7 @@ func (w *World) StateHash() string {
 		writeF64(u.Angle)
 		writeF64(u.TurretAngle)
 		writeF64(u.reloadTimer)
+		writeF64(u.deployTimer)
 		writeU64(uint64(u.salvoLeft))
 		writeU64(uint64(u.zeroShots))
 		writeF64(u.buildSpent)

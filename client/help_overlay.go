@@ -19,10 +19,10 @@ func drawHelpHintBadge(ctx *ui.Context, showHelp bool) {
 }
 
 func drawHelpPanel(ctx *ui.Context, sandbox bool) {
-	pw := ctx.S(548)
-	ph := ctx.S(432)
+	pw := ctx.S(556)
+	ph := ctx.S(472)
 	if sandbox {
-		ph = ctx.S(522)
+		ph = ctx.S(580)
 	}
 	panel := ui.R((ctx.ScreenW-pw)*0.5, (ctx.ScreenH-ph)*0.5, pw, ph)
 	ctx.Panel(panel)
@@ -51,7 +51,9 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 		{"Left-Click / Drag", "Select unit, HQ/Factory, or box-select squad"},
 		{"Double-Click Unit", "Select all on-screen units of same type"},
 		{"Right-Click", "Move / Attack enemy / Set factory rally point"},
-		{"A / P / G / S / H / B", "Attack-Move / Patrol / Attack-Ground / Stop / Hold / Turret"},
+		{"Alt + Right-Click", "Full-speed move (no group speed match)"},
+		{"A / P / G / S / H", "Attack-Move / Patrol / Attack-Ground / Stop / Hold"},
+		{"B / N", "Build Gun Turret / Build Howitzer"},
 		{"F / J", "Cycle Fire Stance / Cycle Move Stance"},
 		{".", "Cycle idle factory"},
 		{"Ctrl+0..9 / 0..9", "Assign / recall control group (double-tap centers)"},
@@ -71,6 +73,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 	if sandbox {
 		drawSection(y, "SANDBOX TOOLS", []helpRow{
 			{"1 / 2 / 3 / 4 / 5", "Light / Med / Heavy / Boulder / Artillery"},
+			{"6 / 7 / 8", "Long-Range Artillery / MLRS / Howitzer Turret"},
 			{"T / X / B", "Toggle team (Blue/Red) / Detonate blast / Brake all"},
 			{"C / R", "Clear all units / Reset current scene"},
 		})

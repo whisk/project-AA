@@ -13,10 +13,23 @@ import (
 
 const topBarHeightPx float32 = 34.0
 
-// hudState tracks transient client-only HUD interaction state (turret placement & idle factory cycling).
+// hudState tracks transient client-only HUD interaction state (defence placement & idle factory cycling).
 type hudState struct {
-	buildTurretArmed bool
-	idleFacCursor    int
+	armedDefenceKey string // "" = none, "gun_turret" = Turret [B], "howitzer_turret" = Howitzer [N]
+	idleFacCursor   int
+}
+
+func (h *hudState) toggleDefence(key string, sel *selectionState) {
+	if h.armedDefenceKey == key {
+		h.armedDefenceKey = ""
+		return
+	}
+	h.armedDefenceKey = key
+	if sel != nil {
+		sel.attackMoveArmed = false
+		sel.attackGroundArmed = false
+		sel.patrolArmed = false
+	}
 }
 
 // collectIdleFactories returns a deterministic ascending-ID slice of friendly idle factories
@@ -44,7 +57,7 @@ func (h *hudState) cycleIdleFactory(idleFacs []*sim.UnitSnapshot, sel *selection
 	target := idleFacs[idx]
 	sel.clear()
 	sel.selected[target.ID] = true
-	h.buildTurretArmed = false
+	h.armedDefenceKey = ""
 	if cam != nil {
 		cam.X = target.Pos.X
 		cam.Y = target.Pos.Y
@@ -75,7 +88,7 @@ func (h *hudState) drawTopBar(
 
 	// 1. Stored resource bar + numeric readout
 	barX := pad
-	barW := ctx.S(148)
+	barW := ctx.S(140)
 	barH := ctx.S(20)
 	frac := float32(0)
 	if ec.Cap > 0 {
@@ -91,15 +104,15 @@ func (h *hudState) drawTopBar(
 	ctx.CenteredBoldLabel(ui.R(barX, yMid, barW, barH), resTxt, 13, rl.RayWhite)
 
 	// 2. +income / -demand / efficiency %
-	x := barX + barW + ctx.S(14)
+	x := barX + barW + ctx.S(10)
 	ui.DrawMonoText(fmt.Sprintf("+%.1f", ec.IncomeRate), int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), ctx.Style.Good)
-	x += ctx.S(54)
+	x += ctx.S(50)
 	demCol := ctx.Style.TextMuted
 	if ec.DemandRate > 0.05 {
 		demCol = rl.NewColor(248, 186, 78, 255)
 	}
 	ui.DrawMonoText(fmt.Sprintf("-%.1f", ec.DemandRate), int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), demCol)
-	x += ctx.S(58)
+	x += ctx.S(52)
 	effPct := int(math.Round(vec.Clamp(ec.Efficiency, 0, 1) * 100.0))
 	effCol := ctx.Style.Good
 	if effPct < 100 {
@@ -108,16 +121,16 @@ func (h *hudState) drawTopBar(
 	ui.DrawMonoText(fmt.Sprintf("%3d%%", effPct), int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), effCol)
 
 	// 3. Sector count
-	x += ctx.S(52)
+	x += ctx.S(48)
 	rl.DrawLine(int32(x), int32(bar.Y+6), int32(x), int32(bar.Y+bar.H-6), ctx.Style.PanelBorder)
-	x += ctx.S(12)
+	x += ctx.S(10)
 	secTxt := fmt.Sprintf("Sectors %d/%d", ec.SectorsOwned, ec.TotalSectors)
 	ctx.BoldLabel(x, yMid+ctx.S(2), secTxt, 14, ui.TeamAccent(playerTeam))
 
 	// 4. Match clock (MM:SS)
-	x += ctx.S(112)
+	x += ctx.S(104)
 	rl.DrawLine(int32(x), int32(bar.Y+6), int32(x), int32(bar.Y+bar.H-6), ctx.Style.PanelBorder)
-	x += ctx.S(12)
+	x += ctx.S(10)
 	tickRate := view.GameData().Physics.TickRate
 	if tickRate <= 0 {
 		tickRate = 30
@@ -126,26 +139,30 @@ func (h *hudState) drawTopBar(
 	clockTxt := fmt.Sprintf("%02d:%02d", totalSec/60, totalSec%60)
 	ui.DrawMonoText(clockTxt, int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), ctx.Style.TextPrimary)
 
-	// 5. Phase 1 "Build Turret" button (gun_turret) + Idle Factory ('.') counter
-	x += ctx.S(58)
+	// 5. Defence placement buttons ([B] Turret, [N] Howitzer) + Idle Factory ('.') counter
+	x += ctx.S(52)
 	if !spectator {
 		turDef := view.GameData().Units.Units["gun_turret"]
 		turLabel := fmt.Sprintf("[B] Turret (%.0f)", turDef.Cost)
-		btnRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(136), ctx.S(26))
-		if ctx.Button(btnRect, turLabel, h.buildTurretArmed, ui.TeamAccent(playerTeam)) {
-			h.buildTurretArmed = !h.buildTurretArmed
-			if h.buildTurretArmed && sel != nil {
-				sel.attackMoveArmed = false
-				sel.attackGroundArmed = false
-				sel.patrolArmed = false
-			}
+		btnRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(126), ctx.S(26))
+		if ctx.Button(btnRect, turLabel, h.armedDefenceKey == "gun_turret", ui.TeamAccent(playerTeam)) {
+			h.toggleDefence("gun_turret", sel)
 		}
-		x += ctx.S(144)
+		x += ctx.S(132)
+
+		if howDef, hasHow := view.GameData().Units.Units["howitzer_turret"]; hasHow {
+			howLabel := fmt.Sprintf("[N] Howitzer (%.0f)", howDef.Cost)
+			howRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(142), ctx.S(26))
+			if ctx.Button(howRect, howLabel, h.armedDefenceKey == "howitzer_turret", ui.TeamAccent(playerTeam)) {
+				h.toggleDefence("howitzer_turret", sel)
+			}
+			x += ctx.S(148)
+		}
 
 		idleFacs := collectIdleFactories(snaps, playerTeam)
 		facAccent := rl.NewColor(246, 186, 68, 255)
 		facActive := len(idleFacs) > 0
-		facRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(86), ctx.S(26))
+		facRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(82), ctx.S(26))
 		if ctx.Button(facRect, fmt.Sprintf("[.] Fac %d", len(idleFacs)), facActive, facAccent) {
 			h.cycleIdleFactory(idleFacs, sel, cam)
 		}
@@ -380,7 +397,7 @@ func (h *hudState) drawFactoryPopup(
 }
 
 // drawTurretPlacement2D draws the green/red placement ghost, status tooltip, and live weapon range
-// dots while Phase 1 turret placement mode is armed.
+// dots (plus inner MinRange dead-zone ring for static howitzers) while defence placement is armed.
 func (h *hudState) drawTurretPlacement2D(
 	view sim.View,
 	ter *terrain.Terrain,
@@ -389,15 +406,15 @@ func (h *hudState) drawTurretPlacement2D(
 	hoverOK bool,
 	playerTeam int,
 ) {
-	if !h.buildTurretArmed || !hoverOK {
+	if h.armedDefenceKey == "" || !hoverOK {
 		return
 	}
 	gd := view.GameData()
-	uDef, okDef := gd.Units.Units["gun_turret"]
+	uDef, okDef := gd.Units.Units[h.armedDefenceKey]
 	if !okDef {
 		return
 	}
-	valid, reason := view.CanPlaceDefence(playerTeam, "gun_turret", hoverPos.XY())
+	valid, reason := view.CanPlaceDefence(playerTeam, h.armedDefenceKey, hoverPos.XY())
 	rlCam := cam.RaylibCamera()
 	screenW := float32(rl.GetScreenWidth())
 	screenH := float32(rl.GetScreenHeight())
@@ -409,47 +426,65 @@ func (h *hudState) drawTurretPlacement2D(
 	}
 	pxPerWorld := float64(screenH) / math.Max(1.0, cam.OrthoHeight)
 
-	// 1. Draw turret weapon range dots (green when valid, red when invalid)
+	// 1. Draw defence weapon range dots (green when valid, red when invalid) + inner MinRange dead-zone ring
 	if wDef, hasW := gd.Weapons.Weapons[uDef.Weapon]; hasW && wDef.Range > 0 {
+		dotR := float32(vec.Clamp(pxPerWorld*0.20, 1.35, 2.2))
+		origin := hoverPos.XY()
+		shooterZ := hoverPos.Z
+		mapW, mapH := float64(ter.Width), float64(ter.Height)
+		drawPlacementRing := func(baseRadius float64, useHighGround bool, r float32, col rl.Color) {
+			stepWorld := vec.Clamp(baseRadius*0.042, 2.2, 4.2)
+			count := int(math.Round((2.0 * math.Pi * baseRadius) / stepWorld))
+			if count < 36 {
+				count = 36
+			}
+			dAng := (2.0 * math.Pi) / float64(count)
+			for i := 0; i < count; i++ {
+				ang := float64(i) * dAng
+				dir := vec.V2(math.Cos(ang), math.Sin(ang))
+				dist := baseRadius
+				if useHighGround {
+					dist = effectiveRangeAlongDir(origin, shooterZ, dir, wDef, gd.Weapons, ter)
+				}
+				wx := origin.X + dir.X*dist
+				wy := origin.Y + dir.Y*dist
+				if wx < 0 || wx > mapW || wy < 0 || wy > mapH {
+					continue
+				}
+				wz := math.Max(ter.HeightAt(wx, wy), ter.WaterLevel) + 0.30
+				sp := rl.GetWorldToScreen(rl.NewVector3(float32(wx), float32(wz), float32(wy)), rlCam)
+				if sp.X < -8 || sp.X > screenW+8 || sp.Y < -8 || sp.Y > screenH+8 {
+					continue
+				}
+				rl.DrawCircleV(sp, r, col)
+			}
+		}
+
 		dotCol := rl.NewColor(84, 232, 134, 155)
 		if !valid {
 			dotCol = rl.NewColor(246, 74, 68, 155)
 		}
-		dotR := float32(vec.Clamp(pxPerWorld*0.20, 1.35, 2.2))
-		stepWorld := vec.Clamp(wDef.Range*0.042, 2.2, 4.2)
-		count := int(math.Round((2.0 * math.Pi * wDef.Range) / stepWorld))
-		if count < 36 {
-			count = 36
-		}
-		dAng := (2.0 * math.Pi) / float64(count)
-		origin := hoverPos.XY()
-		shooterZ := hoverPos.Z
-		mapW, mapH := float64(ter.Width), float64(ter.Height)
-		for i := 0; i < count; i++ {
-			ang := float64(i) * dAng
-			dir := vec.V2(math.Cos(ang), math.Sin(ang))
-			dist := effectiveRangeAlongDir(origin, shooterZ, dir, wDef, gd.Weapons, ter)
-			wx := origin.X + dir.X*dist
-			wy := origin.Y + dir.Y*dist
-			if wx < 0 || wx > mapW || wy < 0 || wy > mapH {
-				continue
+		drawPlacementRing(wDef.Range, true, dotR, dotCol)
+		if wDef.MinRange > 0 {
+			minCol := rl.NewColor(255, 168, 76, 155)
+			if !valid {
+				minCol = rl.NewColor(246, 98, 76, 135)
 			}
-			wz := math.Max(ter.HeightAt(wx, wy), ter.WaterLevel) + 0.30
-			sp := rl.GetWorldToScreen(rl.NewVector3(float32(wx), float32(wz), float32(wy)), rlCam)
-			if sp.X < -8 || sp.X > screenW+8 || sp.Y < -8 || sp.Y > screenH+8 {
-				continue
-			}
-			rl.DrawCircleV(sp, dotR, dotCol)
+			drawPlacementRing(wDef.MinRange, false, dotR*0.85, minCol)
 		}
 	}
 
-	// 2. Draw turret footprint ghost ring at cursor
+	// 2. Draw defence footprint ghost ring at cursor
 	py := math.Max(hoverPos.Z, ter.WaterLevel) + 0.30
 	sp := rl.GetWorldToScreen(rl.NewVector3(float32(hoverPos.X), float32(py), float32(hoverPos.Y)), rlCam)
 	rPx := float32(math.Max(10.0, uDef.Radius*pxPerWorld))
 	fillCol := rl.NewColor(72, 224, 118, 72)
 	ringCol := rl.NewColor(92, 248, 140, 235)
-	msg := fmt.Sprintf("Place Gun Turret (%.0f)", uDef.Cost)
+	defName := uDef.Name
+	if defName == "" {
+		defName = h.armedDefenceKey
+	}
+	msg := fmt.Sprintf("Place %s (%.0f)", defName, uDef.Cost)
 	if !valid {
 		fillCol = rl.NewColor(242, 74, 68, 78)
 		ringCol = rl.NewColor(255, 92, 84, 240)
@@ -548,6 +583,12 @@ func shortUnitLabel(key, fallback string) string {
 		return "Assault"
 	case "artillery":
 		return "Artillery"
+	case "long_range_artillery":
+		return "Long Art"
+	case "missile_launcher":
+		return "MLRS"
+	case "howitzer_turret":
+		return "Howitzer"
 	default:
 		return fallback
 	}
@@ -565,9 +606,71 @@ func queueAbbrev(key string) string {
 		return "AT"
 	case "artillery":
 		return "ART"
+	case "long_range_artillery":
+		return "LRA"
+	case "missile_launcher":
+		return "MLRS"
+	case "howitzer_turret":
+		return "HOW"
 	default:
 		return "U"
 	}
+}
+
+// dominationBannerState formats the active domination banner label and hold progress [0..1].
+func dominationBannerState(dom sim.DominationStatus) (label string, progress float32, active bool) {
+	if !dom.Active || dom.Team < 0 {
+		return "", 0, false
+	}
+	teamName := "BLUE"
+	if dom.Team == 1 {
+		teamName = "RED"
+	}
+	label = fmt.Sprintf("%s DOMINATION — %s", teamName, formatBuildCountdown(dom.RemainingSec))
+	if dom.TotalSec > 0 {
+		progress = float32(vec.Clamp(1.0-dom.RemainingSec/dom.TotalSec, 0, 1))
+	}
+	return label, progress, true
+}
+
+// drawDominationBanner renders a high-contrast centered countdown banner below the top bar whenever
+// either side holds all non-enemy-home sectors (visible to both players and spectators).
+func drawDominationBanner(ctx *ui.Context, view sim.View, topOffset float32, timeSec float64) {
+	if ctx == nil || view == nil || view.Winner() >= 0 {
+		return
+	}
+	dom := view.Domination()
+	label, frac, active := dominationBannerState(dom)
+	if !active {
+		return
+	}
+	accent := ui.TeamAccent(dom.Team)
+	pulseFreq := 4.4
+	if dom.RemainingSec <= 15.0 {
+		pulseFreq = 8.5
+	}
+	pulse := 0.5 + 0.5*math.Sin(timeSec*pulseFreq)
+	borderCol := rl.NewColor(
+		uint8(math.Min(255, float64(accent.R)+pulse*42)),
+		uint8(math.Min(255, float64(accent.G)+pulse*42)),
+		uint8(math.Min(255, float64(accent.B)+pulse*42)),
+		uint8(185+pulse*70),
+	)
+
+	pw := ctx.S(336)
+	ph := ctx.S(42)
+	panel := ui.R((ctx.ScreenW-pw)*0.5, topOffset+ctx.S(8), pw, ph)
+	rl.DrawRectangle(int32(panel.X), int32(panel.Y), int32(panel.W), int32(panel.H), rl.NewColor(10, 14, 20, 236))
+	rl.DrawRectangle(int32(panel.X), int32(panel.Y), 4, int32(panel.H), accent)
+	rl.DrawRectangle(int32(panel.X+panel.W-4), int32(panel.Y), 4, int32(panel.H), accent)
+	rl.DrawRectangleLinesEx(rl.NewRectangle(panel.X, panel.Y, panel.W, panel.H), float32(1.5+0.9*pulse), borderCol)
+
+	ctx.CenteredBoldLabel(ui.R(panel.X, panel.Y+ctx.S(3), panel.W, ctx.S(24)), label, 16, rl.RayWhite)
+
+	barPad := ctx.S(12)
+	barRect := ui.R(panel.X+barPad, panel.Y+panel.H-ctx.S(10), panel.W-barPad*2, ctx.S(5))
+	ctx.ProgressBar(barRect, frac, accent)
+	rl.DrawRectangleLines(int32(barRect.X), int32(barRect.Y), int32(barRect.W), int32(barRect.H), rl.NewColor(54, 68, 86, 210))
 }
 
 // drawMatchResultOverlay renders the Phase 1 Victory / Defeat / Draw screen when an HQ is destroyed,
@@ -579,7 +682,11 @@ func drawMatchResultOverlay(ctx *ui.Context, view sim.View, playerTeam int) bool
 	}
 
 	title := "VICTORY"
+	dominationWin := view.HQAlive(0) && view.HQAlive(1)
 	subtitle := "Enemy HQ destroyed!"
+	if dominationWin {
+		subtitle = "Sector domination achieved!"
+	}
 	accent := ui.TeamAccent(0)
 	if winner == 2 {
 		title = "DRAW"
@@ -587,7 +694,11 @@ func drawMatchResultOverlay(ctx *ui.Context, view sim.View, playerTeam int) bool
 		accent = rl.NewColor(238, 202, 78, 255)
 	} else if winner != playerTeam {
 		title = "DEFEAT"
-		subtitle = "Your HQ was destroyed"
+		if dominationWin {
+			subtitle = "Enemy achieved sector domination"
+		} else {
+			subtitle = "Your HQ was destroyed"
+		}
 		accent = ui.TeamAccent(1)
 	}
 

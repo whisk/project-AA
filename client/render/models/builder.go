@@ -110,6 +110,130 @@ func (mb *MeshBuilder) AddCylinder(cx, y0, y1, cz, rBottom, rTop float64, segs i
 	}
 }
 
+// AddOrientedBox appends a closed 6-face box centered at center with full extents (lx, ly, lz)
+// along the given orthonormal axes (xAxis, yAxis, zAxis). Enforces right-handed winding so
+// all faces point outward for watertight shadow casting.
+func (mb *MeshBuilder) AddOrientedBox(center, xAxis, yAxis, zAxis vec.Vec3, lx, ly, lz float64, col rl.Color) {
+	xAxis = xAxis.Norm()
+	yAxis = yAxis.Norm()
+	zAxis = zAxis.Norm()
+	if xAxis.Cross(yAxis).Dot(zAxis) < 0 {
+		zAxis = zAxis.Scale(-1)
+	}
+	dx := xAxis.Scale(lx * 0.5)
+	dy := yAxis.Scale(ly * 0.5)
+	dz := zAxis.Scale(lz * 0.5)
+
+	p000 := center.Sub(dx).Sub(dy).Sub(dz)
+	p001 := center.Sub(dx).Sub(dy).Add(dz)
+	p010 := center.Sub(dx).Add(dy).Sub(dz)
+	p011 := center.Sub(dx).Add(dy).Add(dz)
+	p100 := center.Add(dx).Sub(dy).Sub(dz)
+	p101 := center.Add(dx).Sub(dy).Add(dz)
+	p110 := center.Add(dx).Add(dy).Sub(dz)
+	p111 := center.Add(dx).Add(dy).Add(dz)
+
+	mb.AddQuad(p010, p011, p111, p110, col) // +Y Top
+	mb.AddQuad(p000, p100, p101, p001, col) // -Y Bottom
+	mb.AddQuad(p100, p110, p111, p101, col) // +X Front
+	mb.AddQuad(p001, p011, p010, p000, col) // -X Rear
+	mb.AddQuad(p101, p111, p011, p001, col) // +Z Starboard
+	mb.AddQuad(p000, p010, p110, p100, col) // -Z Port
+}
+
+// AddTaperedBox appends a closed vertical frustum / truncated pyramid centered at (cx, cz)
+// spanning y in [y0, y1] with bottom footprint (lx0, lz0) and top footprint (lx1, lz1).
+func (mb *MeshBuilder) AddTaperedBox(cx, y0, y1, cz, lx0, lz0, lx1, lz1 float64, col rl.Color) {
+	if y1 < y0 {
+		y0, y1 = y1, y0
+		lx0, lx1 = lx1, lx0
+		lz0, lz1 = lz1, lz0
+	}
+	hx0, hz0 := lx0*0.5, lz0*0.5
+	hx1, hz1 := lx1*0.5, lz1*0.5
+
+	p000 := vec.V3(cx-hx0, y0, cz-hz0)
+	p001 := vec.V3(cx-hx0, y0, cz+hz0)
+	p100 := vec.V3(cx+hx0, y0, cz-hz0)
+	p101 := vec.V3(cx+hx0, y0, cz+hz0)
+
+	p010 := vec.V3(cx-hx1, y1, cz-hz1)
+	p011 := vec.V3(cx-hx1, y1, cz+hz1)
+	p110 := vec.V3(cx+hx1, y1, cz-hz1)
+	p111 := vec.V3(cx+hx1, y1, cz+hz1)
+
+	mb.AddQuad(p010, p011, p111, p110, col) // +Y Top
+	mb.AddQuad(p000, p100, p101, p001, col) // -Y Bottom
+	mb.AddQuad(p100, p110, p111, p101, col) // +X Front
+	mb.AddQuad(p001, p011, p010, p000, col) // -X Rear
+	mb.AddQuad(p101, p111, p011, p001, col) // +Z Starboard
+	mb.AddQuad(p000, p010, p110, p100, col) // -Z Port
+}
+
+// AddCylinderX appends a closed cylinder/frustum oriented along +X, spanning x in [x0, x1],
+// centered at (cy, cz) with end radii r0 (at x0) and r1 (at x1).
+func (mb *MeshBuilder) AddCylinderX(x0, x1, cy, cz, r0, r1 float64, segs int, col rl.Color) {
+	if segs < 3 {
+		segs = 6
+	}
+	if x1 < x0 {
+		x0, x1 = x1, x0
+		r0, r1 = r1, r0
+	}
+	ring0 := make([]vec.Vec3, segs)
+	ring1 := make([]vec.Vec3, segs)
+	for i := 0; i < segs; i++ {
+		ang := float64(i) * (2.0 * math.Pi / float64(segs))
+		ca, sa := math.Cos(ang), math.Sin(ang)
+		ring0[i] = vec.V3(x0, cy+ca*r0, cz+sa*r0)
+		ring1[i] = vec.V3(x1, cy+ca*r1, cz+sa*r1)
+	}
+	c0 := vec.V3(x0, cy, cz)
+	c1 := vec.V3(x1, cy, cz)
+	for i := 0; i < segs; i++ {
+		j := (i + 1) % segs
+		mb.AddQuad(ring0[i], ring0[j], ring1[j], ring1[i], col)
+		if r1 > 1e-6 {
+			mb.AddTri(c1, ring1[i], ring1[j], col)
+		}
+		if r0 > 1e-6 {
+			mb.AddTri(c0, ring0[j], ring0[i], col)
+		}
+	}
+}
+
+// AddCylinderZ appends a closed cylinder/frustum oriented along +Z (useful for vehicle wheels),
+// centered at (cx, cy), spanning z in [z0, z1] with end radii r0 (at z0) and r1 (at z1).
+func (mb *MeshBuilder) AddCylinderZ(cx, cy, z0, z1, r0, r1 float64, segs int, col rl.Color) {
+	if segs < 3 {
+		segs = 6
+	}
+	if z1 < z0 {
+		z0, z1 = z1, z0
+		r0, r1 = r1, r0
+	}
+	ring0 := make([]vec.Vec3, segs)
+	ring1 := make([]vec.Vec3, segs)
+	for i := 0; i < segs; i++ {
+		ang := float64(i) * (2.0 * math.Pi / float64(segs))
+		ca, sa := math.Cos(ang), math.Sin(ang)
+		ring0[i] = vec.V3(cx+ca*r0, cy+sa*r0, z0)
+		ring1[i] = vec.V3(cx+ca*r1, cy+sa*r1, z1)
+	}
+	c0 := vec.V3(cx, cy, z0)
+	c1 := vec.V3(cx, cy, z1)
+	for i := 0; i < segs; i++ {
+		j := (i + 1) % segs
+		mb.AddQuad(ring0[i], ring0[j], ring1[j], ring1[i], col)
+		if r1 > 1e-6 {
+			mb.AddTri(c1, ring1[i], ring1[j], col)
+		}
+		if r0 > 1e-6 {
+			mb.AddTri(c0, ring0[j], ring0[i], col)
+		}
+	}
+}
+
 // Upload uploads all accumulated triangles to GPU VBOs and returns a cgo-safe rl.Mesh.
 func (mb *MeshBuilder) Upload() rl.Mesh {
 	vCount := len(mb.verts) / 3

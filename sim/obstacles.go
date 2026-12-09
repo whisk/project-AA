@@ -7,9 +7,37 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-// spawnMapObstacles populates map rock formations and loose boulders from ter.Meta.Obstacles
-// as real destructible simulation entities (large outcrops static & high-HP; smaller stones
-// dynamic, pushable, and rollable).
+// polyLocalHalfExtents computes oriented box half-extents of poly around center rotated by angle.
+func polyLocalHalfExtents(center vec.Vec2, angle float64, poly []vec.Vec2, fallbackScale float64) vec.Vec2 {
+	if len(poly) < 3 {
+		s := math.Max(0.8, fallbackScale)
+		return vec.V2(s, s)
+	}
+	c, s := math.Cos(-angle), math.Sin(-angle)
+	minX, maxX := 1e9, -1e9
+	minY, maxY := 1e9, -1e9
+	for _, p := range poly {
+		rel := p.Sub(center)
+		lx := rel.X*c - rel.Y*s
+		ly := rel.X*s + rel.Y*c
+		if lx < minX {
+			minX = lx
+		}
+		if lx > maxX {
+			maxX = lx
+		}
+		if ly < minY {
+			minY = ly
+		}
+		if ly > maxY {
+			maxY = ly
+		}
+	}
+	return vec.V2(math.Max(0.45, (maxX-minX)*0.5), math.Max(0.45, (maxY-minY)*0.5))
+}
+
+// spawnMapObstacles populates map rock formations, boulders, buildings, ruins, walls, fences,
+// tank traps, and standing trees from ter.Meta as real destructible simulation entities.
 func (w *World) spawnMapObstacles() {
 	rockDef := w.gd.Obstacles.Obstacles["rock"]
 	boulderDef := w.gd.Obstacles.Obstacles["boulder"]
@@ -27,10 +55,12 @@ func (w *World) spawnMapObstacles() {
 	}
 
 	for _, obs := range w.ter.Meta.Obstacles {
-		if obs.Type != "rock" && obs.Type != "boulder" && obs.Type != "building" {
+		switch obs.Type {
+		case "rock", "boulder", "building", "ruin", "wall", "fence", "tank_trap":
+		default:
 			continue
 		}
-		if len(obs.Polygon) < 3 {
+		if len(obs.Polygon) < 3 && obs.Type != "tank_trap" {
 			continue
 		}
 		local := make([]vec.Vec2, len(obs.Polygon))
@@ -39,35 +69,49 @@ func (w *World) spawnMapObstacles() {
 		if maxR < 0.8 {
 			maxR = 1.0
 		}
-		minLX, maxLX := 1e9, -1e9
-		minLY, maxLY := 1e9, -1e9
 		for i, p := range obs.Polygon {
 			worldPoly[i] = p
 			rel := p.Sub(obs.Pos)
 			local[i] = rel
-			if rel.X < minLX {
-				minLX = rel.X
-			}
-			if rel.X > maxLX {
-				maxLX = rel.X
-			}
-			if rel.Y < minLY {
-				minLY = rel.Y
-			}
-			if rel.Y > maxLY {
-				maxLY = rel.Y
-			}
 			if d := rel.Len(); d > maxR {
 				maxR = d
 			}
 		}
 
-		if obs.Type == "building" {
-			halfW := math.Max(1.0, (maxLX-minLX)*0.5)
-			halfH := math.Max(1.0, (maxLY-minLY)*0.5)
+		if obs.Type == "building" || obs.Type == "ruin" || obs.Type == "wall" || obs.Type == "fence" {
+			halfExt := polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
+			oDef := w.gd.Obstacles.Obstacles[obs.Type]
 			h := obs.Height
 			if h <= 0 {
-				h = 7.5
+				if oDef.Height > 0 {
+					h = oDef.Height
+				} else {
+					h = 7.5
+				}
+			}
+			hp := oDef.HP
+			if hp <= 0 {
+				switch obs.Type {
+				case "building":
+					hp = 2500
+				case "ruin":
+					hp = 600
+				case "wall":
+					hp = 450
+				case "fence":
+					hp = 60
+				}
+			}
+			var pk PartKind
+			switch obs.Type {
+			case "building":
+				pk = PartBuilding
+			case "ruin":
+				pk = PartRuin
+			case "wall":
+				pk = PartWall
+			case "fence":
+				pk = PartFence
 			}
 			variant := uint8(obs.ID % 3)
 			bodyID := w.phys.AddBody(phys.BodySpec{
@@ -88,24 +132,86 @@ func (w *World) spawnMapObstacles() {
 				ID:           id,
 				BodyID:       bodyID,
 				Kind:         EntityObstacle,
-				TypeKey:      "building",
+				TypeKey:      obs.Type,
 				Team:         -1,
 				Wreck:        true,
 				Static:       true,
-				PartKind:     PartBuilding,
+				PartKind:     pk,
 				BreakTier:    0,
 				ShapeVariant: variant,
 				Height:       h,
-				HalfExtents:  vec.V2(halfW, halfH),
+				HalfExtents:  halfExt,
 				Polygon:      worldPoly,
-				HP:           2500,
-				MaxHP:        2500,
+				HP:           hp,
+				MaxHP:        hp,
 				Mass:         5000,
 				Radius:       maxR,
 				Pos:          st.Pos,
 				PrevPos:      st.Pos,
 				Z:            st.Z,
 				PrevZ:        st.Z,
+				Angle:        obs.Rotation,
+				PrevAngle:    obs.Rotation,
+				Scale:        1.0,
+				PrevScale:    1.0,
+			}
+			w.registerUnit(u)
+			continue
+		}
+
+		if obs.Type == "tank_trap" {
+			oDef := w.gd.Obstacles.Obstacles["tank_trap"]
+			h := obs.Height
+			if h <= 0 {
+				h = oDef.Height
+				if h <= 0 {
+					h = 1.4
+				}
+			}
+			hp := oDef.HP
+			if hp <= 0 {
+				hp = 250
+			}
+			r := obs.Scale
+			if r <= 0.4 {
+				r = 1.25
+			}
+			bodyID := w.phys.AddBody(phys.BodySpec{
+				Static:      true,
+				Shape:       phys.ShapeCircle,
+				Radius:      r,
+				Pos:         obs.Pos,
+				Angle:       obs.Rotation,
+				BodyHeight:  h,
+				Friction:    0.90,
+				Restitution: 0.05,
+			})
+			st, _ := w.phys.Body(bodyID)
+			id := w.nextUnitID
+			w.nextUnitID++
+			u := &Unit{
+				ID:           id,
+				BodyID:       bodyID,
+				Kind:         EntityObstacle,
+				TypeKey:      "tank_trap",
+				Team:         -1,
+				Wreck:        true,
+				Static:       true,
+				PartKind:     PartTankTrap,
+				BreakTier:    0,
+				ShapeVariant: uint8(obs.ID % 3),
+				Height:       h,
+				Polygon:      worldPoly,
+				HP:           hp,
+				MaxHP:        hp,
+				Mass:         2000,
+				Radius:       r,
+				Pos:          st.Pos,
+				PrevPos:      st.Pos,
+				Z:            st.Z,
+				PrevZ:        st.Z,
+				Angle:        obs.Rotation,
+				PrevAngle:    obs.Rotation,
 				Scale:        1.0,
 				PrevScale:    1.0,
 			}
@@ -212,6 +318,250 @@ func (w *World) spawnMapObstacles() {
 			w.registerUnit(u)
 		}
 	}
+
+	// Spawn standing trees from ter.Meta.Trees (blocking S/M, crushable by L/XL, trunk cover vs direct fire)
+	treeDef := w.gd.Obstacles.Obstacles["tree"]
+	baseTreeHP := treeDef.HP
+	if baseTreeHP <= 0 {
+		baseTreeHP = 40
+	}
+	for i, tr := range w.ter.Meta.Trees {
+		r := tr.TrunkRadius
+		if r < 0.4 {
+			r = 0.65
+		}
+		h := tr.CanopyHeight
+		if h <= 0 {
+			h = 10.0
+		}
+		ang := float64((tr.ID*53+i*19)%360) * 0.0174532925
+		bodyID := w.phys.AddBody(phys.BodySpec{
+			Static:      true,
+			Shape:       phys.ShapeCircle,
+			Radius:      r,
+			Pos:         tr.Pos,
+			Angle:       ang,
+			BodyHeight:  h,
+			Friction:    0.6,
+			Restitution: 0.05,
+		})
+		st, _ := w.phys.Body(bodyID)
+		id := w.nextUnitID
+		w.nextUnitID++
+		u := &Unit{
+			ID:           id,
+			BodyID:       bodyID,
+			Kind:         EntityObstacle,
+			TypeKey:      "tree",
+			Team:         -1,
+			Wreck:        true,
+			Static:       true,
+			PartKind:     PartTree,
+			BreakTier:    0,
+			ShapeVariant: uint8((tr.ID + i) % 3),
+			Height:       h,
+			HP:           baseTreeHP,
+			MaxHP:        baseTreeHP,
+			Mass:         200,
+			Radius:       r,
+			Pos:          st.Pos,
+			PrevPos:      st.Pos,
+			Z:            st.Z,
+			PrevZ:        st.Z,
+			Angle:        ang,
+			PrevAngle:    ang,
+			Scale:        1.0,
+			PrevScale:    1.0,
+		}
+		w.registerUnit(u)
+	}
+}
+
+// SpawnTree spawns a standing tree at pos (used by sandbox scenes & tests).
+func (w *World) SpawnTree(pos vec.Vec2, trunkRadius, canopyHeight float64) uint32 {
+	if trunkRadius <= 0 {
+		trunkRadius = 0.65
+	}
+	if canopyHeight <= 0 {
+		canopyHeight = 10.0
+	}
+	treeDef := w.gd.Obstacles.Obstacles["tree"]
+	hp := treeDef.HP
+	if hp <= 0 {
+		hp = 40
+	}
+	ang := w.randUnit() * 2.0 * math.Pi
+	bodyID := w.phys.AddBody(phys.BodySpec{
+		Static:      true,
+		Shape:       phys.ShapeCircle,
+		Radius:      trunkRadius,
+		Pos:         pos,
+		Angle:       ang,
+		BodyHeight:  canopyHeight,
+		Friction:    0.6,
+		Restitution: 0.05,
+	})
+	st, _ := w.phys.Body(bodyID)
+	id := w.nextUnitID
+	w.nextUnitID++
+	u := &Unit{
+		ID:           id,
+		BodyID:       bodyID,
+		Kind:         EntityObstacle,
+		TypeKey:      "tree",
+		Team:         -1,
+		Wreck:        true,
+		Static:       true,
+		PartKind:     PartTree,
+		BreakTier:    0,
+		ShapeVariant: uint8(id % 3),
+		Height:       canopyHeight,
+		HP:           hp,
+		MaxHP:        hp,
+		Mass:         200,
+		Radius:       trunkRadius,
+		Pos:          st.Pos,
+		PrevPos:      st.Pos,
+		Z:            st.Z,
+		PrevZ:        st.Z,
+		Angle:        ang,
+		PrevAngle:    ang,
+		Scale:        1.0,
+		PrevScale:    1.0,
+	}
+	w.registerUnit(u)
+	w.onStaticObstacleChanged(u.Pos, math.Max(2.5, trunkRadius*3.2))
+	return id
+}
+
+// SpawnStaticObstacle spawns a ruin, wall, fence, or tank_trap obstacle dynamically (for sandbox scenes & tests).
+func (w *World) SpawnStaticObstacle(obsType string, pos vec.Vec2, angle, halfW, halfH, height float64) uint32 {
+	oDef := w.gd.Obstacles.Obstacles[obsType]
+	if height <= 0 {
+		height = oDef.Height
+		if height <= 0 {
+			height = 4.0
+		}
+	}
+	hp := oDef.HP
+	if hp <= 0 {
+		hp = 400
+	}
+	var pk PartKind
+	switch obsType {
+	case "ruin":
+		pk = PartRuin
+	case "wall":
+		pk = PartWall
+	case "fence":
+		pk = PartFence
+	case "tank_trap":
+		pk = PartTankTrap
+	default:
+		pk = PartBuilding
+	}
+	id := w.nextUnitID
+	w.nextUnitID++
+
+	if pk == PartTankTrap {
+		r := math.Max(0.8, halfW)
+		bodyID := w.phys.AddBody(phys.BodySpec{
+			Static:      true,
+			Shape:       phys.ShapeCircle,
+			Radius:      r,
+			Pos:         pos,
+			Angle:       angle,
+			BodyHeight:  height,
+			Friction:    0.90,
+			Restitution: 0.05,
+		})
+		st, _ := w.phys.Body(bodyID)
+		u := &Unit{
+			ID:           id,
+			BodyID:       bodyID,
+			Kind:         EntityObstacle,
+			TypeKey:      obsType,
+			Team:         -1,
+			Wreck:        true,
+			Static:       true,
+			PartKind:     pk,
+			ShapeVariant: uint8(id % 3),
+			Height:       height,
+			HP:           hp,
+			MaxHP:        hp,
+			Mass:         2000,
+			Radius:       r,
+			Pos:          st.Pos,
+			PrevPos:      st.Pos,
+			Z:            st.Z,
+			PrevZ:        st.Z,
+			Angle:        angle,
+			PrevAngle:    angle,
+			Scale:        1.0,
+			PrevScale:    1.0,
+		}
+		w.registerUnit(u)
+		w.onStaticObstacleChanged(u.Pos, u.Radius)
+		return id
+	}
+
+	c, s := math.Cos(angle), math.Sin(angle)
+	corners := [4]vec.Vec2{
+		vec.V2(-halfW, -halfH),
+		vec.V2(halfW, -halfH),
+		vec.V2(halfW, halfH),
+		vec.V2(-halfW, halfH),
+	}
+	local := make([]vec.Vec2, 4)
+	worldPoly := make([]vec.Vec2, 4)
+	for i, lc := range corners {
+		rx := lc.X*c - lc.Y*s
+		ry := lc.X*s + lc.Y*c
+		local[i] = vec.V2(rx, ry)
+		worldPoly[i] = pos.Add(local[i])
+	}
+	maxR := math.Hypot(halfW, halfH)
+	bodyID := w.phys.AddBody(phys.BodySpec{
+		Static:      true,
+		Shape:       phys.ShapePolygon,
+		Radius:      maxR,
+		Polygon:     local,
+		Pos:         pos,
+		Angle:       0,
+		BodyHeight:  height,
+		Friction:    0.85,
+		Restitution: 0.05,
+	})
+	st, _ := w.phys.Body(bodyID)
+	u := &Unit{
+		ID:           id,
+		BodyID:       bodyID,
+		Kind:         EntityObstacle,
+		TypeKey:      obsType,
+		Team:         -1,
+		Wreck:        true,
+		Static:       true,
+		PartKind:     pk,
+		ShapeVariant: uint8(id % 3),
+		Height:       height,
+		HalfExtents:  vec.V2(halfW, halfH),
+		Polygon:      worldPoly,
+		HP:           hp,
+		MaxHP:        hp,
+		Mass:         5000,
+		Radius:       maxR,
+		Pos:          st.Pos,
+		PrevPos:      st.Pos,
+		Z:            st.Z,
+		PrevZ:        st.Z,
+		Angle:        angle,
+		PrevAngle:    angle,
+		Scale:        1.0,
+		PrevScale:    1.0,
+	}
+	w.registerUnit(u)
+	w.onStaticObstacleChanged(u.Pos, u.Radius)
+	return id
 }
 
 // SpawnBoulder spawns a dynamic, pushable, destructible loose boulder at pos.
@@ -283,4 +633,109 @@ func (w *World) SpawnBoulder(pos vec.Vec2, radius, height float64) uint32 {
 	}
 	w.registerUnit(u)
 	return id
+}
+
+// stepObstacleCrushing lets heavy vehicles (L/XL for trees & fences, XL for walls, driven by
+// obstacles.json crushClasses) knock down and crush static obstacles on contact with a brief
+// momentum dip, opening lanes in NavGrid and occluders for smaller vehicles to follow.
+func (w *World) stepObstacleCrushing() {
+	var crushables []*Unit
+	for _, id := range w.order {
+		u := w.units[id]
+		if !u.Static || !u.Kind.IsObstacle() {
+			continue
+		}
+		if u.PartKind == PartTree || u.PartKind == PartFence || u.PartKind == PartWall {
+			crushables = append(crushables, u)
+		}
+	}
+	if len(crushables) == 0 {
+		return
+	}
+
+	var crushed []uint32
+	for _, vid := range w.order {
+		veh := w.units[vid]
+		if !veh.Kind.IsVehicle() || veh.Airborne || veh.Sinking || veh.HP <= 0 {
+			continue
+		}
+		uDef := w.gd.Units.Units[veh.TypeKey]
+		// Only L and XL can crush static obstacles (skip S/M fast)
+		if uDef.Class != "L" && uDef.Class != "XL" {
+			continue
+		}
+		// Require forward/active motion or drive command so a parked unit doesn't crush things behind it
+		st, ok := w.phys.Body(veh.BodyID)
+		if !ok || (!st.HasDrive && veh.Vel.LenSq() < 0.25) {
+			continue
+		}
+		for _, obs := range crushables {
+			if obs.HP <= 0 {
+				continue
+			}
+			oDef, hasDef := w.gd.Obstacles.Obstacles[obs.TypeKey]
+			if !hasDef || len(oDef.CrushClasses) == 0 {
+				continue
+			}
+			canCrush := false
+			for _, cc := range oDef.CrushClasses {
+				if cc == uDef.Class {
+					canCrush = true
+					break
+				}
+			}
+			if !canCrush {
+				continue
+			}
+
+			hit := false
+			if obs.PartKind.IsBoxObstacle() && obs.HalfExtents.X > 0 && obs.HalfExtents.Y > 0 {
+				// Quick bounding reject then exact oriented-box distance check
+				maxR := veh.Radius + obs.Radius + 0.6
+				if veh.Pos.DistSq(obs.Pos) <= maxR*maxR {
+					rel := veh.Pos.Sub(obs.Pos)
+					c, s := math.Cos(-obs.Angle), math.Sin(-obs.Angle)
+					lx := rel.X*c - rel.Y*s
+					ly := rel.X*s + rel.Y*c
+					dx := math.Max(0, math.Abs(lx)-obs.HalfExtents.X)
+					dy := math.Max(0, math.Abs(ly)-obs.HalfExtents.Y)
+					hit = dx*dx+dy*dy <= (veh.Radius+0.42)*(veh.Radius+0.42)
+				}
+			} else {
+				reach := veh.Radius + obs.Radius + 0.45
+				hit = veh.Pos.DistSq(obs.Pos) <= reach*reach
+			}
+			if !hit {
+				continue
+			}
+
+			pushDir := obs.Pos.Sub(veh.Pos)
+			if pushDir.LenSq() < 1e-4 {
+				pushDir = vec.FromAngle(veh.Angle)
+			} else {
+				pushDir = pushDir.Norm()
+			}
+			obs.HP = 0
+			obs.lastBreakCause = BreakImpact
+			obs.lastHitDir = pushDir
+			obs.lastHitStrength = 0.55
+			crushed = append(crushed, obs.ID)
+
+			// Apply subtle realistic momentum dip + suspension bump on the crushing vehicle
+			damp := 0.10
+			if obs.PartKind == PartWall {
+				damp = 0.20
+			}
+			if veh.Vel.LenSq() > 0.25 {
+				w.phys.ApplyBodyImpulse(veh.BodyID, veh.Vel.Scale(-veh.Mass*damp))
+			}
+			w.kickRecoilSuspension(veh, veh.Angle, 18.0)
+		}
+	}
+
+	for _, oid := range crushed {
+		if obs := w.units[oid]; obs != nil && obs.Static {
+			w.breakApart(oid, BreakImpact)
+		}
+	}
 }

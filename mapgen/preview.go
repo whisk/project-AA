@@ -12,7 +12,8 @@ import (
 )
 
 // RenderPreview renders a top-down diagnostic PNG showing height bands, hillshading,
-// cliffs, water, rock formations, sector borders, markers, and any validation issues.
+// cliffs, water/lava, roads, forests/trees, ruins, walls/fences, tank traps, rock formations,
+// bridges, sector borders, markers, abandoned vehicles, and any validation issues.
 func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineConfig) *image.RGBA {
 	w, h := pkg.Meta.Width, pkg.Meta.Height
 	sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
@@ -64,14 +65,19 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 				r = vec.Lerp(46, 24, depth)
 				g = vec.Lerp(112, 62, depth)
 				b = vec.Lerp(164, 108, depth)
+			} else if surf == SurfLava {
+				r, g, b = 240, 88, 22
 			} else {
-				// Base biome color + subtle height bands
+				// Surface + biome color + subtle height bands
 				r, g, b = previewSurfaceColor(pkg.Meta.Biome, surf)
 				band := math.Floor(hVal / 6.0)
-				bandLift := vec.Clamp(band*10.0, 0, 50)
+				bandLift := vec.Clamp(band*9.0, 0, 45)
+				if surf == SurfRoad {
+					bandLift *= 0.35
+				}
 				r += bandLift
 				g += bandLift * 0.95
-				b += bandLift * 0.75
+				b += bandLift * 0.78
 
 				// Hillshading from gradient
 				x0, x1 := clampInt(x-1, 0, w-1), clampInt(x+1, 0, w-1)
@@ -88,12 +94,14 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 				g *= shade
 				b *= shade
 
-				// Contour lines every 3 units
-				mod := math.Mod(hVal, 3.0)
-				if mod < 0.22 {
-					r *= 0.86
-					g *= 0.86
-					b *= 0.86
+				// Contour lines every 3 units (skip on roads so roads stay crisp)
+				if surf != SurfRoad {
+					mod := math.Mod(hVal, 3.0)
+					if mod < 0.22 {
+						r *= 0.86
+						g *= 0.86
+						b *= 0.86
+					}
 				}
 
 				// Dark cliff outline
@@ -137,10 +145,52 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 		}
 	}
 
-	// Draw rock formations
-	rockCol := color.RGBA{R: 72, G: 70, B: 66, A: 255}
+	// Draw bridges over water/lava
+	bridgeCol := color.RGBA{R: 158, G: 148, B: 132, A: 255}
+	for _, br := range pkg.Meta.Bridges {
+		halfW := br.Width * 0.5
+		if halfW <= 0 {
+			halfW = 3.0
+		}
+		for _, seg := range br.Segments {
+			poly := makeRectPoly(seg.Pos, 4.2, halfW, seg.Angle)
+			drawFilledPoly(img, poly, bridgeCol)
+		}
+	}
+
+	// Draw obstacles differentiated by type
 	for _, obs := range pkg.Meta.Obstacles {
-		drawFilledPoly(img, obs.Polygon, rockCol)
+		var col color.RGBA
+		switch obs.Type {
+		case "ruin":
+			col = color.RGBA{R: 148, G: 108, B: 88, A: 255}
+		case "wall":
+			col = color.RGBA{R: 186, G: 184, B: 176, A: 255}
+		case "fence":
+			col = color.RGBA{R: 172, G: 154, B: 118, A: 255}
+		case "tank_trap":
+			col = color.RGBA{R: 46, G: 50, B: 58, A: 255}
+		case "boulder":
+			col = color.RGBA{R: 108, G: 98, B: 88, A: 255}
+		default: // "rock"
+			col = color.RGBA{R: 72, G: 70, B: 66, A: 255}
+		}
+		drawFilledPoly(img, obs.Polygon, col)
+	}
+
+	// Draw forest trees (shadowed dark-green canopy discs)
+	treeShadowCol := color.RGBA{R: 18, G: 46, B: 22, A: 255}
+	treeCanopyCol := color.RGBA{R: 34, G: 98, B: 42, A: 255}
+	for _, tr := range pkg.Meta.Trees {
+		rad := vec.Clamp(tr.TrunkRadius*4.2, 2.0, 3.8)
+		drawDisc(img, tr.Pos.X+1.2, tr.Pos.Y+1.2, rad, treeShadowCol)
+		drawDisc(img, tr.Pos.X, tr.Pos.Y, rad, treeCanopyCol)
+	}
+
+	// Draw abandoned vehicles (bright cyan diamonds with dark border)
+	for _, veh := range pkg.Meta.AbandonedVehicles {
+		drawDiamond(img, veh.Pos.X, veh.Pos.Y, 4.8, color.RGBA{24, 34, 42, 255})
+		drawDiamond(img, veh.Pos.X, veh.Pos.Y, 3.4, color.RGBA{72, 232, 224, 255})
 	}
 
 	// Draw sectors flags, factories, and HQs
@@ -162,7 +212,7 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 
 	// Draw validation errors in bright red X
 	cellSize := 16
-	if csParam, ok := pkg.Meta.Parameters["cellSize"].(int); ok && csParam > 0 {
+	if csParam, ok := paramInt(pkg.Meta.Parameters, "cellSize"); ok && csParam > 0 {
 		cellSize = csParam
 	}
 	for _, iss := range issues {
@@ -185,8 +235,32 @@ func SavePreviewPNG(outPath string, pkg *mapfmt.MapPackage, issues []ValidationI
 }
 
 func previewSurfaceColor(biome string, surf uint8) (float64, float64, float64) {
-	if surf == SurfRock {
+	switch surf {
+	case SurfRoad:
+		switch biome {
+		case "arctic":
+			return 134, 142, 150
+		case "volcanic":
+			return 116, 106, 98
+		default:
+			return 154, 144, 126
+		}
+	case SurfMud:
+		return 96, 78, 56
+	case SurfSand:
+		return 204, 184, 134
+	case SurfSnow:
+		return 226, 234, 242
+	case SurfRock:
+		if biome == "desert" {
+			return 152, 122, 92
+		}
+		if biome == "volcanic" {
+			return 92, 84, 80
+		}
 		return 116, 118, 112
+	case SurfRubble:
+		return 128, 120, 112
 	}
 	switch biome {
 	case "desert":
@@ -195,6 +269,8 @@ func previewSurfaceColor(biome string, surf uint8) (float64, float64, float64) {
 		return 212, 224, 234
 	case "volcanic":
 		return 88, 80, 76
+	case "zstyle":
+		return 112, 142, 74
 	default:
 		return 102, 138, 82
 	}
@@ -253,6 +329,20 @@ func drawDisc(img *image.RGBA, cx, cy, r float64, col color.RGBA) {
 				continue
 			}
 			if math.Hypot(float64(x)+0.5-cx, float64(y)+0.5-cy) <= r {
+				img.SetRGBA(x, y, col)
+			}
+		}
+	}
+}
+
+func drawDiamond(img *image.RGBA, cx, cy, r float64, col color.RGBA) {
+	b := img.Bounds()
+	for y := int(cy - r - 1); y <= int(cy + r + 1); y++ {
+		for x := int(cx - r - 1); x <= int(cx + r + 1); x++ {
+			if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+				continue
+			}
+			if math.Abs(float64(x)+0.5-cx)+math.Abs(float64(y)+0.5-cy) <= r {
 				img.SetRGBA(x, y, col)
 			}
 		}

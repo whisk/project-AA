@@ -52,6 +52,11 @@ func shouldShowRechargeBar(u *sim.UnitSnapshot) bool {
 	return u != nil && u.Kind.IsAlive() && u.ReloadTotal >= slowReloadBarMinTotalSec && u.ReloadRemaining > slowReloadBarMinRemSec
 }
 
+// shouldShowDeployBar reports whether a unit with a weapon setup delay (e.g. MLRS) is currently deploying.
+func shouldShowDeployBar(u *sim.UnitSnapshot) bool {
+	return u != nil && u.Kind.IsAlive() && u.DeployTotal > 0 && u.DeployProgress < 0.999
+}
+
 // rechargeBarFraction computes left-to-right fill progress [0..1] for a weapon reload bar.
 func rechargeBarFraction(reloadRemaining, reloadTotal float64) float32 {
 	if reloadTotal <= 0 {
@@ -111,13 +116,14 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 		damaged := !u.Indestructible && u.HP < u.MaxHP-0.5
 		showBuildTimer := shouldShowBuildTimer(u)
 		showRecharge := shouldShowRechargeBar(u)
+		showDeploy := shouldShowDeployBar(u)
 		groupLbl := ""
 		if unitGroups != nil && (playerTeam < 0 || u.Team == playerTeam) {
 			groupLbl = unitGroups[u.ID]
 		}
 		hasGroup := groupLbl != ""
 		drawHP := !u.Indestructible && u.MaxHP > 0 && (damaged || isSel || showAll || u.UnderConstruction || showBuildTimer)
-		if !drawHP && !u.UnderConstruction && !u.Sinking && !showRecharge && !showBuildTimer && !hasGroup {
+		if !drawHP && !u.UnderConstruction && !u.Sinking && !showRecharge && !showDeploy && !showBuildTimer && !hasGroup {
 			continue
 		}
 		rect := unitScreenRect(u, alpha, rlCam, cam, 9.0)
@@ -154,6 +160,13 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 			const secH int32 = 2
 			rl.DrawRectangle(bx-1, nextY-1, barW+2, secH+2, rl.NewColor(6, 8, 12, 232))
 			rl.DrawRectangle(bx, nextY, int32(float64(barW)*vec.Clamp(frac, 0, 1)), secH, rl.NewColor(244, 248, 255, 245))
+			nextY += secH + 2
+		}
+
+		if showDeploy {
+			const secH int32 = 2
+			rl.DrawRectangle(bx-1, nextY-1, barW+2, secH+2, rl.NewColor(6, 8, 12, 232))
+			rl.DrawRectangle(bx, nextY, int32(float64(barW)*vec.Clamp(u.DeployProgress, 0, 1)), secH, rl.NewColor(255, 208, 108, 245))
 			nextY += secH + 2
 		}
 

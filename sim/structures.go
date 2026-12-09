@@ -13,7 +13,7 @@ import (
 )
 
 // Phase1BuildableUnits lists the playable mobile unit types shown in the factory popup.
-var Phase1BuildableUnits = []string{"scout_buggy", "light_tank", "medium_tank", "heavy_tank", "artillery"}
+var Phase1BuildableUnits = []string{"scout_buggy", "light_tank", "medium_tank", "heavy_tank", "artillery", "long_range_artillery", "missile_launcher"}
 
 // spawnMapStructures spawns map HQs (destructible, also act as factories) and sector factories
 // (indestructible, flip ownership with their sector) from ter.Meta as real static EntityStructures.

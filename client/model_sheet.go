@@ -143,6 +143,24 @@ func RunModelSheet(outPath, filter string, width, height int32, gd *data.GameDat
 			it.PartKind = sim.PartBuilding
 			it.HalfExtents = vec.V2(rad, rad*0.82)
 			it.Height = sp.DefaultHeight
+		case "ruin":
+			it.PartKind = sim.PartRuin
+			it.HalfExtents = vec.V2(rad, rad*0.85)
+			it.Height = sp.DefaultHeight
+		case "wall":
+			it.PartKind = sim.PartWall
+			it.HalfExtents = vec.V2(rad, 0.85)
+			it.Height = sp.DefaultHeight
+		case "fence":
+			it.PartKind = sim.PartFence
+			it.HalfExtents = vec.V2(rad, 0.50)
+			it.Height = sp.DefaultHeight
+		case "tank_trap":
+			it.PartKind = sim.PartTankTrap
+			it.Height = sp.DefaultHeight
+		case "tree":
+			it.PartKind = sim.PartTree
+			it.Height = sp.DefaultHeight
 		case "scrap_debris":
 			it.PartKind = sim.PartScrapA
 			it.Radius = 1.2

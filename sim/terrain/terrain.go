@@ -42,6 +42,7 @@ type Terrain struct {
 	// Occluder raster at 2-unit cells: solid height kept separate from tree canopy height.
 	SolidOccluder  []float32
 	CanopyOccluder []float32
+	SurfaceVersion uint64 // incremented when dynamic events paint surfaces (e.g. ruins collapsing to rubble)
 
 	// Traced cliff segments with downhill normals (used for physics and cliff-readability checks).
 	CliffSegments []CliffSegment
@@ -259,6 +260,213 @@ func (t *Terrain) rebuildOccluderAll() {
 			}
 		}
 	}
+	for _, tr := range t.Meta.Trees {
+		canopyR := math.Max(2.2, tr.TrunkRadius*3.2)
+		ch := tr.CanopyHeight
+		if ch <= 0 {
+			ch = 10.0
+		}
+		c0 := clampInt(int(math.Floor((tr.Pos.X-canopyR)/mapfmt.SurfaceCellSize)), 0, t.SurfCols-1)
+		c1 := clampInt(int(math.Floor((tr.Pos.X+canopyR)/mapfmt.SurfaceCellSize)), 0, t.SurfCols-1)
+		r0 := clampInt(int(math.Floor((tr.Pos.Y-canopyR)/mapfmt.SurfaceCellSize)), 0, t.SurfRows-1)
+		r1 := clampInt(int(math.Floor((tr.Pos.Y+canopyR)/mapfmt.SurfaceCellSize)), 0, t.SurfRows-1)
+		rSq := canopyR * canopyR
+		for cy := r0; cy <= r1; cy++ {
+			wy := float64(cy*mapfmt.SurfaceCellSize) + 1.0
+			for cx := c0; cx <= c1; cx++ {
+				wx := float64(cx*mapfmt.SurfaceCellSize) + 1.0
+				if (wx-tr.Pos.X)*(wx-tr.Pos.X)+(wy-tr.Pos.Y)*(wy-tr.Pos.Y) <= rSq {
+					idx := cy*t.SurfCols + cx
+					top := float32(t.HeightAt(wx, wy) + ch)
+					if top > t.CanopyOccluder[idx] {
+						t.CanopyOccluder[idx] = top
+					}
+				}
+			}
+		}
+	}
+}
+
+// SolidOccluderSpec describes a live solid vision-blocking obstacle for local occluder updates.
+type SolidOccluderSpec struct {
+	Pos     vec.Vec2
+	Radius  float64
+	Height  float64
+	Polygon []vec.Vec2
+}
+
+// CanopyOccluderSpec describes a live standing tree canopy for local occluder updates.
+type CanopyOccluderSpec struct {
+	Pos          vec.Vec2
+	CanopyRadius float64
+	CanopyHeight float64
+}
+
+// UpdateOccludersRect rebuilds SolidOccluder and CanopyOccluder locally inside [minX..maxX] x [minY..maxY]
+// whenever a vision-blocking obstacle (rock, ruin, wall, building) or tree is destroyed/felled.
+func (t *Terrain) UpdateOccludersRect(
+	minX, minY, maxX, maxY float64,
+	solids []SolidOccluderSpec,
+	canopies []CanopyOccluderSpec,
+) {
+	cs := float64(mapfmt.SurfaceCellSize)
+	c0 := clampInt(int(math.Floor(minX/cs))-1, 0, t.SurfCols-1)
+	c1 := clampInt(int(math.Ceil(maxX/cs))+1, 0, t.SurfCols-1)
+	r0 := clampInt(int(math.Floor(minY/cs))-1, 0, t.SurfRows-1)
+	r1 := clampInt(int(math.Ceil(maxY/cs))+1, 0, t.SurfRows-1)
+
+	for cy := r0; cy <= r1; cy++ {
+		wy := float64(cy)*cs + 1.0
+		row := cy * t.SurfCols
+		for cx := c0; cx <= c1; cx++ {
+			wx := float64(cx)*cs + 1.0
+			t.SolidOccluder[row+cx] = float32(t.HeightAt(wx, wy))
+			t.CanopyOccluder[row+cx] = 0
+		}
+	}
+	for _, s := range solids {
+		pad := s.Radius + cs
+		if s.Pos.X+pad < minX || s.Pos.X-pad > maxX || s.Pos.Y+pad < minY || s.Pos.Y-pad > maxY {
+			continue
+		}
+		sc0 := clampInt(int(math.Floor((s.Pos.X-s.Radius)/cs)), c0, c1)
+		sc1 := clampInt(int(math.Ceil((s.Pos.X+s.Radius)/cs)), c0, c1)
+		sr0 := clampInt(int(math.Floor((s.Pos.Y-s.Radius)/cs)), r0, r1)
+		sr1 := clampInt(int(math.Ceil((s.Pos.Y+s.Radius)/cs)), r0, r1)
+		rSq := s.Radius * s.Radius
+		for cy := sr0; cy <= sr1; cy++ {
+			wy := float64(cy)*cs + 1.0
+			for cx := sc0; cx <= sc1; cx++ {
+				wx := float64(cx)*cs + 1.0
+				hit := false
+				if len(s.Polygon) >= 3 {
+					hit = pointInPoly(vec.V2(wx, wy), s.Polygon)
+				} else {
+					dx, dy := wx-s.Pos.X, wy-s.Pos.Y
+					hit = dx*dx+dy*dy <= rSq
+				}
+				if hit {
+					idx := cy*t.SurfCols + cx
+					top := float32(t.HeightAt(wx, wy) + s.Height)
+					if top > t.SolidOccluder[idx] {
+						t.SolidOccluder[idx] = top
+					}
+				}
+			}
+		}
+	}
+	for _, c := range canopies {
+		pad := c.CanopyRadius + cs
+		if c.Pos.X+pad < minX || c.Pos.X-pad > maxX || c.Pos.Y+pad < minY || c.Pos.Y-pad > maxY {
+			continue
+		}
+		sc0 := clampInt(int(math.Floor((c.Pos.X-c.CanopyRadius)/cs)), c0, c1)
+		sc1 := clampInt(int(math.Ceil((c.Pos.X+c.CanopyRadius)/cs)), c0, c1)
+		sr0 := clampInt(int(math.Floor((c.Pos.Y-c.CanopyRadius)/cs)), r0, r1)
+		sr1 := clampInt(int(math.Ceil((c.Pos.Y+c.CanopyRadius)/cs)), r0, r1)
+		rSq := c.CanopyRadius * c.CanopyRadius
+		for cy := sr0; cy <= sr1; cy++ {
+			wy := float64(cy)*cs + 1.0
+			for cx := sc0; cx <= sc1; cx++ {
+				wx := float64(cx)*cs + 1.0
+				dx, dy := wx-c.Pos.X, wy-c.Pos.Y
+				if dx*dx+dy*dy <= rSq {
+					idx := cy*t.SurfCols + cx
+					top := float32(t.HeightAt(wx, wy) + c.CanopyHeight)
+					if top > t.CanopyOccluder[idx] {
+						t.CanopyOccluder[idx] = top
+					}
+				}
+			}
+		}
+	}
+}
+
+// PaintSurfaceFootprint paints a named surface (e.g. "rubble") onto all 2-unit terrain cells
+// covered by poly (or circle pos/radius if poly is empty), skipping water/lava cells.
+func (t *Terrain) PaintSurfaceFootprint(poly []vec.Vec2, pos vec.Vec2, radius float64, surfName string) {
+	if t.GameData == nil {
+		return
+	}
+	sDef, ok := t.GameData.Surfaces.ByName[surfName]
+	if !ok {
+		return
+	}
+	cs := float64(mapfmt.SurfaceCellSize)
+	minX, maxX := pos.X-radius, pos.X+radius
+	minY, maxY := pos.Y-radius, pos.Y+radius
+	for _, p := range poly {
+		if p.X < minX {
+			minX = p.X
+		}
+		if p.X > maxX {
+			maxX = p.X
+		}
+		if p.Y < minY {
+			minY = p.Y
+		}
+		if p.Y > maxY {
+			maxY = p.Y
+		}
+	}
+	c0 := clampInt(int(math.Floor(minX/cs)), 0, t.SurfCols-1)
+	c1 := clampInt(int(math.Floor(maxX/cs)), 0, t.SurfCols-1)
+	r0 := clampInt(int(math.Floor(minY/cs)), 0, t.SurfRows-1)
+	r1 := clampInt(int(math.Floor(maxY/cs)), 0, t.SurfRows-1)
+	rSq := radius * radius
+	changed := false
+	for cy := r0; cy <= r1; cy++ {
+		wy := float64(cy)*cs + 1.0
+		for cx := c0; cx <= c1; cx++ {
+			wx := float64(cx)*cs + 1.0
+			hit := false
+			if len(poly) >= 3 {
+				hit = pointInPoly(vec.V2(wx, wy), poly) || distSqToPoly(vec.V2(wx, wy), poly) <= 1.0
+			} else {
+				dx, dy := wx-pos.X, wy-pos.Y
+				hit = dx*dx+dy*dy <= rSq
+			}
+			if !hit {
+				continue
+			}
+			idx := cy*t.SurfCols + cx
+			curID := t.Surfaces[idx]
+			if int(curID) < len(t.GameData.Surfaces.ByID) {
+				curName := t.GameData.Surfaces.ByID[curID].Name
+				if curName == "water" || curName == "lava" {
+					continue
+				}
+			}
+			if t.Surfaces[idx] != sDef.ID {
+				t.Surfaces[idx] = sDef.ID
+				changed = true
+			}
+		}
+	}
+	if changed {
+		t.SurfaceVersion++
+	}
+}
+
+func distSqToPoly(pt vec.Vec2, poly []vec.Vec2) float64 {
+	best := 1e18
+	for i := range poly {
+		a := poly[i]
+		b := poly[(i+1)%len(poly)]
+		ab := b.Sub(a)
+		lenSq := ab.LenSq()
+		var proj vec.Vec2
+		if lenSq < 1e-9 {
+			proj = a
+		} else {
+			t := vec.Clamp(pt.Sub(a).Dot(ab)/lenSq, 0, 1)
+			proj = a.Add(ab.Scale(t))
+		}
+		if d2 := pt.DistSq(proj); d2 < best {
+			best = d2
+		}
+	}
+	return best
 }
 
 func pointInPoly(pt vec.Vec2, poly []vec.Vec2) bool {

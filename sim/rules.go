@@ -254,7 +254,43 @@ func (w *World) effectiveWinConditions() []mapfmt.WinConditionSpec {
 	if w.ter != nil && w.ter.Meta.Rules != nil && len(w.ter.Meta.Rules.WinConditions) > 0 {
 		return w.ter.Meta.Rules.WinConditions
 	}
-	return []mapfmt.WinConditionSpec{{Mode: mapfmt.WinHQDestroy}}
+	return []mapfmt.WinConditionSpec{
+		{Mode: mapfmt.WinHQDestroy},
+		{Mode: mapfmt.WinDomination},
+	}
+}
+
+// Domination returns the active domination/sector-hold countdown status for HUD display.
+func (w *World) Domination() DominationStatus {
+	conds := w.effectiveWinConditions()
+	for idx, wc := range conds {
+		if wc.Mode != mapfmt.WinDomination && wc.Mode != mapfmt.WinSectorHold {
+			continue
+		}
+		if idx >= len(w.ruleHoldSec) {
+			continue
+		}
+		holdReq := wc.HoldSec
+		if holdReq <= 0 {
+			holdReq = w.gd.Economy.DominationSeconds
+			if holdReq <= 0 {
+				holdReq = 60.0
+			}
+		}
+		for p := 0; p < 2; p++ {
+			held := w.ruleHoldSec[idx][p]
+			if held > 0 {
+				rem := math.Max(0, holdReq-held)
+				return DominationStatus{
+					Active:       true,
+					Team:         p,
+					RemainingSec: rem,
+					TotalSec:     holdReq,
+				}
+			}
+		}
+	}
+	return DominationStatus{Team: -1}
 }
 
 func (w *World) updateMatchWinner(dt float64) {

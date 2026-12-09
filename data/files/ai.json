@@ -54,7 +54,10 @@
           "medium_tank",
           "heavy_tank",
           "artillery",
-          "heavy_tank"
+          "heavy_tank",
+          "long_range_artillery",
+          "medium_tank",
+          "missile_launcher"
         ]
       }
     },

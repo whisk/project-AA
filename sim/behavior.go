@@ -60,7 +60,7 @@ func (w *World) unitTacticalTraits(u *Unit) TacticalTraits {
 	unarmed := uDef.Weapon == ""
 	return TacticalTraits{
 		HeavyFrontArmor: uDef.DirectionalArmor,
-		FreeStrafe:      !unarmed && uDef.IsSoftArmor(),
+		FreeStrafe:      !unarmed && uDef.IsSoftArmor() && !uDef.FireWhenStopped,
 		StationaryFire:  uDef.FireWhenStopped,
 		Unarmed:         unarmed,
 		ManualFireOnly:  uDef.ManualFireOnly,

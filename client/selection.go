@@ -239,8 +239,8 @@ func (s *selectionState) handleInput(
 			}
 			continue
 		}
-		// In sandbox mode, bare 1-5 spawn tanks/boulders/artillery; Alt+0-9 (or bare 6-9/0) recall control groups
-		if sandboxMode && !altDown && g >= 1 && g <= 5 {
+		// In sandbox mode, bare 1-8 spawn vehicles/boulders/turrets; Alt+0-9 (or bare 9/0) recall control groups
+		if sandboxMode && !altDown && g >= 1 && g <= 8 {
 			continue
 		}
 		if len(s.groups[g]) == 0 {
@@ -284,12 +284,14 @@ func (s *selectionState) handleInput(
 				cmdKind = sim.CmdPatrol
 				pingCol = rl.NewColor(74, 218, 242, 255)
 			}
+			fullSpeed := altDown || rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt)
 			world.Enqueue(sim.Command{
-				Kind:    cmdKind,
-				Player:  playerTeam,
-				UnitIDs: s.selectedIDs(),
-				Target:  hoverPos.XY(),
-				Queue:   shiftDown,
+				Kind:      cmdKind,
+				Player:    playerTeam,
+				UnitIDs:   s.selectedIDs(),
+				Target:    hoverPos.XY(),
+				Queue:     shiftDown,
+				FullSpeed: fullSpeed && (cmdKind == sim.CmdAttackMove || cmdKind == sim.CmdPatrol),
 			})
 			s.setPing(hoverPos, pingCol)
 			if !shiftDown {
@@ -357,14 +359,20 @@ func (s *selectionState) handleInput(
 			})
 			s.setPing(vec.V3(picked.Pos.X, picked.Pos.Y, picked.Z), rl.NewColor(246, 86, 78, 255))
 		} else {
+			fullSpeed := altDown || rl.IsKeyDown(rl.KeyLeftAlt) || rl.IsKeyDown(rl.KeyRightAlt)
 			world.Enqueue(sim.Command{
-				Kind:    sim.CmdMove,
-				Player:  playerTeam,
-				UnitIDs: selIDs,
-				Target:  hoverPos.XY(),
-				Queue:   shiftDown,
+				Kind:      sim.CmdMove,
+				Player:    playerTeam,
+				UnitIDs:   selIDs,
+				Target:    hoverPos.XY(),
+				Queue:     shiftDown,
+				FullSpeed: fullSpeed,
 			})
-			s.setPing(hoverPos, rl.NewColor(88, 242, 132, 255))
+			pingCol := rl.NewColor(88, 242, 132, 255)
+			if fullSpeed {
+				pingCol = rl.NewColor(112, 255, 198, 255)
+			}
+			s.setPing(hoverPos, pingCol)
 		}
 	}
 }

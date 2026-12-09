@@ -80,6 +80,45 @@
       "spreadRad": 0.038,
       "blastRadius": 1.8,
       "blastImpulse": 48
+    },
+    "long_howitzer": {
+      "kind": "artillery",
+      "range": 250,
+      "minRange": 70,
+      "damage": 145,
+      "reloadSec": 7.2,
+      "shellSpeed": 132,
+      "highArc": true,
+      "spreadRad": 0.068,
+      "blastRadius": 6.5,
+      "blastImpulse": 230
+    },
+    "mlrs_rockets": {
+      "kind": "rocket",
+      "range": 245,
+      "minRange": 30,
+      "damage": 78,
+      "salvo": 4,
+      "salvoDelaySec": 0.32,
+      "setupSec": 3.0,
+      "reloadSec": 11.5,
+      "shellSpeed": 138,
+      "highArc": true,
+      "spreadRad": 0.088,
+      "blastRadius": 4.6,
+      "blastImpulse": 145
+    },
+    "static_howitzer": {
+      "kind": "artillery",
+      "range": 215,
+      "minRange": 45,
+      "damage": 115,
+      "reloadSec": 5.5,
+      "shellSpeed": 126,
+      "highArc": true,
+      "spreadRad": 0.058,
+      "blastRadius": 5.2,
+      "blastImpulse": 185
     }
   }
 }

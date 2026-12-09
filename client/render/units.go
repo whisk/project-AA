@@ -28,15 +28,16 @@ const (
 // UnitRenderItem holds the interpolated 3D state needed to render any registered vehicle,
 // structure (HQ, Factory, Turret), wreck/detached part, rock/boulder/building, or scrap shard.
 type UnitRenderItem struct {
+	ID                uint32       // entity ID (used for deterministic per-tree wind phase)
 	ModelKey          string       // registered model key in client/render/models (e.g. "light_tank", "hq", "factory")
 	Kind              UnitKind     // legacy fallback when ModelKey == "" (used by cmd/physbench)
 	Wreck             bool         // true for destroyed/wrecked hulls
 	Team              int          // 0 = blue, 1 = red, -1 = neutral/wreck
 	PartKind          sim.PartKind // PartAssembled for intact units/structures, or specific part / rock / building
 	Parts             sim.PartMask // bitmask of attached sub-parts (0 defaults based on Wreck)
-	ShapeVariant      uint8        // visual shape/tint variant (0..2 for rocks/boulders/buildings)
-	Height            float64      // explicit 3D height for rock outcrops, boulders & buildings
-	HalfExtents       vec.Vec2     // half-width / half-length for rectangular PartBuilding blocks
+	ShapeVariant      uint8        // visual shape/tint variant (0..2 for rocks/boulders/buildings/trees/ruins/tank_traps)
+	Height            float64      // explicit 3D height for rock outcrops, boulders, buildings & obstacles
+	HalfExtents       vec.Vec2     // half-width / half-length for rectangular PartBuilding/PartRuin/PartWall/PartFence
 	Pos               vec.Vec2
 	Z                 float64 // world elevation of bottom
 	Angle             float64 // heading in radians (0 = +X east, pi/2 = +Y south)
@@ -55,6 +56,7 @@ type UnitRenderItem struct {
 	UnderConstruction bool
 	BuildProgress     float64 // 0..1 construction height progress for turrets
 	DoorOpen          float64 // 0..1 bay door openness for factories & HQs
+	FallProgress      float64 // 0..1 tipping animation progress for felled trees (PartTreeFallen)
 }
 
 // UnitRenderer caches GPU-resident low-poly meshes built from the client/render/models registry
@@ -136,7 +138,10 @@ func (ur *UnitRenderer) DrawShadowPass(sm *ShadowMap, ter *terrain.Terrain, item
 	mat := sm.DepthMaterial()
 	for i := range items {
 		it := &items[i]
-		if it.PartKind == sim.PartScrapA || it.PartKind == sim.PartScrapB || it.PartKind == sim.PartScrapC || it.PartKind == sim.PartRockShard {
+		if it.PartKind == sim.PartScrapA || it.PartKind == sim.PartScrapB || it.PartKind == sim.PartScrapC || it.PartKind == sim.PartRockShard || it.PartKind == sim.PartFence {
+			continue
+		}
+		if it.PartKind == sim.PartTreeFallen && it.FallProgress >= 0.85 {
 			continue
 		}
 		if !itemVisible(it, minX, minY, maxX, maxY) {
@@ -180,6 +185,8 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 				lastMode = 1
 				lastVariant = variant
 			}
+		} else if isLiteralVertexObstacle(it.PartKind) {
+			// Trees, ruins, walls, fences, and tank traps carry literal per-vertex RGB (alpha=0).
 		} else {
 			scorched := isItemScorched(it)
 			mode := 0
@@ -322,11 +329,28 @@ func TeamPalette(team int, scorched bool) (hull [3]float32, accent [3]float32) {
 	}
 }
 
+func isLiteralVertexObstacle(pk sim.PartKind) bool {
+	switch pk {
+	case sim.PartTree, sim.PartTreeFallen, sim.PartRuin, sim.PartWall, sim.PartFence, sim.PartTankTrap:
+		return true
+	default:
+		return false
+	}
+}
+
 func itemVisible(it *UnitRenderItem, minX, minY, maxX, maxY float64) bool {
 	if it.Scale > 0 && it.Scale < 0.02 {
 		return false
 	}
 	pad := math.Max(4.0, it.Radius*2.5)
+	if it.PartKind == sim.PartTree || it.PartKind == sim.PartTreeFallen {
+		pad = math.Max(pad, math.Max(6.0, it.Height*1.15))
+	} else if it.PartKind.IsBoxObstacle() {
+		ext := math.Max(it.HalfExtents.X, it.HalfExtents.Y) + 2.0
+		if ext > pad {
+			pad = ext
+		}
+	}
 	return !(it.Pos.X+pad < minX || it.Pos.X-pad > maxX || it.Pos.Y+pad < minY || it.Pos.Y-pad > maxY)
 }
 
@@ -606,6 +630,168 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			right := vec.V3(0, 0, 1)
 			origin := vec.V3(it.Pos.X, th-0.35, it.Pos.Y)
 			rl.DrawMesh(bld.HullIntact, mat, BasisMatrixScaled3(origin, fwd, up, right, hx, h+0.35, hz))
+		}
+
+	case sim.PartTree:
+		if tree := ur.meshes["tree"]; tree != nil {
+			mesh := tree.Variants[it.ShapeVariant%3]
+			if mesh.VertexCount == 0 {
+				mesh = tree.HullIntact
+			}
+			if mesh.VertexCount > 0 {
+				canopyXZ := math.Max(4.2, it.Radius*6.8) * scale
+				h := it.Height * scale
+				if h <= 0.5 {
+					h = 10.0 * scale
+				}
+				th := it.Z
+				if ter != nil {
+					th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+				}
+				fwd2 := vec.FromAngle(it.Angle)
+				right2 := fwd2.Perp()
+				sway := math.Sin(ur.animTime*1.3+float64(it.ID)*0.7) * 0.025
+				fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+				up := vec.V3(sway, 1.0, sway*0.5)
+				right := vec.V3(right2.X, 0, right2.Y)
+				origin := vec.V3(it.Pos.X, th, it.Pos.Y)
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, canopyXZ, h, canopyXZ))
+			}
+		}
+
+	case sim.PartTreeFallen:
+		if tree := ur.meshes["tree"]; tree != nil {
+			canopyXZ := math.Max(4.2, it.Radius*6.8) * scale
+			h := it.Height * scale
+			if h <= 0.5 {
+				h = 10.0 * scale
+			}
+			th := it.Z
+			if ter != nil {
+				th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+			}
+			fwd2 := vec.FromAngle(it.Angle)
+			right2 := fwd2.Perp()
+			fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+			up0 := vec.V3(0, 1, 0)
+			right := vec.V3(right2.X, 0, right2.Y)
+			stumpOrig := vec.V3(it.Pos.X, th, it.Pos.Y)
+			if tree.HullWreck.VertexCount > 0 {
+				rl.DrawMesh(tree.HullWreck, mat, BasisMatrixScaled3(stumpOrig, fwd, up0, right, canopyXZ, h, canopyXZ))
+			}
+			mesh := tree.Variants[it.ShapeVariant%3]
+			if mesh.VertexCount == 0 {
+				mesh = tree.HullIntact
+			}
+			if mesh.VertexCount > 0 {
+				tip := vec.Smoothstep(0.0, 1.0, vec.Clamp(it.FallProgress, 0.0, 1.0))
+				theta := tip * (math.Pi * 0.5 * 0.96)
+				ct, st := math.Cos(theta), math.Sin(theta)
+				// Rotate (fwd, up0) around right so local +Y (tree height) tips cleanly along +fwd (fall direction).
+				uTip := up0.Scale(ct).Add(fwd.Scale(st))
+				fTip := fwd.Scale(ct).Sub(up0.Scale(st))
+				hingeY := th + 0.08*h*(1.0-0.5*st) + 0.12*canopyXZ*st
+				hinge := vec.V3(it.Pos.X, hingeY, it.Pos.Y).Add(fwd.Scale(0.14 * canopyXZ * st))
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(hinge, fTip, uTip, right, canopyXZ, h, canopyXZ))
+			}
+		}
+
+	case sim.PartRuin:
+		if ruin := ur.meshes["ruin"]; ruin != nil {
+			mesh := ruin.Variants[it.ShapeVariant%3]
+			if mesh.VertexCount == 0 {
+				mesh = ruin.HullIntact
+			}
+			if mesh.VertexCount > 0 {
+				hx := math.Max(1.0, it.HalfExtents.X) * scale
+				hz := math.Max(1.0, it.HalfExtents.Y) * scale
+				h := math.Max(2.0, it.Height) * scale
+				fwd2 := vec.FromAngle(it.Angle)
+				right2 := fwd2.Perp()
+				th := it.Z
+				if ter != nil {
+					th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+					for _, sgn := range [4][2]float64{{-0.85, -0.85}, {0.85, -0.85}, {0.85, 0.85}, {-0.85, 0.85}} {
+						cp := it.Pos.Add(fwd2.Scale(sgn[0] * hx)).Add(right2.Scale(sgn[1] * hz))
+						if ch := meshSurfaceHeightAt(ter, cp.X, cp.Y); ch < th {
+							th = ch
+						}
+					}
+				}
+				fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+				up := vec.V3(0, 1, -BuildingShearFactor(ur.cameraPitchDeg))
+				right := vec.V3(right2.X, 0, right2.Y)
+				origin := vec.V3(it.Pos.X, th-0.30, it.Pos.Y)
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, hx*2.0, h+0.30, hz*2.0))
+			}
+		}
+
+	case sim.PartWall, sim.PartFence:
+		key := "wall"
+		embed := 0.22
+		useShear := true
+		if partKind == sim.PartFence {
+			key = "fence"
+			embed = 0.08
+			useShear = false
+		}
+		if om := ur.meshes[key]; om != nil && om.HullIntact.VertexCount > 0 {
+			hx := math.Max(0.45, it.HalfExtents.X) * scale
+			hz := math.Max(0.25, it.HalfExtents.Y) * scale
+			h := it.Height * scale
+			if h <= 0.1 {
+				if partKind == sim.PartWall {
+					h = 4.5 * scale
+				} else {
+					h = 1.2 * scale
+				}
+			}
+			fwd2 := vec.FromAngle(it.Angle)
+			right2 := fwd2.Perp()
+			th := it.Z
+			if ter != nil {
+				th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+				for _, sgn := range [2]float64{-0.85, 0.85} {
+					cp := it.Pos.Add(fwd2.Scale(sgn * hx))
+					if ch := meshSurfaceHeightAt(ter, cp.X, cp.Y); ch < th {
+						th = ch
+					}
+				}
+			}
+			fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+			up := vec.V3(0, 1, 0)
+			if useShear {
+				up.Z = -BuildingShearFactor(ur.cameraPitchDeg)
+			}
+			right := vec.V3(right2.X, 0, right2.Y)
+			origin := vec.V3(it.Pos.X, th-embed, it.Pos.Y)
+			rl.DrawMesh(om.HullIntact, mat, BasisMatrixScaled3(origin, fwd, up, right, hx*2.0, h+embed, hz*2.0))
+		}
+
+	case sim.PartTankTrap:
+		if trap := ur.meshes["tank_trap"]; trap != nil {
+			mesh := trap.Variants[it.ShapeVariant%3]
+			if mesh.VertexCount == 0 {
+				mesh = trap.HullIntact
+			}
+			if mesh.VertexCount > 0 {
+				r := math.Max(0.55, it.Radius) * scale
+				h := it.Height * scale
+				if h <= 0.1 {
+					h = 1.4 * scale
+				}
+				th := it.Z
+				if ter != nil {
+					th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+				}
+				fwd2 := vec.FromAngle(it.Angle)
+				right2 := fwd2.Perp()
+				fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+				up := vec.V3(0, 1, 0)
+				right := vec.V3(right2.X, 0, right2.Y)
+				origin := vec.V3(it.Pos.X, th, it.Pos.Y)
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, r*2.1, h, r*2.1))
+			}
 		}
 	}
 }

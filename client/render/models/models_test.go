@@ -18,12 +18,60 @@ func TestAllDataUnitsAndCorePropsHaveRegisteredModels(t *testing.T) {
 			t.Errorf("unit %q (modelKey=%q) has no registered 3D model in client/render/models", uKey, mKey)
 		}
 	}
-	for _, prop := range []string{"sector_flag", "rock", "building", "scrap_debris"} {
+	for _, prop := range []string{"sector_flag", "rock", "building", "scrap_debris", "tree", "ruin", "wall", "fence", "tank_trap"} {
 		if _, ok := models.Lookup(prop); !ok {
 			t.Errorf("core prop %q missing from client/render/models registry", prop)
 		}
 	}
-	if all := models.All(); len(all) < 14 {
-		t.Fatalf("expected >=14 registered models, got %d", len(all))
+	if all := models.All(); len(all) < 22 {
+		t.Fatalf("expected >=22 registered models, got %d", len(all))
+	}
+}
+
+func TestNewArtilleryAndObstacleSpecsRegistered(t *testing.T) {
+	want := []struct {
+		key           string
+		category      models.Category
+		minRadius     float64
+		needHeight    bool
+		expectWheeled bool
+	}{
+		{key: "long_range_artillery", category: models.CategoryVehicle, minRadius: 2.0},
+		{key: "missile_launcher", category: models.CategoryVehicle, minRadius: 2.0, expectWheeled: true},
+		{key: "howitzer_turret", category: models.CategoryDefence, minRadius: 2.0},
+		{key: "tree", category: models.CategoryObstacle, minRadius: 0.5, needHeight: true},
+		{key: "ruin", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
+		{key: "wall", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
+		{key: "fence", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
+		{key: "tank_trap", category: models.CategoryObstacle, minRadius: 1.0, needHeight: true},
+	}
+
+	for _, tc := range want {
+		sp, ok := models.Lookup(tc.key)
+		if !ok {
+			t.Errorf("expected model %q to be registered", tc.key)
+			continue
+		}
+		if sp.Title == "" {
+			t.Errorf("model %q has empty Title", tc.key)
+		}
+		if sp.Category != tc.category {
+			t.Errorf("model %q category = %v, want %v", tc.key, sp.Category, tc.category)
+		}
+		if sp.DefaultRadius < tc.minRadius {
+			t.Errorf("model %q DefaultRadius = %.2f, want >= %.2f", tc.key, sp.DefaultRadius, tc.minRadius)
+		}
+		if tc.needHeight && sp.DefaultHeight <= 0 {
+			t.Errorf("obstacle model %q must set positive DefaultHeight, got %.2f", tc.key, sp.DefaultHeight)
+		}
+		if sp.Icon.HullW <= 0 || sp.Icon.HullH <= 0 {
+			t.Errorf("model %q has invalid Icon2DSpec: %+v", tc.key, sp.Icon)
+		}
+		if tc.expectWheeled && !sp.Icon.Wheeled {
+			t.Errorf("model %q expected Icon.Wheeled=true", tc.key)
+		}
+		if sp.Build == nil {
+			t.Errorf("model %q has nil Build func", tc.key)
+		}
 	}
 }

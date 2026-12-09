@@ -186,6 +186,7 @@ type TerrainRenderer struct {
 	material           rl.Material
 	albedoTex          rl.Texture2D
 	cueTex             rl.Texture2D
+	lastSurfaceVersion uint64
 	locCueTex          int32
 	locSunDir          int32
 	locContour         int32
@@ -266,6 +267,7 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 
 	tr.albedoTex = uploadRGBA(albedoImg)
 	tr.cueTex = uploadRGBA(cueImg)
+	tr.lastSurfaceVersion = ter.SurfaceVersion
 	rl.SetTextureFilter(tr.albedoTex, rl.FilterBilinear)
 	rl.SetTextureWrap(tr.albedoTex, rl.WrapClamp)
 	rl.SetTextureFilter(tr.cueTex, rl.FilterBilinear)
@@ -337,6 +339,11 @@ func (tr *TerrainRenderer) DrawShadowPass(_ sim.View, _ *ShadowMap, _, _, _, _, 
 // inside an active BeginMode3D block.
 func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, maxY, orthoHeight, timeSec float64) {
 	ter := view.Terrain()
+	if ter != nil && ter.SurfaceVersion != tr.lastSurfaceVersion {
+		albedoImg := buildBaseAlbedoImage(ter, view.GameData())
+		rl.UpdateTexture(tr.albedoTex, albedoImg.Pix)
+		tr.lastSurfaceVersion = ter.SurfaceVersion
+	}
 	ident := rl.MatrixIdentity()
 
 	if sm != nil && sm.Valid() {

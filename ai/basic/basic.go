@@ -625,13 +625,19 @@ func (a *AI) planTurrets(
 				if ter.SectorAt(cand.X, cand.Y) != anc.sectorID {
 					continue
 				}
-				if ok, _ := view.CanPlaceDefence(a.team, "gun_turret", cand); ok {
+				defKey := "gun_turret"
+				if a.profile.Mastery == MasteryVeteran && len(s.myTurrets) >= 1 && econ.Stored >= 540 {
+					if _, hasHow := view.GameData().Units.Units["howitzer_turret"]; hasHow {
+						defKey = "howitzer_turret"
+					}
+				}
+				if ok, _ := view.CanPlaceDefence(a.team, defKey, cand); ok {
 					a.lastTurretTick = tick
 					return []sim.Command{{
 						Tick:   tick,
 						Player: a.team,
 						Kind:   sim.CmdBuildDefence,
-						Arg:    "gun_turret",
+						Arg:    defKey,
 						Target: cand,
 					}}
 				}

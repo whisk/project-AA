@@ -48,6 +48,12 @@ func (w *World) unitMuzzleDims(u *Unit) (tipDist, muzzleH float64) {
 		return 7.60, 2.85
 	case "artillery":
 		return 2.60, 3.68 // rear-mounted 36 deg elevated howitzer muzzle brake tip
+	case "long_range_artillery":
+		return 3.63, 4.72 // rear-mounted 38 deg elevated extra-long siege cannon muzzle tip
+	case "missile_launcher":
+		return 1.24, 3.47 // rear-mounted 36 deg elevated 2x2 rocket pod muzzle face
+	case "howitzer_turret":
+		return 3.86, 4.49 // static bunker 35 deg elevated howitzer muzzle brake tip
 	case "medium_tank":
 		return 3.71, 1.60
 	case "gun_turret":
@@ -90,7 +96,7 @@ func (w *World) entityHitHeight(u *Unit) float64 {
 	switch u.TypeKey {
 	case "super_heavy_tank":
 		return 3.4
-	case "heavy_tank", "heavy_cannon":
+	case "heavy_tank", "heavy_cannon", "long_range_artillery", "missile_launcher", "howitzer_turret":
 		return 2.4
 	case "medium_tank", "artillery", "gun_turret":
 		return 1.85
@@ -102,11 +108,31 @@ func (w *World) entityHitHeight(u *Unit) float64 {
 }
 
 func (w *World) entityPointHit(u *Unit, pos vec.Vec2, z float64) bool {
+	return w.entityPointHitForShot(u, pos, z, false)
+}
+
+func (w *World) entityPointHitForShot(u *Unit, pos vec.Vec2, z float64, highArc bool) bool {
+	if !u.PartKind.BlocksShells() {
+		return false
+	}
+	if u.PartKind == PartTree {
+		// High-arc artillery & rockets pass cleanly through tree canopies;
+		// low direct-fire shells hit solid trunks for realistic forest-edge cover.
+		if highArc {
+			return false
+		}
+		trunkH := math.Min(4.5, math.Max(2.2, u.Height*0.48))
+		if z < u.Z-0.35 || z > u.Z+trunkH {
+			return false
+		}
+		r := u.Radius + 0.30
+		return pos.DistSq(u.Pos) <= r*r
+	}
 	h := w.entityHitHeight(u)
 	if z < u.Z-0.35 || z > u.Z+h {
 		return false
 	}
-	if u.PartKind == PartBuilding && u.HalfExtents.X > 0 && u.HalfExtents.Y > 0 {
+	if u.PartKind.IsBoxObstacle() && u.HalfExtents.X > 0 && u.HalfExtents.Y > 0 {
 		rel := pos.Sub(u.Pos)
 		c, s := math.Cos(-u.Angle), math.Sin(-u.Angle)
 		lx := rel.X*c - rel.Y*s
@@ -174,11 +200,14 @@ func (w *World) solveShotToTarget(shooter, target *Unit, wDef data.WeaponDef) (c
 		}
 	}
 	for _, o := range blockers {
-		if o.ID == shooter.ID || o.ID == target.ID {
+		if o.ID == shooter.ID || o.ID == target.ID || !o.PartKind.BlocksShells() {
+			continue
+		}
+		if wDef.HighArc && o.PartKind == PartTree {
 			continue
 		}
 		br := o.Radius
-		if o.PartKind == PartBuilding {
+		if o.PartKind.IsBoxObstacle() {
 			if hr := math.Hypot(o.HalfExtents.X, o.HalfExtents.Y); hr > br {
 				br = hr
 			}
@@ -206,7 +235,7 @@ func (w *World) solveShotToTarget(shooter, target *Unit, wDef data.WeaponDef) (c
 			return true
 		}
 		for _, o := range near {
-			if w.entityPointHit(o, p, z) {
+			if w.entityPointHitForShot(o, p, z, wDef.HighArc) {
 				return true
 			}
 		}
@@ -328,7 +357,7 @@ func (w *World) spawnProjectile(
 		Damage:       wDef.Damage,
 		BlastRadius:  wDef.BlastRadius,
 		BlastImpulse: wDef.BlastImpulse,
-		MaxAge:       8.0,
+		MaxAge:       14.0,
 	}
 	w.projectiles = append(w.projectiles, p)
 
@@ -346,8 +375,8 @@ func (w *World) spawnProjectile(
 		recoilScale = 1.0
 	}
 	w.kickRecoilSuspension(shooter, aimAngle, wDef.BlastImpulse*recoilScale)
-	// Physical backward chassis recoil kick into Box2D for cannons/artillery (not small-arms bullets; safe-guarded near cliffs/water)
-	if wDef.Kind != "bullet" && wDef.BlastImpulse >= 10.0 && shooter.Kind.IsVehicle() && !shooter.Static && !shooter.Airborne && shooter.Mass > 0 {
+	// Physical backward chassis recoil kick into Box2D for cannons/artillery (not small-arms bullets or recoilless rockets; safe-guarded near cliffs/water)
+	if wDef.Kind != "bullet" && wDef.Kind != "rocket" && wDef.BlastImpulse >= 10.0 && shooter.Kind.IsVehicle() && !shooter.Static && !shooter.Airborne && shooter.Mass > 0 {
 		recoilDir := vec.FromAngle(aimAngle + math.Pi)
 		backPt := shooter.Pos.Add(recoilDir.Scale(shooter.Radius + 1.8))
 		backSlope := w.ter.SlopeAt(backPt.X, backPt.Y)
@@ -438,6 +467,16 @@ func (w *World) stepCombat(dt float64) {
 		uDef := w.gd.Units.Units[u.TypeKey]
 		turnRate := unitTurretTurnRate(uDef)
 
+		// Weapons with SetupSec (e.g. wheeled MLRS) must stop and deploy before firing.
+		if wDef.SetupSec > 0 {
+			if u.Vel.LenSq() > 0.25 {
+				u.deployTimer = 0
+				u.salvoLeft = 0
+			} else if u.deployTimer < wDef.SetupSec {
+				u.deployTimer = math.Min(wDef.SetupSec, u.deployTimer+dt)
+			}
+		}
+
 		var target *Unit
 		var sol combat.BallisticSolution
 		canShoot := false
@@ -514,7 +553,7 @@ func (w *World) stepCombat(dt float64) {
 					var bestUnit *Unit
 					var bestSol combat.BallisticSolution
 					enemies := w.aliveTeam[1-u.Team]
-					isArt := wDef.Kind == "artillery"
+					isArt := wDef.Kind == "artillery" || wDef.Kind == "rocket"
 					clusterR2 := (wDef.BlastRadius * 1.45) * (wDef.BlastRadius * 1.45)
 
 					for _, o := range enemies {
@@ -626,6 +665,9 @@ func (w *World) stepCombat(dt float64) {
 			if uDef.FireWhenStopped && u.Vel.LenSq() > 0.25 {
 				continue
 			}
+			if wDef.SetupSec > 0 && u.deployTimer+1e-6 < wDef.SetupSec {
+				continue
+			}
 			tDist := 0.0
 			var zeroID uint32
 			var zeroTPos vec.Vec2
@@ -691,6 +733,8 @@ func (w *World) stepCombat(dt float64) {
 			barrelSpacing := 0.54 // matches ±0.27u twin-barrel spacing in client/render/models/heavy_tank.go
 			if u.TypeKey == "super_heavy_tank" {
 				barrelSpacing = 1.20
+			} else if u.TypeKey == "missile_launcher" {
+				barrelSpacing = 0.56 // 4-tube rocket pod lateral spacing
 			}
 			perp := vec.FromAngle(u.TurretAngle).Perp()
 
@@ -809,7 +853,7 @@ func (w *World) stepCombat(dt float64) {
 					continue
 				}
 				br := o.Radius
-				if o.PartKind == PartBuilding {
+				if o.PartKind.IsBoxObstacle() {
 					if hr := math.Hypot(o.HalfExtents.X, o.HalfExtents.Y); hr > br {
 						br = hr
 					}
@@ -820,9 +864,10 @@ func (w *World) stepCombat(dt float64) {
 				}
 				nearHit = append(nearHit, o)
 			}
+			isHighArcProj := p.Kind == "artillery" || p.Kind == "rocket"
 			entityHitAt := func(pos vec.Vec2, z float64, shooterID uint32, age float64) uint32 {
 				for _, o := range nearHit {
-					if w.entityPointHit(o, pos, z) {
+					if w.entityPointHitForShot(o, pos, z, isHighArcProj) {
 						return o.ID
 					}
 				}

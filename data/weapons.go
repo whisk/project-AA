@@ -41,7 +41,8 @@ type WeaponDef struct {
 	Damage        float64 `json:"damage"`
 	ArmoredMult   float64 `json:"armoredMult,omitempty"` // optional damage multiplier vs armored targets (0 or 1 = full; <1 for small-arms MG)
 	Salvo         int     `json:"salvo"`
-	SalvoDelaySec float64 `json:"salvoDelaySec"` // 0 = simultaneous strictly-parallel salvo; > 0 = staggered alternating barrels
+	SalvoDelaySec float64 `json:"salvoDelaySec"` // 0 = simultaneous strictly-parallel salvo; > 0 = staggered alternating barrels / rocket ripple
+	SetupSec      float64 `json:"setupSec,omitempty"` // optional deploy/setup delay (s) after stopping before firing (e.g. MLRS)
 	ReloadSec     float64 `json:"reloadSec"`
 	ShellSpeed    float64 `json:"shellSpeed"`
 	HighArc       bool    `json:"highArc"`

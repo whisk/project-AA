@@ -31,8 +31,11 @@ func main() {
 }
 
 func run() (exitCode int) {
-	mapFlag := flag.String("map", "phase1_huge", "built-in map name (phase1_huge, phase1_main, phase1_tiny) or path to map package dir / sketch .txt")
-	seedFlag := flag.Int64("seed", 42, "seed (used for simulation and raw sketches)")
+	mapFlag := flag.String("map", "phase2_main", "built-in map name (phase2_main, phase2_flagship, phase1_huge, phase1_main, phase1_tiny), 'random' (or 'random:preset[:biome[:symmetry]]'), or path to map package dir / sketch .txt")
+	presetFlag := flag.String("preset", "medium", "preset for -map random: small (512x512) | medium (1024x1024) | large (1536x1536) | huge (2048x1536)")
+	biomeFlag := flag.String("biome", "temperate", "biome for -map random: temperate | desert | arctic | volcanic | zstyle | random")
+	symmetryFlag := flag.String("symmetry", "mirror-x", "symmetry for -map random: mirror-x | rot180 | mirror-y | none")
+	seedFlag := flag.Int64("seed", 42, "seed (used for simulation, raw sketches, and -map random; auto-randomized for -map random if omitted)")
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
 	screenshotFlag := flag.String("screenshot", "", "render one frame to PNG and exit")
@@ -40,9 +43,9 @@ func run() (exitCode int) {
 	cameraFlag := flag.String("camera", "", "optional camera override x,y,zoom")
 	widthFlag := flag.Int("width", 1280, "window/screenshot width")
 	heightFlag := flag.Int("height", 720, "window/screenshot height")
-	sandboxFlag := flag.Bool("sandbox", false, "run interactive physics sandbox mode (1-3 tanks, 4 boulder, X blast)")
+	sandboxFlag := flag.Bool("sandbox", false, "run interactive physics sandbox mode (1-3 tanks, 4 boulder, 5-8 artillery/turrets, X blast)")
 	staticFlag := flag.Bool("static", false, "open static map viewer without starting a live simulation world")
-	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension | orders | ballistics | path | path_wild | path_city | path_maze | path_huge (implies -sandbox)")
+	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension | orders | ballistics | factory | trees | ruins | traps | artillery | path | path_wild | path_city | path_maze | path_huge (implies -sandbox)")
 	physFlag := flag.String("phys", "box2d", "physics backend: box2d | chipmunk")
 	headlessFlag := flag.Bool("headless", false, "run simulation without opening a window and print winner, tick, and state hash")
 	aiVsAIFlag := flag.Bool("ai-vs-ai", false, "attach Basic AI to both Blue (0) and Red (1) players")
@@ -57,6 +60,13 @@ func run() (exitCode int) {
 	replayFlag := flag.String("replay", "", "replay a saved telemetry dump (.rts-logs/latest.json or snapshot-*.json)")
 	statsIntervalFlag := flag.Int("stats-interval", 0, "in -headless mode, print periodic match stats every N ticks (e.g. 1800 = 60s)")
 	flag.Parse()
+
+	seedExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "seed" {
+			seedExplicit = true
+		}
+	})
 
 	var replayDump *telemetry.SessionDump
 	if *replayFlag != "" {
@@ -124,10 +134,24 @@ func run() (exitCode int) {
 			return nw, err
 		}
 	} else {
-		pkg, err := loadMap(*mapFlag, *seedFlag, gd)
+		if isRandomMapSpec(*mapFlag) && !seedExplicit && replayDump == nil {
+			// Pick a fresh positive seed so repeated `./rts -map random` runs give new maps every time.
+			s := time.Now().UnixNano() % 1_000_000_000
+			if s <= 0 {
+				s = 1
+			}
+			*seedFlag = s
+		}
+		pkg, err := loadMap(*mapFlag, *seedFlag, *presetFlag, *biomeFlag, *symmetryFlag, gd)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "load map %q: %v\n", *mapFlag, err)
 			return 1
+		}
+		if isRandomMapSpec(*mapFlag) && replayDump == nil {
+			fmt.Printf("generated random map: %s (%dx%d, biome=%s, sectors=%d, factories=%d, trees=%d, seed=%d)\n",
+				pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, pkg.Meta.Biome,
+				len(pkg.Meta.Sectors), len(pkg.Meta.Factories), len(pkg.Meta.Trees), *seedFlag)
+			fmt.Printf("replay this exact map with: ./rts -map %s -seed %d\n", pkg.Meta.Name, *seedFlag)
 		}
 		ter := terrain.New(pkg, gd)
 		mapName = pkg.Meta.Name
@@ -487,7 +511,76 @@ func parsePhysBackend(name string) (phys.Factory, error) {
 	}
 }
 
-func loadMap(spec string, seed int64, gd *data.GameData) (*mapfmt.MapPackage, error) {
+func isRandomMapSpec(spec string) bool {
+	low := strings.ToLower(strings.TrimSpace(spec))
+	return low == "random" || strings.HasPrefix(low, "random:")
+}
+
+func generateRandomMap(spec string, seed int64, presetFlag, biomeFlag, symmetryFlag string, gd *data.GameData) (*mapfmt.MapPackage, error) {
+	preset := strings.ToLower(strings.TrimSpace(presetFlag))
+	biome := strings.ToLower(strings.TrimSpace(biomeFlag))
+	sym := strings.ToLower(strings.TrimSpace(symmetryFlag))
+
+	// Allow compact spec syntax `random[:preset[:biome[:symmetry]]]` (also used by -replay).
+	low := strings.ToLower(strings.TrimSpace(spec))
+	if strings.HasPrefix(low, "random:") {
+		parts := strings.Split(low[len("random:"):], ":")
+		if len(parts) >= 1 && parts[0] != "" {
+			preset = parts[0]
+		}
+		if len(parts) >= 2 && parts[1] != "" {
+			biome = parts[1]
+		}
+		if len(parts) >= 3 && parts[2] != "" {
+			sym = parts[2]
+		}
+	}
+	if preset == "" {
+		preset = "medium"
+	}
+	if biome == "" {
+		biome = "temperate"
+	}
+	if biome == "random" {
+		biomes := []string{"temperate", "desert", "arctic", "volcanic", "zstyle"}
+		idx := int(seed % int64(len(biomes)))
+		if idx < 0 {
+			idx += len(biomes)
+		}
+		biome = biomes[idx]
+	}
+	if sym == "" {
+		sym = string(mapfmt.SymmetryMirrorX)
+	}
+
+	canonicalName := fmt.Sprintf("random:%s:%s:%s", preset, biome, sym)
+	params := mapgen.DefaultGenerateParams(preset, biome, seed)
+	params.Name = canonicalName
+	params.Symmetry = mapfmt.Symmetry(sym)
+	cfg := mapgen.DefaultRefineConfig(canonicalName, seed)
+	cfg.LevelHeight = gd.Physics.HeightLevelUnits
+	cfg.WaterLevel = gd.Physics.WaterLevel
+	cfg.GentleMaxSlope = gd.Physics.GentleMaxSlope
+	cfg.MaxSlope = gd.Physics.MaxSlope
+	cfg.HomeSectorIncome = gd.Economy.HomeSectorIncome
+	cfg.SectorIncome = gd.Economy.SectorIncome
+	if rock, ok := gd.Obstacles.Obstacles["rock"]; ok && rock.Height > 0 {
+		cfg.RockHeight = rock.Height
+	}
+	_, pkg, _, err := mapgen.GenerateMap(params, cfg)
+	if err != nil {
+		return nil, err
+	}
+	pkg.Meta.Name = canonicalName
+	return pkg, nil
+}
+
+func loadMap(spec string, seed int64, presetFlag, biomeFlag, symmetryFlag string, gd *data.GameData) (*mapfmt.MapPackage, error) {
+	// 0. Procedural on-the-fly random map generation
+	if isRandomMapSpec(spec) {
+		return generateRandomMap(spec, seed, presetFlag, biomeFlag, symmetryFlag, gd)
+	}
+
 	// 1. Check disk path first (directory = map package, file = sketch .txt)
 	if info, err := os.Stat(spec); err == nil {
 		if info.IsDir() {

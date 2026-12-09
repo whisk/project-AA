@@ -126,6 +126,8 @@ type Order struct {
 	Kind         OrderKind
 	Target       vec.Vec2
 	TargetUnitID uint32
+	FullSpeed    bool    // when true (Alt+right-click), unit moves at its own max speed instead of matching cohort speed
+	SpeedCap     float64 // cohort speed cap (u/s) for group speed matching (0 = uncapped)
 }
 
 // Command is the sole interface for mutating simulation state.
@@ -139,6 +141,7 @@ type Command struct {
 	Arg          string  // unit type key for CmdSandboxSpawn / CmdQueueUnit / CmdBuildDefence
 	Value        float64 // optional scalar (e.g. initial heading or blast scale)
 	Queue        bool
+	FullSpeed    bool // Alt+right-click: bypass group speed matching
 }
 
 // UnitSnapshot is a read-only view of one living vehicle, wreck, detached part, or scrap shard,
@@ -197,9 +200,13 @@ type UnitSnapshot struct {
 	UnderConstruction bool       // true while defence turret is being built (fires only once complete)
 	BuildProgress     float64    // 0..1 construction progress (turret) or active queue item progress (factory)
 	BuildTimeLeftSec  float64    // estimated seconds remaining for active build (accounts for live flow efficiency)
-	ReloadRemaining   float64    // seconds remaining until weapon is ready to fire (0 when ready)
-	ReloadTotal       float64    // nominal weapon reload duration in seconds (0 if unarmed)
-	IsFactory         bool
+	ReloadRemaining     float64    // seconds remaining until weapon is ready to fire (0 when ready)
+	ReloadTotal         float64    // nominal weapon reload duration in seconds (0 if unarmed)
+	DeployProgress      float64    // 0..1 weapon setup/deploy progress after stopping (1.0 when ready or SetupSec == 0)
+	DeployTotal         float64    // nominal setup/deploy duration in seconds (0 if instant)
+	FallProgress        float64    // 0..1 tipping animation progress for felled trees (PartTreeFallen)
+	PrevFallProgress    float64
+	IsFactory           bool
 	IsHQ              bool
 	Indestructible    bool
 	SectorID          int      // home/associated sector ID for HQs and sector factories (-1 otherwise)
@@ -293,6 +300,14 @@ type EconomySnapshot struct {
 	TotalSectors int
 }
 
+// DominationStatus describes an active domination win countdown (holding all non-enemy-home sectors).
+type DominationStatus struct {
+	Active       bool    // true while a player holds all required sectors
+	Team         int     // 0 or 1 (-1 when inactive)
+	RemainingSec float64 // seconds remaining until domination win
+	TotalSec     float64 // total hold requirement (e.g. 60 s)
+}
+
 // View is the read-only interface exposed by sim to the client renderer and UI.
 type View interface {
 	Tick() int64
@@ -301,6 +316,7 @@ type View interface {
 	SectorOwner(sectorID int) int // -1 neutral, 0 player 0, 1 player 1
 	SectorStates() []SectorSnapshot
 	PlayerEconomy(player int) EconomySnapshot
+	Domination() DominationStatus
 	BuildableUnits() []string
 	CanBuildUnit(player int, typeKey string) (ok bool, unlockRemSec float64, reason string)
 	CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string)
@@ -364,6 +380,9 @@ func (v *StaticView) SectorStates() []SectorSnapshot {
 }
 func (v *StaticView) PlayerEconomy(player int) EconomySnapshot {
 	return EconomySnapshot{Cap: 1000, Efficiency: 1.0}
+}
+func (v *StaticView) Domination() DominationStatus {
+	return DominationStatus{Team: -1}
 }
 func (v *StaticView) BuildableUnits() []string {
 	return Phase1BuildableUnits
@@ -443,15 +462,38 @@ func (v *StaticView) Units() []UnitSnapshot {
 		nextID++
 	}
 	for _, obs := range v.terrain.Meta.Obstacles {
-		if obs.Type != "rock" && obs.Type != "boulder" {
+		z := v.terrain.HeightAt(obs.Pos.X, obs.Pos.Y)
+		var kind PartKind
+		var halfExt vec.Vec2
+		ang := obs.Rotation
+		switch obs.Type {
+		case "rock":
+			if obs.Scale <= 2.4 {
+				kind = PartBoulder
+			} else {
+				kind = PartRockOutcrop
+			}
+			ang = float64((obs.ID*37)%360) * 0.0174532925
+		case "boulder":
+			kind = PartBoulder
+			ang = float64((obs.ID*37)%360) * 0.0174532925
+		case "building":
+			kind = PartBuilding
+			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
+		case "ruin":
+			kind = PartRuin
+			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
+		case "wall":
+			kind = PartWall
+			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
+		case "fence":
+			kind = PartFence
+			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
+		case "tank_trap":
+			kind = PartTankTrap
+		default:
 			continue
 		}
-		z := v.terrain.HeightAt(obs.Pos.X, obs.Pos.Y)
-		kind := PartRockOutcrop
-		if obs.Type == "boulder" || obs.Scale <= 2.4 {
-			kind = PartBoulder
-		}
-		ang := float64((obs.ID*37)%360) * 0.0174532925
 		out = append(out, UnitSnapshot{
 			ID:                  nextID + uint32(obs.ID),
 			Kind:                EntityObstacle,
@@ -462,6 +504,7 @@ func (v *StaticView) Units() []UnitSnapshot {
 			ShapeVariant:        uint8(obs.ID % 3),
 			Radius:              obs.Scale,
 			Height:              obs.Height,
+			HalfExtents:         halfExt,
 			Pos:                 obs.Pos,
 			PrevPos:             obs.Pos,
 			Z:                   z,
@@ -470,6 +513,38 @@ func (v *StaticView) Units() []UnitSnapshot {
 			PrevAngle:           ang,
 			Scale:               1.0,
 			PrevScale:           1.0,
+			DeployProgress:      1.0,
+			RolloutProgress:     1.0,
+			PrevRolloutProgress: 1.0,
+		})
+	}
+	treeBaseID := nextID + uint32(len(v.terrain.Meta.Obstacles)) + 1000
+	for i, tr := range v.terrain.Meta.Trees {
+		z := v.terrain.HeightAt(tr.Pos.X, tr.Pos.Y)
+		ang := float64((tr.ID*53+i*19)%360) * 0.0174532925
+		ch := tr.CanopyHeight
+		if ch <= 0 {
+			ch = 10.0
+		}
+		out = append(out, UnitSnapshot{
+			ID:                  treeBaseID + uint32(i),
+			Kind:                EntityObstacle,
+			TypeKey:             "tree",
+			Team:                -1,
+			Wreck:               true,
+			PartKind:            PartTree,
+			ShapeVariant:        uint8((tr.ID + i) % 3),
+			Radius:              tr.TrunkRadius,
+			Height:              ch,
+			Pos:                 tr.Pos,
+			PrevPos:             tr.Pos,
+			Z:                   z,
+			PrevZ:               z,
+			Angle:               ang,
+			PrevAngle:           ang,
+			Scale:               1.0,
+			PrevScale:           1.0,
+			DeployProgress:      1.0,
 			RolloutProgress:     1.0,
 			PrevRolloutProgress: 1.0,
 		})

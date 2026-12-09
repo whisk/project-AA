@@ -431,6 +431,9 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 	}
 
 	spd := uDef.Speed
+	if opts.isStrategic && u.cohortSpeedCap > 0 && spd > u.cohortSpeedCap {
+		spd = u.cohortSpeedCap
+	}
 	if isFinal && !opts.passThrough && dist < stopR*2.6 {
 		spd *= vec.Clamp(dist/(stopR*2.6), 0.35, 1.0)
 	}

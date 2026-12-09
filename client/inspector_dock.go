@@ -93,6 +93,9 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 			}
 		} else if !uDef.Static && uDef.Speed > 0 {
 			info.Line1 = fmt.Sprintf("%s  •  Speed %.1f", hpTxt, uDef.Speed)
+			if uDef.Wheeled {
+				info.Line1 += "  •  Wheeled"
+			}
 		} else {
 			info.Line1 = hpTxt
 		}
@@ -110,10 +113,23 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 				}
 			case wDef.Kind == "artillery":
 				parts = append(parts, fmt.Sprintf("Howitzer %.0f / %.1fs", wDef.Damage, wDef.ReloadSec))
+			case wDef.Kind == "rocket":
+				if wDef.Salvo > 1 {
+					parts = append(parts, fmt.Sprintf("Rockets %dx%.0f / %.1fs", wDef.Salvo, wDef.Damage, wDef.ReloadSec))
+				} else {
+					parts = append(parts, fmt.Sprintf("Rocket %.0f / %.1fs", wDef.Damage, wDef.ReloadSec))
+				}
 			case wDef.Salvo > 1:
 				parts = append(parts, fmt.Sprintf("Twin %dx%.0f / %.1fs", wDef.Salvo, wDef.Damage, wDef.ReloadSec))
 			default:
 				parts = append(parts, fmt.Sprintf("Cannon %.0f / %.1fs", wDef.Damage, wDef.ReloadSec))
+			}
+			if shouldShowDeployBar(u) {
+				parts = append(parts, fmt.Sprintf("Deploying %d%%", int(math.Round(vec.Clamp(u.DeployProgress, 0, 1)*100))))
+			} else if u.DeployTotal > 0 {
+				parts = append(parts, fmt.Sprintf("Setup: %.1fs", u.DeployTotal))
+			} else if wDef.SetupSec > 0 {
+				parts = append(parts, fmt.Sprintf("Setup: %.1fs", wDef.SetupSec))
 			}
 			if uDef.FireWhenStopped {
 				parts = append(parts, "fires stopped")
@@ -156,12 +172,18 @@ func buildSelectionSummaryLines(selected []*sim.UnitSnapshot, gd *data.GameData)
 			return 3
 		case "artillery":
 			return 4
-		case "gun_turret":
+		case "long_range_artillery":
 			return 5
-		case "hq":
+		case "missile_launcher":
 			return 6
-		case "factory":
+		case "gun_turret":
 			return 7
+		case "howitzer_turret":
+			return 8
+		case "hq":
+			return 9
+		case "factory":
+			return 10
 		default:
 			return 99
 		}

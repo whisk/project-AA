@@ -51,23 +51,60 @@ func (w *World) collectStaticObstacleFootprints() []terrain.ObstacleFootprint {
 		if !u.Static || (!u.Kind.IsObstacle() && u.Kind != EntityStructure) {
 			continue
 		}
+		var mask uint8 = 0x0F
+		if u.Kind.IsObstacle() {
+			if oDef, ok := w.gd.Obstacles.Obstacles[u.TypeKey]; ok {
+				mask = terrain.ClassMaskForCrushClasses(oDef.CrushClasses)
+			}
+		}
 		out = append(out, terrain.ObstacleFootprint{
-			Pos:     u.Pos,
-			Radius:  u.Radius,
-			Polygon: u.Polygon,
+			Pos:            u.Pos,
+			Radius:         u.Radius,
+			Polygon:        u.Polygon,
+			BlockClassMask: mask,
 		})
 	}
 	return out
 }
 
-// onStaticObstacleChanged updates the clearance map and invalidates HPA* clusters locally
-// whenever a static rock outcrop or static structure is destroyed or placed.
+func (w *World) collectLiveOccluders() ([]terrain.SolidOccluderSpec, []terrain.CanopyOccluderSpec) {
+	var solids []terrain.SolidOccluderSpec
+	var canopies []terrain.CanopyOccluderSpec
+	for _, id := range w.order {
+		u := w.units[id]
+		if !u.Static || !u.Kind.IsObstacle() {
+			continue
+		}
+		if u.PartKind == PartTree {
+			canopies = append(canopies, terrain.CanopyOccluderSpec{
+				Pos:          u.Pos,
+				CanopyRadius: math.Max(2.2, u.Radius*3.2),
+				CanopyHeight: math.Max(6.0, u.Height),
+			})
+		} else if u.PartKind.BlocksSolidVision() {
+			solids = append(solids, terrain.SolidOccluderSpec{
+				Pos:     u.Pos,
+				Radius:  u.Radius,
+				Height:  math.Max(2.0, u.Height),
+				Polygon: u.Polygon,
+			})
+		}
+	}
+	return solids, canopies
+}
+
+// onStaticObstacleChanged updates the clearance map, occluder rasters, and HPA* clusters locally
+// whenever a static rock outcrop, tree, ruin, wall, fence, tank trap, or structure is destroyed or placed.
 func (w *World) onStaticObstacleChanged(pos vec.Vec2, radius float64) {
+	w.tickNavUpdates++
+	pad := radius + 4.0
+	if w.ter != nil {
+		solids, canopies := w.collectLiveOccluders()
+		w.ter.UpdateOccludersRect(pos.X-pad, pos.Y-pad, pos.X+pad, pos.Y+pad, solids, canopies)
+	}
 	if w.nav == nil {
 		return
 	}
-	w.tickNavUpdates++
-	pad := radius + 4.0
 	activeStatic := w.collectStaticObstacleFootprints()
 	w.nav.UpdateStaticObstacles(pos.X-pad, pos.Y-pad, pos.X+pad, pos.Y+pad, activeStatic)
 	if w.pathfinder != nil {
@@ -215,7 +252,7 @@ func (w *World) issueOrderCommand(cmd Command) {
 		return
 
 	case CmdPatrol:
-		w.issueGroupPatrolOrder(targets, cmd.Target, cmd.Queue)
+		w.issueGroupPatrolOrder(targets, cmd.Target, cmd.Queue, cmd.FullSpeed)
 		return
 
 	case CmdMove, CmdAttackMove:
@@ -223,7 +260,7 @@ func (w *World) issueOrderCommand(cmd Command) {
 		if cmd.Kind == CmdAttackMove {
 			ordKind = OrderAttackMove
 		}
-		w.issueGroupMoveOrder(targets, ordKind, cmd.Target, cmd.Queue)
+		w.issueGroupMoveOrder(targets, ordKind, cmd.Target, cmd.Queue, cmd.FullSpeed)
 	}
 }
 
@@ -292,8 +329,25 @@ func (w *World) unownedFlagAtPoint(team int, p vec.Vec2, pad float64) (vec.Vec2,
 }
 
 // issueGroupPatrolOrder starts a looping Patrol route (origin -> dest -> origin) for targets,
+func (w *World) groupSpeedCap(targets []*Unit, fullSpeed bool) float64 {
+	if fullSpeed || len(targets) < 2 {
+		return 0
+	}
+	minSpd := 0.0
+	for _, u := range targets {
+		uDef, ok := w.gd.Units.Units[u.TypeKey]
+		if !ok || uDef.Speed <= 0 {
+			continue
+		}
+		if minSpd == 0 || uDef.Speed < minSpd {
+			minSpd = uDef.Speed
+		}
+	}
+	return minSpd
+}
+
 // or appends additional loop waypoints when Shift-queued on units already patrolling.
-func (w *World) issueGroupPatrolOrder(targets []*Unit, dest vec.Vec2, queue bool) {
+func (w *World) issueGroupPatrolOrder(targets []*Unit, dest vec.Vec2, queue, fullSpeed bool) {
 	sort.Slice(targets, func(i, j int) bool {
 		ci := terrain.ClassIndex(w.unitClass(targets[i]))
 		cj := terrain.ClassIndex(w.unitClass(targets[j]))
@@ -318,6 +372,7 @@ func (w *World) issueGroupPatrolOrder(targets []*Unit, dest vec.Vec2, queue bool
 		members[i] = nav.FormationMember{Anchor: anchor, Radius: u.Radius}
 	}
 	allOffsets := nav.ComputeFormationOffsets(members, dest)
+	spdCap := w.groupSpeedCap(targets, fullSpeed)
 
 	for i, u := range targets {
 		ci := terrain.ClassIndex(w.unitClass(u))
@@ -331,19 +386,20 @@ func (w *World) issueGroupPatrolOrder(targets []*Unit, dest vec.Vec2, queue bool
 			continue
 		}
 		if queue && u.order.Kind != OrderNone {
-			u.orderQueue = append(u.orderQueue, Order{Kind: OrderPatrol, Target: slot})
+			u.orderQueue = append(u.orderQueue, Order{Kind: OrderPatrol, Target: slot, FullSpeed: fullSpeed, SpeedCap: spdCap})
 			continue
 		}
 		u.orderQueue = u.orderQueue[:0]
 		u.patrolRoute = []vec.Vec2{u.Pos, slot}
 		u.patrolIdx = 1
-		w.startUnitOrder(u, Order{Kind: OrderPatrol, Target: slot}, slot, len(targets) > 1)
+		w.startUnitOrder(u, Order{Kind: OrderPatrol, Target: slot, FullSpeed: fullSpeed, SpeedCap: spdCap}, slot, len(targets) > 1)
 	}
 }
 
-// issueGroupMoveOrder assigns class-ordered formation slots via sim/nav (L/XL front, M middle, S rear)
+// issueGroupMoveOrder assigns class-ordered formation slots via sim/nav (L/XL front, M middle, S rear),
+// matches group cruise speed to the slowest member (unless Alt+right-click FullSpeed is set),
 // and shares one HPA* path per size class when the group is cohesive.
-func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec.Vec2, queue bool) {
+func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec.Vec2, queue, fullSpeed bool) {
 	sort.Slice(targets, func(i, j int) bool {
 		ci := terrain.ClassIndex(w.unitClass(targets[i]))
 		cj := terrain.ClassIndex(w.unitClass(targets[j]))
@@ -388,6 +444,7 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 		allOffsets[bestIdx] = vec.Vec2{}
 	}
 
+	spdCap := w.groupSpeedCap(targets, fullSpeed)
 	var immediate []*Unit
 	var offsets []vec.Vec2
 	for i, u := range targets {
@@ -397,7 +454,7 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 			if len(targets) > 1 {
 				slot = nav.SnapFormationSlot(w.nav, ci, u.Pos, dest.Add(allOffsets[i]))
 			}
-			u.orderQueue = append(u.orderQueue, Order{Kind: ordKind, Target: slot})
+			u.orderQueue = append(u.orderQueue, Order{Kind: ordKind, Target: slot, FullSpeed: fullSpeed, SpeedCap: spdCap})
 		} else {
 			u.orderQueue = u.orderQueue[:0]
 			u.patrolRoute = u.patrolRoute[:0]
@@ -411,7 +468,7 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 	}
 	if len(immediate) == 1 {
 		u := immediate[0]
-		w.startUnitOrder(u, Order{Kind: ordKind, Target: dest}, dest, false)
+		w.startUnitOrder(u, Order{Kind: ordKind, Target: dest, FullSpeed: fullSpeed, SpeedCap: spdCap}, dest, false)
 		return
 	}
 
@@ -430,7 +487,7 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 			idx := idxs[0]
 			u := immediate[idx]
 			slot := nav.SnapFormationSlot(w.nav, ci, u.Pos, dest.Add(offsets[idx]))
-			w.startUnitOrder(u, Order{Kind: ordKind, Target: slot}, slot, true)
+			w.startUnitOrder(u, Order{Kind: ordKind, Target: slot, FullSpeed: fullSpeed, SpeedCap: spdCap}, slot, true)
 			continue
 		}
 
@@ -450,7 +507,7 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 			for _, idx := range idxs {
 				u := immediate[idx]
 				slot := nav.SnapFormationSlot(w.nav, ci, u.Pos, dest.Add(offsets[idx]))
-				w.startUnitOrder(u, Order{Kind: ordKind, Target: slot}, slot, true)
+				w.startUnitOrder(u, Order{Kind: ordKind, Target: slot, FullSpeed: fullSpeed, SpeedCap: spdCap}, slot, true)
 			}
 			continue
 		}
@@ -475,7 +532,8 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 			gp.unitIDs[k] = u.ID
 			gp.offsets[k] = offsets[idx]
 
-			u.order = Order{Kind: ordKind, Target: slot}
+			u.order = Order{Kind: ordKind, Target: slot, FullSpeed: fullSpeed, SpeedCap: spdCap}
+			u.cohortSpeedCap = spdCap
 			u.behavior = BehaviorTransit
 			u.waypoints = u.waypoints[:0]
 			u.pathGoal = slot
@@ -509,6 +567,7 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 
 func (w *World) startUnitOrder(u *Unit, ord Order, dest vec.Vec2, inFormation bool) {
 	u.order = ord
+	u.cohortSpeedCap = ord.SpeedCap
 	u.behavior = BehaviorTransit
 	u.waypoints = u.waypoints[:0]
 	u.segStart = u.Pos
@@ -566,6 +625,7 @@ func (w *World) clearUnitOrder(u *Unit) {
 	u.pathPending = false
 	u.repathForced = false
 	u.inFormation = false
+	u.cohortSpeedCap = 0
 	u.stuckTicks = 0
 	u.consecutiveStucks = 0
 	u.waitTicks = 0
@@ -589,7 +649,7 @@ func (w *World) advanceOrClearOrder(u *Unit) {
 	if u.order.Kind == OrderPatrol && len(u.patrolRoute) >= 2 {
 		u.patrolIdx = (u.patrolIdx + 1) % len(u.patrolRoute)
 		nextDest := u.patrolRoute[u.patrolIdx]
-		w.startUnitOrder(u, Order{Kind: OrderPatrol, Target: nextDest}, nextDest, u.inFormation)
+		w.startUnitOrder(u, Order{Kind: OrderPatrol, Target: nextDest, FullSpeed: u.order.FullSpeed, SpeedCap: u.order.SpeedCap}, nextDest, u.inFormation)
 		return
 	}
 	if len(u.orderQueue) > 0 {
