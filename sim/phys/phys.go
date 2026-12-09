@@ -671,11 +671,7 @@ func (w *World) stepSub(dt float64) {
 					maxBrake = math.Max(12.0, maxAcc*1.8)
 				}
 				// Ramp governed throttle speed by vehicle-appropriate accel/brake while retaining full low-gear torque
-				if b.CmdSpeed < targetSpeed {
-					b.CmdSpeed = math.Min(targetSpeed, b.CmdSpeed+maxAcc*dt)
-				} else if b.CmdSpeed > targetSpeed {
-					b.CmdSpeed = math.Max(targetSpeed, b.CmdSpeed-maxBrake*dt)
-				}
+				b.CmdSpeed = rampCmdSpeed(b.CmdSpeed, targetSpeed, maxAcc, maxBrake, dt)
 				uphillComp := 0.0
 				if slope > 0.02 && b.DriveSpeed > 0.1 {
 					denom := math.Sqrt(1.0 + slope*slope)
@@ -802,11 +798,7 @@ func (w *World) stepSub(dt float64) {
 			}
 			// Ramp governed throttle speed at vehicle-specific accel/brake rates (Light zips, Heavy rumbles
 			// up over ~1.6s), while low-gear drawbar pull maintains full pushing & climbing torque!
-			if b.CmdSpeed < targetSpeed {
-				b.CmdSpeed = math.Min(targetSpeed, b.CmdSpeed+maxAcc*dt)
-			} else if b.CmdSpeed > targetSpeed {
-				b.CmdSpeed = math.Max(targetSpeed, b.CmdSpeed-maxBrake*dt)
-			}
+			b.CmdSpeed = rampCmdSpeed(b.CmdSpeed, targetSpeed, maxAcc, maxBrake, dt)
 			uphillComp := 0.0
 			if slope > 0.02 && b.DriveSpeed > 0.1 {
 				denom := math.Sqrt(1.0 + slope*slope)
@@ -1164,6 +1156,36 @@ func (w *World) insertIDSorted(id BodyID) {
 	w.order = append(w.order, 0)
 	copy(w.order[idx+1:], w.order[idx:])
 	w.order[idx] = id
+}
+
+// rampCmdSpeed updates governed throttle speed using maxBrake when decelerating toward zero
+// and engine maxAcc (0.85x in reverse gear) when accelerating away from zero.
+func rampCmdSpeed(cur, target, maxAcc, maxBrake, dt float64) float64 {
+	if cur < target {
+		if cur < 0 {
+			next := cur + maxBrake*dt
+			if next > 0 && target > 0 {
+				// Crossed standstill: finish remaining dt in forward gear
+				remDt := next / maxBrake
+				return math.Min(target, maxAcc*remDt)
+			}
+			return math.Min(target, next)
+		}
+		return math.Min(target, cur+maxAcc*dt)
+	}
+	if cur > target {
+		if cur > 0 {
+			next := cur - maxBrake*dt
+			if next < 0 && target < 0 {
+				// Crossed standstill: finish remaining dt in reverse gear
+				remDt := -next / maxBrake
+				return math.Max(target, -maxAcc*0.85*remDt)
+			}
+			return math.Max(target, next)
+		}
+		return math.Max(target, cur-maxAcc*0.85*dt)
+	}
+	return cur
 }
 
 func surfaceSpeedMult(s data.SurfaceDef, sc data.SizeClass, wheeled bool) float64 {

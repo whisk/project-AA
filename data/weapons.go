@@ -1,10 +1,27 @@
 package data
 
-// FacingArmorConfig holds directional armour damage multipliers.
+// FacingArmorConfig holds directional armour damage multipliers and arc widths (degrees).
+// Defaults when FrontDeg / RearDeg are omitted: FrontDeg = 150 (±75°), RearDeg = 90 (±45°), Sides = 60° + 60°.
 type FacingArmorConfig struct {
-	Front float64 `json:"front"`
-	Side  float64 `json:"side"`
-	Rear  float64 `json:"rear"`
+	Front    float64 `json:"front"`
+	Side     float64 `json:"side"`
+	Rear     float64 `json:"rear"`
+	FrontDeg float64 `json:"frontDeg,omitempty"`
+	RearDeg  float64 `json:"rearDeg,omitempty"`
+}
+
+func (fa FacingArmorConfig) EffectiveFrontDeg() float64 {
+	if fa.FrontDeg > 0 {
+		return fa.FrontDeg
+	}
+	return 150.0
+}
+
+func (fa FacingArmorConfig) EffectiveRearDeg() float64 {
+	if fa.RearDeg > 0 {
+		return fa.RearDeg
+	}
+	return 90.0
 }
 
 // AccuracyConfig controls ballistic dispersion and static bracketing/zeroing-in accuracy gain.

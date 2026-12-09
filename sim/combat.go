@@ -346,8 +346,8 @@ func (w *World) spawnProjectile(
 		recoilScale = 1.0
 	}
 	w.kickRecoilSuspension(shooter, aimAngle, wDef.BlastImpulse*recoilScale)
-	// Physical backward chassis recoil kick into Box2D (safe-guarded near cliff brinks/deep water)
-	if shooter.Kind.IsVehicle() && !shooter.Static && !shooter.Airborne && shooter.Mass > 0 {
+	// Physical backward chassis recoil kick into Box2D for cannons/artillery (not small-arms bullets; safe-guarded near cliffs/water)
+	if wDef.Kind != "bullet" && wDef.BlastImpulse >= 10.0 && shooter.Kind.IsVehicle() && !shooter.Static && !shooter.Airborne && shooter.Mass > 0 {
 		recoilDir := vec.FromAngle(aimAngle + math.Pi)
 		backPt := shooter.Pos.Add(recoilDir.Scale(shooter.Radius + 1.8))
 		backSlope := w.ter.SlopeAt(backPt.X, backPt.Y)

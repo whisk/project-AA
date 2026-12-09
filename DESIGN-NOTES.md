@@ -288,3 +288,50 @@ Decoupled the repository into **9 conflict-free workstreams** so parallel agents
 - **Glacis Rock Sweep & Tank Crushing (`sim/world.go`, `sim/breakup.go`):** Heavy/battle tanks pushing dynamic boulders or medium stone chunks impart a lateral glacis sweep after an initial `0.30 s` weighty shove so rocks peel off the front corner instead of rolling dead-center across the map, crumble pinned/prolonged boulders laterally (`BreakImpact`), and prevent tank-swept boulders from triggering false overrun damage (`boulderApproaching`).
 - **Reverse-Unwedge & Pocket Escape (`sim/orders.go`, `sim/path/hpa.go`, `sim/terrain/nav.go`, `sim/nav/steering.go`, `sim/structures.go`):**
   - Added `NavGrid.CanSqueezeBetween` + `HPAStar` isolated-pocket escape, `planUnwedgeManeuver` / `findFrontBlocker` / `isRearReverseSafe` reverse-and-bypass recovery when nose-blocked, two-tier inner/outer wreck/boulder cost skirts, boulder-aware `GuardCliffHeading` & `HighestClearanceNeighbor`, wider `CanPlaceDefence` factory apron clearance (`+4.5u`), and rally-component validation in `spawnProducedUnit`.
+
+---
+
+## Phase 2 (Smart Units): Tactical Behavior FSM, Stances & Leashes, Patrol, Directional Armor & Combat Maneuvering
+
+### 1. Orders / Locomotion / Behavior Split & Smart Target Scoring
+- **3-Layer Architecture (`sim/orders.go`, `sim/locomotion.go`, `sim/behavior.go`, `sim/view.go`):**
+  - **`sim/orders.go`**: Command dispatch, formation slot planning, Shift-queueable multi-point Patrol loops, and order/tactical-goal lifecycle.
+  - **`sim/locomotion.go`**: Single unified `driveToGoal` controller shared by strategic orders and autonomous tactical maneuvers (fast direct LOS for short `<= 26u` steps, budgeted HPA* for long/obstructed paths, `pathGoal` invalidation on goal switches so stale excursion waypoints never prematurely clear strategic orders, Moving Leash lateral weave, smooth `OrderMove` front-facing transition, and reverse-unwedge).
+  - **`sim/behavior.go`**: Deterministic per-tick `SituationAwareness`, data-driven `TacticalTraits`, and explicit 10-state `UnitBehavior` FSM (`Idle`, `Transit`, `Capturing`, `Engaging`, `RepositionLOF`, `Pursuing`, `Kiting`, `Yielding`, `Returning`, `Unwedging`), included in `UnitSnapshot` and `StateHash()`.
+- **Smart Target Scoring (`sim/combat/combat.go`, `sim/combat.go`):** `combat.ScoreTarget` combines effective damage, overkill avoidance (tracking `inFlightDmg` across friendly projectiles), current-target stickiness, threat DPS, and artillery splash-cluster density.
+
+### 2. 2×3 Stances, Two Leash Types, Patrol & Mixed-Stance UI
+- **Fire Stances (2):** `FireAtWill` (default) and `HoldFire` (plus `ManualFireOnly` on `UnitDef` for future manual-fire-only units, and clean unarmed support when `Weapon == ""`). Explicit `CmdAttack` overrides `HoldFire`.
+- **Move Stances (3) & Data-Driven Leashes (`baseLeash: 18.0`, `X = 18u` in `data/files/units.json`):**
+  - **`MoveManeuver` (default):** Idle Leash = `X` (`18u`), Moving Leash = `0`.
+  - **`MoveHold`** (unified with `H` / `CmdHoldPosition`, removing duplicate `OrderHoldPosition`): Idle Leash = `0`, Moving Leash = `0`; stays strictly put except briefly yielding (`BehaviorYielding`) to let a passing friendly vehicle through, then returning to `guardPos`.
+  - **`MoveRoam`:** Idle Leash = `2X` (`36u`), Moving Leash = `X` (`18u` lateral corridor weave during `OrderMove`: away from stronger/firing foes or closer to weaker foes without stepping into shorter-range enemy fire).
+- **Patrol Command (`CmdPatrol` / `OrderPatrol`):** Dedicated `P` hotkey (`Space` reserved exclusively for Active Pause), Shift-queueable multi-point continuous loops (`A → B → C → A`), minimap Patrol click, cyan dashed loop overlays, and golden `MoveHold` inner selection brackets (`client/{app,selection,minimap,hud,help_overlay}.go`).
+- **Mixed-Stance Inspector Pills (`client/tactical_overlays.go`):** Selecting units with differing fire or move stances renders muted gray `[F] Mixed` / `[J] Mixed` pills that unify the selection cleanly onto `FireAtWill` / `MoveManeuver` when clicked or toggled with `F`/`J`.
+
+### 3. Situation Awareness, Standoff & Outrange Rules (`sim/behavior.go`)
+- **`SituationAwareness`:** Evaluates shared team sight (`isSpottedByTeam`), recent under-attack state + attacker visibility/reachability (`weaponRange + idleLeash`), local relative combat strength (`Advantage` / `Even` / `Disadvantage` / `Overwhelming`), nearby reachable unowned flags inside Idle Leash, and blocked passing friendlies.
+- **Idle Autonomous Priorities:**
+  1. Polite friendly yielding across all stances (including `MoveHold`).
+  2. Artillery `MinRange` retreat and evasion (`BehaviorKiting`) of unseen or out-of-reach attackers (e.g. distant artillery, even when spotted by a forward scout) within Idle Leash.
+  3. Visible threats: kite within leash if unarmed/`HoldFire`/overwhelmed/non-firing artillery under attack; otherwise engage, sidestep blocked LOF, or pursue reachable targets up to Idle Leash (skipping suicidal pursuit of `StrengthOverwhelming` foes or armored structures when wielding anti-soft weapons).
+  4. Capture unowned flags inside Idle Leash, then calmly return to `guardPos` via unified HPA* once excursions finish.
+- **Range-Advantage Standoff & Backoff:** `preferredStandoffRange` holds strictly outside a shorter-range armed enemy's firing range yet inside our own range; `shouldBackOffToOutrange` + `stepOutrangeBackoff` reverses out of shorter-range fire while keeping frontal armor forward, skipping enemies that deal negligible damage (`armoredMult <= 0.25` vs armor, `< 8 DPS`, or `< 3%` max HP/s), are too fast (`> 1.25×` speed), or are relatively very weak (`> 2.8×` power ratio or one shot from death).
+
+### 4. Directional Armor Refinement, Reverse Speed Cap & Vehicle Dynamics
+- **Explicit Tank Directional Armor (`data/units.go`, `data/files/{units,weapons}.json`, `sim/combat/combat.go`, `sim/combat.go`):**
+  - Added explicit `"directionalArmor": true` on tanks only (`light_tank`, `medium_tank`, `heavy_tank`); buggies and artillery take uniform `1.0×` damage from all sides and never hull-pivot in place.
+  - Tuned directional armor multipliers to `front: 0.75×`, `side: 1.30×`, `rear: 1.75×` with arc widths **`150°` front (`±75°`), `60° + 60°` sides (`75°..135°`), `90°` rear (`±45°`)** (`frontDeg: 150`, `rearDeg: 90`).
+- **Reverse Speed Cap, Tank Acceleration & Small-Arms Recoil Fix (`sim/phys/phys.go`, `data/files/units.json`, `sim/combat.go`):**
+  - Enforced `MaxReverseSpeed` (`EffectiveReverseSpeed()`, default `45%` of forward `Speed`) inside `phys.World.SetDrive` so no behavior can reverse faster than reverse gear.
+  - Fixed `rampCmdSpeed` so accelerating into reverse from standstill uses engine acceleration (`0.85 × maxAcc`) instead of `maxBrake`, and tuned vehicle `accel`/`brake` (`light_tank` 9.8, `medium_tank` 7.0, `artillery` 5.6, `heavy_tank` 5.2 ~`1.6 s` 0→top speed; `scout_buggy` 19.0) for weightier armored ramp-up.
+  - Gated Box2D chassis firing recoil impulses on `wDef.Kind != "bullet" && wDef.BlastImpulse >= 10` so rapid-fire small-arms MGs don't propel stationary buggies backward.
+
+### 5. Periodic Combat Maneuvering & Front-Armor Discipline (`sim/behavior.go`, `sim/locomotion.go`)
+- **Blocked LOF vs. Clear-LOF Repositioning:** Blocked shots (`!ThreatHasLOF`) sidestep promptly via `findClearLOFPosition` (preferring higher ground and front-facing angles for tanks). Engaged mobile units with clear LOF (`armed`, `!StationaryFire`, `!MoveHold`, actively attacking via `FireAtWill` or explicit `OrderAttackUnit`) scan every **`1.5–2.2 s`** via `stepCombatManeuver`:
+  - Evaluates positive exponential position quality `combatPositionQuality` (high ground, standoff fit, friendly uncrowding, and secondary-threat directional armor coverage) and **never chooses a worse position (`candQuality / curQuality < 0.95`)**.
+  - **Equal spot (`0.95..1.03`):** `22–32%` probability at `25–50%` max speed.
+  - **Better spot (`> 1.03 → 1.28+`):** probability ramps `35% → 100%`, speed ramps `25% → 100%` (always capped by `MaxSpeed` forward and `EffectiveReverseSpeed` in reverse).
+  - **Front-armor discipline (`directionalArmor: true`):** `preferredFrontFacingAngle` keeps the primary attack target strictly inside the `150°` (`±75°`) front arc while using angular slack (`<= ±62°`) toward same-side secondary threats (ignoring opposite-side pincers); tanks sample only angled forward/reverse cones (never `70°..110°` broadsides), reverse on tactical LOF/kiting moves away from threats, and smoothly transition into front-facing at uncapped speed during `OrderMove`.
+  - **Free 360° maneuvering (`directionalArmor: false`):** Buggies and future non-directional-armor mobile units sample the full 360° (including pure `±90°` lateral strafing), drive forward or reverse as convenient, and call `ClearDrive` instead of `pivotFrontTowardThreat` when holding between maneuvers.
+- **Behavioral Contract Test Suite (`sim/behavior_test.go`):** Added 21 deterministic contract tests verifying stances, leashes, flag capture & return, `MoveHold` friendly yielding, rock-routed pursuit, unseen & scouted artillery evasion, overwhelmed kiting, `MoveRoam` corridor weave, `AttackMove`, 3-point Patrol loops, unit traits, outrange standoff & backoff filters, reverse-speed capping, tank-only directional armor, `>= 0.95` hilltop holding & multi-enemy front-armor discipline, free 360° buggy maneuvering, and bit-exact `StateHash()` determinism.

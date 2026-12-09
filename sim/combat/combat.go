@@ -390,13 +390,16 @@ func StepProjectile(
 
 func facingArcMultiplier(facingAngle float64, hitDir vec.Vec2, fa data.FacingArmorConfig) float64 {
 	// Incoming projectile velocity points opposite facing forward when striking the frontal arc.
+	// Default split: Front 150° (±75°), Sides 60° + 60° (75°..135°), Rear 90° (±45°).
+	frontCos := math.Cos(0.5 * fa.EffectiveFrontDeg() * math.Pi / 180.0)
+	rearCos := math.Cos(0.5 * fa.EffectiveRearDeg() * math.Pi / 180.0)
 	dot := vec.FromAngle(facingAngle).Dot(hitDir)
 	switch {
-	case dot <= -0.5: // front ±60 deg
+	case dot <= -frontCos:
 		return fa.Front
-	case dot >= 0.5: // rear ±60 deg
+	case dot >= rearCos:
 		return fa.Rear
-	default: // side flanks
+	default:
 		return fa.Side
 	}
 }

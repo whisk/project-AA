@@ -499,7 +499,7 @@ func TestBehavior_UnseenOrOutOfReachArtilleryEvadesWithinLeashAndReturns(t *test
 	}
 }
 
-// 8. Lone overwhelmed scout buggy under fire from a heavy Assault tank kites away within Idle Leash.
+// 8. Lone overwhelmed scout buggy under fire from an armored tank kites away within Idle Leash.
 func TestBehavior_OverwhelmedUnitKitesWithinLeash(t *testing.T) {
 	gd := loadBehaviorTestData(t)
 	leashX := gd.Units.EffectiveBaseLeash()
@@ -509,8 +509,10 @@ func TestBehavior_OverwhelmedUnitKitesWithinLeash(t *testing.T) {
 
 	post := vec.V2(96, 80)
 	buggy := w.SpawnUnit("scout_buggy", 0, post, 0, false)
-	heavy := w.SpawnUnit("heavy_tank", 1, vec.V2(146, 80), math.Pi, false)
-	w.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{heavy}})
+	// Light tank (42 dmg, 1.8s reload) overwhelms a lone scout_buggy (0.10x anti-soft MG) while
+	// leaving the 85 HP buggy alive after shot 1 so it has a full reload window to kite west.
+	tank := w.SpawnUnit("light_tank", 1, vec.V2(146, 80), math.Pi, false)
+	w.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{tank}})
 
 	sawKite := false
 	retreatedWest := false
@@ -1255,5 +1257,230 @@ func TestBehavior_ReverseSpeedIsCapped(t *testing.T) {
 	if peakRevSpeed > maxRevCap+0.35 {
 		t.Fatalf("reverse speed %.2f u/s exceeded reverse cap %.2f u/s (forward %.2f)",
 			peakRevSpeed, maxRevCap, gd.Units.Units["artillery"].Speed)
+	}
+}
+
+// 20. Front-armor discipline (150° / ±75° front arc) & never choosing a worse (< 0.95) position:
+//     - A tank already perched on a hilltop never maneuvers downhill onto a worse (< 0.95) position.
+//     - A tank attacking Primary Target A while flanked by additional enemies keeps Target A strictly
+//       inside its 150° (±75°) frontal arc rather than turning its side or back to Target A.
+func TestBehavior_FrontArmorDisciplineAndNeverChoosesWorsePosition(t *testing.T) {
+	gd := loadBehaviorTestData(t)
+
+	// Part A: Tank already on a +2.4u hilltop at ideal standoff (~74u) must NOT step off the hill onto worse ground.
+	hillTer := func() *terrain.Terrain {
+		const W, H = 256, 160
+		sw := W / mapfmt.SurfaceCellSize
+		sh := H / mapfmt.SurfaceCellSize
+		wl := gd.Physics.WaterLevel
+		if wl <= 0 {
+			wl = 2.0
+		}
+		baseH := wl + 2.5
+		pkg := &mapfmt.MapPackage{
+			Meta: mapfmt.MapMeta{
+				Name: "hilltop_hold", Width: W, Height: H, Biome: "temperate", WaterLevel: wl,
+				Sectors: []mapfmt.SectorSpec{{ID: 0, Name: "open", HomePlayer: -1, CenterPos: vec.V2(128, 80)}},
+			},
+			Heights: make([]float32, W*H), Surfaces: make([]uint8, sw*sh), SectorGrid: make([]int16, sw*sh),
+		}
+		for y := 0; y < H; y++ {
+			for x := 0; x < W; x++ {
+				d := math.Hypot(float64(x)-92.0, float64(y)-80.0)
+				ht := baseH
+				if d < 9.0 {
+					ht += 2.4 * math.Cos(d/9.0*math.Pi*0.5)
+				}
+				pkg.Heights[y*W+x] = float32(ht)
+			}
+		}
+		return terrain.New(pkg, gd)
+	}()
+	wHill := sim.NewWorld(hillTer, gd, sim.WorldConfig{Seed: 7180, PhysFactory: box2d.New})
+	defer wHill.Destroy()
+	peakTank := wHill.SpawnUnit("medium_tank", 0, vec.V2(92, 80), 0, false)
+	foe := wHill.SpawnUnit("heavy_tank", 1, vec.V2(166, 80), math.Pi, false)
+	wHill.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{foe}})
+	wHill.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{foe}, Value: float64(sim.HoldFire)})
+	// Use CmdAttack against an armed threat while enemy holds fire so shell recoil doesn't push us off the peak
+	wHill.Enqueue(sim.Command{Kind: sim.CmdAttack, Player: 0, UnitIDs: []uint32{peakTank}, TargetUnitID: foe, Target: vec.V2(166, 80)})
+
+	initPeak, _ := findSnap(wHill, peakTank)
+	minZ := initPeak.Z
+	for tick := 0; tick < 300; tick++ {
+		wHill.Step()
+		if s, ok := findSnap(wHill, peakTank); ok && s.Z < minZ {
+			minZ = s.Z
+		}
+	}
+	if initPeak.Z-minZ > 0.45 {
+		t.Fatalf("tank on hilltop stepped down onto worse (<0.95) ground: initZ=%.2f minZ=%.2f", initPeak.Z, minZ)
+	}
+
+	// Part B: Multi-enemy engagement — tank explicitly attacking Target A (East) while flanked from
+	// Northeast (+55°) and South (-95°) never exposes side/rear (>75° = 1.309 rad) to Target A.
+	flatTer := newBehaviorTestTerrain(gd, 256, 192, nil, nil, 0)
+	wMulti := sim.NewWorld(flatTer, gd, sim.WorldConfig{Seed: 7181, PhysFactory: box2d.New})
+	defer wMulti.Destroy()
+	hero := wMulti.SpawnUnit("heavy_tank", 0, vec.V2(96, 96), 0, false)
+	targetA := wMulti.SpawnUnit("heavy_tank", 1, vec.V2(166, 96), math.Pi, false)
+	flankNE := wMulti.SpawnUnit("medium_tank", 1, vec.V2(138, 152), -math.Pi*0.65, false)
+	flankS := wMulti.SpawnUnit("medium_tank", 1, vec.V2(90, 32), math.Pi*0.5, false)
+	wMulti.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{targetA, flankNE, flankS}})
+	wMulti.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{targetA, flankNE, flankS}, Value: float64(sim.HoldFire)})
+	wMulti.Enqueue(sim.Command{Kind: sim.CmdAttack, Player: 0, UnitIDs: []uint32{hero}, TargetUnitID: targetA, Target: vec.V2(166, 96)})
+
+	const frontHalfRad = 75.0 * math.Pi / 180.0
+	for tick := 0; tick < 240; tick++ {
+		wMulti.Step()
+		h, okH := findSnap(wMulti, hero)
+		a, okA := findSnap(wMulti, targetA)
+		if !okH || !okA {
+			break
+		}
+		if tick >= 25 { // after initial settle
+			angToA := a.Pos.Sub(h.Pos).Angle()
+			off := math.Abs(math.Atan2(math.Sin(angToA-h.Angle), math.Cos(angToA-h.Angle)))
+			if off > frontHalfRad {
+				t.Fatalf("tick %d: directionalArmor tank exposed side/rear to attacked target (off=%.1f deg > 75 deg)",
+					tick, off*180.0/math.Pi)
+			}
+		}
+	}
+}
+
+// 21. Non-directional-armor combat maneuvering (Scout Buggy):
+//     - A buggy engaged in combat performs free 360° combat maneuvers (including lateral/broadside
+//       movement and claiming nearby lateral high ground without pivoting front-on in place).
+//     - MoveHold suppresses combat maneuvering completely.
+//     - HoldFire suppresses combat maneuvering when idle, while an explicit CmdAttack still engages & maneuvers.
+func TestBehavior_BuggyFree360CombatManeuver(t *testing.T) {
+	gd := loadBehaviorTestData(t)
+
+	// Part A: Buggy fighting another buggy with a lateral (+Y = 90° broadside!) high-ground mound 7u away
+	// must strafe freely onto the lateral mound (proving 360° maneuvering without directional-armor cone lock)
+	// and never hull-pivot toward the enemy while stationary before its first scan.
+	latHillTer := func() *terrain.Terrain {
+		const W, H = 224, 160
+		sw := W / mapfmt.SurfaceCellSize
+		sh := H / mapfmt.SurfaceCellSize
+		wl := gd.Physics.WaterLevel
+		if wl <= 0 {
+			wl = 2.0
+		}
+		baseH := wl + 2.5
+		pkg := &mapfmt.MapPackage{
+			Meta: mapfmt.MapMeta{
+				Name: "buggy_lat_hill", Width: W, Height: H, Biome: "temperate", WaterLevel: wl,
+				Sectors: []mapfmt.SectorSpec{{ID: 0, Name: "open", HomePlayer: -1, CenterPos: vec.V2(112, 80)}},
+			},
+			Heights: make([]float32, W*H), Surfaces: make([]uint8, sw*sh), SectorGrid: make([]int16, sw*sh),
+		}
+		for y := 0; y < H; y++ {
+			for x := 0; x < W; x++ {
+				// Pure 90° broadside mound north (+Y) of the flat post at (90, 80) (post itself sits on flat ground!)
+				d := math.Hypot(float64(x)-90.0, float64(y)-88.5)
+				ht := baseH
+				if d < 8.0 {
+					ht += 2.0 * math.Cos(d/8.0*math.Pi*0.5)
+				}
+				pkg.Heights[y*W+x] = float32(ht)
+			}
+		}
+		return terrain.New(pkg, gd)
+	}()
+
+	wA := sim.NewWorld(latHillTer, gd, sim.WorldConfig{Seed: 7190, PhysFactory: box2d.New})
+	defer wA.Destroy()
+	startB := vec.V2(90, 80)
+	// Facing South (-Pi/2) while enemy buggy is East (0) — proving buggy does NOT pivot front-on in place!
+	bug := wA.SpawnUnit("scout_buggy", 0, startB, -math.Pi*0.5, false)
+	foe := wA.SpawnUnit("scout_buggy", 1, vec.V2(134, 80), math.Pi, false) // 44u away (in 52u range)
+	wA.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{foe}})
+	wA.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{foe}, Value: float64(sim.HoldFire)})
+
+	// During the initial 20 ticks (before first scan), buggy must NOT hull-pivot toward East enemy
+	for tick := 0; tick < 20; tick++ {
+		wA.Step()
+	}
+	earlySnap, ok := findSnap(wA, bug)
+	if !ok {
+		t.Fatalf("buggy disappeared early")
+	}
+	if errAng := math.Abs(math.Atan2(math.Sin(earlySnap.Angle-(-math.Pi*0.5)), math.Cos(earlySnap.Angle-(-math.Pi*0.5)))); errAng > 0.15 {
+		t.Fatalf("buggy without directionalArmor should not hull-pivot in place toward flank enemy, angle=%.2f", earlySnap.Angle)
+	}
+
+	// Over the next ticks (with high-HP enemy light_tank or fresh enemy buggy so combat lasts long enough for a scan),
+	// let's make sure the buggy stays engaged and moves freely onto the 90° lateral mound!
+	wB := sim.NewWorld(latHillTer, gd, sim.WorldConfig{Seed: 7191, PhysFactory: box2d.New})
+	defer wB.Destroy()
+	bugB := wB.SpawnUnit("scout_buggy", 0, startB, 0, false)
+	// Armed HoldFire enemy tank at 44u: Wait — buggy_mg deals 0.10x to tanks, but enemy tank deals 23 DPS to buggy,
+	// so enemyDealsMeaningfulDamage(bugB, foeB) is true and foeB survives >100 ticks so bugB maneuvers freely!
+	foeB := wB.SpawnUnit("light_tank", 1, vec.V2(134, 80), math.Pi, false)
+	wB.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{foeB}})
+	wB.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{foeB}, Value: float64(sim.HoldFire)})
+
+	initSnapB, _ := findSnap(wB, bugB)
+	maxLatY := startB.Y
+	peakZ := initSnapB.Z
+	for tick := 0; tick < 180; tick++ {
+		wB.Step()
+		if s, ok := findSnap(wB, bugB); ok {
+			if s.Pos.Y > maxLatY {
+				maxLatY = s.Pos.Y
+			}
+			if s.Z > peakZ {
+				peakZ = s.Z
+			}
+		}
+	}
+	if maxLatY-startB.Y < 4.0 || peakZ < initSnapB.Z+0.5 {
+		t.Fatalf("expected engaged buggy to maneuver freely 90° laterally onto high ground: latDelta=%.2f initZ=%.2f peakZ=%.2f",
+			maxLatY-startB.Y, initSnapB.Z, peakZ)
+	}
+
+	// Part B: MoveHold suppresses buggy combat maneuvers; HoldFire suppresses idle combat maneuvers,
+	// while explicit CmdAttack overrides HoldFire and allows combat maneuvering.
+	wHold := sim.NewWorld(latHillTer, gd, sim.WorldConfig{Seed: 7192, PhysFactory: box2d.New})
+	defer wHold.Destroy()
+	bugHold := wHold.SpawnUnit("scout_buggy", 0, startB, 0, false)
+	foeHold := wHold.SpawnUnit("light_tank", 1, vec.V2(134, 80), math.Pi, false)
+	wHold.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 0, UnitIDs: []uint32{bugHold}})
+	wHold.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{foeHold}})
+	wHold.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{foeHold}, Value: float64(sim.HoldFire)})
+	for tick := 0; tick < 150; tick++ {
+		wHold.Step()
+	}
+	if s, _ := findSnap(wHold, bugHold); s.Pos.Dist(startB) > 0.8 {
+		t.Fatalf("MoveHold buggy must not combat-maneuver, moved %.2fu", s.Pos.Dist(startB))
+	}
+
+	wHF := sim.NewWorld(latHillTer, gd, sim.WorldConfig{Seed: 7193, PhysFactory: box2d.New})
+	defer wHF.Destroy()
+	bugHF := wHF.SpawnUnit("scout_buggy", 0, startB, 0, false)
+	foeHF := wHF.SpawnUnit("light_tank", 1, vec.V2(134, 80), math.Pi, false)
+	wHF.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 0, UnitIDs: []uint32{bugHF}, Value: float64(sim.HoldFire)})
+	wHF.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 1, UnitIDs: []uint32{foeHF}})
+	wHF.Enqueue(sim.Command{Kind: sim.CmdSetFireStance, Player: 1, UnitIDs: []uint32{foeHF}, Value: float64(sim.HoldFire)})
+	for tick := 0; tick < 120; tick++ {
+		wHF.Step()
+	}
+	if s, _ := findSnap(wHF, bugHF); s.Pos.Dist(startB) > 0.8 {
+		t.Fatalf("idle HoldFire buggy (not engaged) must not combat-maneuver, moved %.2fu", s.Pos.Dist(startB))
+	}
+	// Now give explicit CmdAttack -> buggy engages & maneuvers onto the 90° lateral high ground!
+	wHF.Enqueue(sim.Command{Kind: sim.CmdAttack, Player: 0, UnitIDs: []uint32{bugHF}, TargetUnitID: foeHF, Target: vec.V2(134, 80)})
+	maxYAfterCmd := startB.Y
+	for tick := 0; tick < 180; tick++ {
+		wHF.Step()
+		if s, ok := findSnap(wHF, bugHF); ok && s.Pos.Y > maxYAfterCmd {
+			maxYAfterCmd = s.Pos.Y
+		}
+	}
+	if maxYAfterCmd-startB.Y < 4.0 {
+		t.Fatalf("expected HoldFire buggy with explicit CmdAttack to engage and combat-maneuver laterally, latDelta=%.2f",
+			maxYAfterCmd-startB.Y)
 	}
 }

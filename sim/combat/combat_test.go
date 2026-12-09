@@ -200,10 +200,11 @@ func TestWeaponGravityScalesHighArcSpeed(t *testing.T) {
 }
 
 func TestFacingArmor5050HullAndTurret(t *testing.T) {
-	fa := data.FacingArmorConfig{Front: 0.75, Side: 1.60, Rear: 2.20}
+	fa := data.FacingArmorConfig{Front: 0.75, Side: 1.60, Rear: 2.20} // defaults to 150° front, 60°+60° sides, 90° rear
 	// Projectile traveling east (+X) strikes a west-facing target (angle=Pi) in the front,
 	// a south-facing target (angle=Pi/2) in the side, and an east-facing target (angle=0) in the rear.
 	hitVel := vec.V2(120, 0)
+	deg := func(d float64) float64 { return d * math.Pi / 180.0 }
 
 	cases := []struct {
 		name   string
@@ -212,9 +213,13 @@ func TestFacingArmor5050HullAndTurret(t *testing.T) {
 		want   float64
 	}{
 		{"front_hull_and_turret", math.Pi, math.Pi, 0.75},
+		{"front_boundary_74deg", math.Pi - deg(74), math.Pi - deg(74), 0.75},
+		{"side_boundary_76deg", math.Pi - deg(76), math.Pi - deg(76), 1.60},
 		{"side_hull_front_turret", math.Pi * 0.5, math.Pi, 0.5*1.60 + 0.5*0.75},
 		{"front_hull_rear_turret", math.Pi, 0.0, 0.5*0.75 + 0.5*2.20},
 		{"side_hull_and_turret", math.Pi * 0.5, -math.Pi * 0.5, 1.60},
+		{"side_boundary_134deg", math.Pi - deg(134), math.Pi - deg(134), 1.60},
+		{"rear_boundary_136deg", math.Pi - deg(136), math.Pi - deg(136), 2.20},
 		{"rear_hull_and_turret", 0.0, 0.0, 2.20},
 	}
 	for _, tc := range cases {

@@ -24,6 +24,8 @@ type driveOptions struct {
 	movingLeash      float64  // max lateral corridor offset during Move + MoveRoam
 	biasDir          vec.Vec2 // optional unit direction for Moving Leash weave (toward/away from enemy)
 	biasStrength     float64  // 0..0.75 strength of Moving Leash steering weave
+	hasThreat        bool     // true when threatPos is valid (enables front-armor protection)
+	threatPos        vec.Vec2 // active combat threat position to keep inside directional front armor
 }
 
 func (w *World) unitClass(u *Unit) data.SizeClass {
@@ -454,6 +456,37 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 		}
 	}
 
+	// Smooth front-facing curve during strategic OrderMove when a directional-armor tank is actively
+	// shooting an enemy on a forward/side-forward flank (keeps uncapped cruise speed while angling front armor).
+	var moveCombatThreat vec.Vec2
+	hasMoveCombatThreat := false
+	if uDef.DirectionalArmor && opts.isStrategic && u.order.Kind == OrderMove && u.targetID != 0 {
+		if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team != u.Team {
+			moveCombatThreat = tu.Pos
+			hasMoveCombatThreat = true
+		}
+	}
+	if hasMoveCombatThreat && dist > 10.0 && opts.movingLeash == 0 {
+		corridorDist := nav.PointToSegmentDist(u.Pos, u.segStart, wp)
+		if corridorDist < 7.5 {
+			frontAng := w.preferredFrontFacingAngle(u, moveCombatThreat)
+			diff := nav.WrapAngle(frontAng - wantDir.Angle())
+			absDiff := math.Abs(diff)
+			// Gently angle up to ~20 deg toward the attacked enemy so it stays inside the ±75 deg front arc
+			if absDiff > 0.15 && absDiff < 1.48 {
+				shift := vec.Clamp(diff*0.28, -0.35, 0.35)
+				curved := vec.FromAngle(wantDir.Angle() + shift)
+				if w.nav.Passable(ci, curCX, curCY) {
+					probe := u.Pos.Add(curved.Scale(u.Radius + 4.0))
+					px, py := w.nav.WorldToCell(probe)
+					if w.nav.Passable(ci, px, py) {
+						wantDir = curved
+					}
+				}
+			}
+		}
+	}
+
 	finalApproaching := isFinal && !opts.passThrough && dist < stopR*2.2
 	subj := w.navSubject(u, ci, finalApproaching)
 	wantDir, trafficSpdScale := nav.ApplyTrafficPassing(w.ter, w.nav, subj, wantDir, dist, w.trafficActors)
@@ -461,35 +494,66 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 	desiredHeading := nav.GuardCliffHeading(w.ter, w.nav, subj, wantDir.Angle(), w.trafficActors)
 
 	slope := w.ter.SlopeAt(u.Pos.X, u.Pos.Y)
+
+	// Front-armor discipline on tactical combat moves (LOF sidestep, kiting, backoff):
+	// if driving forward toward desiredHeading would turn our side/rear (>105 deg) to the enemy we are
+	// fighting, reverse into position instead so our 150° front arc stays pointed at the threat!
+	if uDef.DirectionalArmor && !opts.isStrategic && opts.hasThreat && slope <= 0.25 {
+		frontAng := w.preferredFrontFacingAngle(u, opts.threatPos)
+		if math.Abs(nav.WrapAngle(desiredHeading-frontAng)) > 1.83 && w.isRearReverseSafe(u, ci, u.Radius+1.8) {
+			w.phys.SetDrive(u.BodyID, -spd, nav.WrapAngle(desiredHeading+math.Pi))
+			return
+		}
+	}
+
 	angDiff := math.Abs(nav.WrapAngle(desiredHeading - u.Angle))
 	if opts.allowReverse && angDiff > 2.0 && slope <= 0.25 && w.isRearReverseSafe(u, ci, u.Radius+1.8) {
 		// Reverse directly away while keeping frontal armor oriented toward the threat ahead.
 		w.phys.SetDrive(u.BodyID, -spd*0.80, nav.WrapAngle(desiredHeading+math.Pi))
 		return
 	}
-	if slope > 0.12 {
-		if angDiff > 1.25 {
-			spd *= 0.80
-		} else if angDiff > 0.65 {
-			spd *= 0.90
-		}
-	} else {
-		if !uDef.Wheeled && angDiff > 1.45 {
-			spd *= 0.14
-		} else if angDiff > 1.1 {
-			spd *= 0.35
-		} else if angDiff > 0.55 {
-			spd *= 0.72
+
+	// Smooth arrival transition from OrderMove heading into front-facing toward the attacked enemy
+	// without capping speed along the arrival glide.
+	arrivalBlending := false
+	if hasMoveCombatThreat && isFinal && !opts.passThrough && dist <= stopR*2.8 {
+		frontAng := w.preferredFrontFacingAngle(u, moveCombatThreat)
+		blend := 1.0 - vec.Smoothstep(stopR*0.9, stopR*2.8, dist)
+		desiredHeading = nav.WrapAngle(desiredHeading + nav.WrapAngle(frontAng-desiredHeading)*blend)
+		arrivalBlending = blend > 0.15
+	}
+
+	if !arrivalBlending {
+		if slope > 0.12 {
+			if angDiff > 1.25 {
+				spd *= 0.80
+			} else if angDiff > 0.65 {
+				spd *= 0.90
+			}
+		} else {
+			if !uDef.Wheeled && angDiff > 1.45 {
+				spd *= 0.14
+			} else if angDiff > 1.1 {
+				spd *= 0.35
+			} else if angDiff > 0.55 {
+				spd *= 0.72
+			}
 		}
 	}
 	w.phys.SetDrive(u.BodyID, spd, desiredHeading)
 }
 
-// pivotFrontTowardThreat turns u's hull in place (zero forward speed) so its frontal armor faces
-// threatPos. Skipped when u is in MoveHold stance, airborne, sinking, FreeStrafe (buggy), or
-// StationaryFire artillery actively aiming/firing.
+// pivotFrontTowardThreat turns u's hull in place (zero forward speed) so its 150° frontal armor covers
+// primaryThreatPos (biasing within frontal slack toward secondary threats). Only applies to units
+// with DirectionalArmor; skipped for MoveHold, airborne, sinking, or non-directional-armor units
+// (buggies, artillery, etc.).
 func (w *World) pivotFrontTowardThreat(u *Unit, threatPos vec.Vec2, hasActiveTarget bool) {
 	if u.moveStance == MoveHold || u.Airborne || u.Sinking {
+		w.phys.ClearDrive(u.BodyID)
+		return
+	}
+	uDef := w.gd.Units.Units[u.TypeKey]
+	if !uDef.DirectionalArmor {
 		w.phys.ClearDrive(u.BodyID)
 		return
 	}
@@ -503,8 +567,8 @@ func (w *World) pivotFrontTowardThreat(u *Unit, threatPos vec.Vec2, hasActiveTar
 		w.phys.ClearDrive(u.BodyID)
 		return
 	}
-	desiredAngle := delta.Angle()
-	if math.Abs(nav.WrapAngle(desiredAngle-u.Angle)) > 0.12 {
+	desiredAngle := w.preferredFrontFacingAngle(u, threatPos)
+	if math.Abs(nav.WrapAngle(desiredAngle-u.Angle)) > 0.10 {
 		w.phys.SetDrive(u.BodyID, 0, desiredAngle)
 		return
 	}

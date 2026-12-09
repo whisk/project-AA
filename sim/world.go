@@ -145,7 +145,7 @@ type Unit struct {
 	combatManeuverTimer int      // ticks until next periodic combat position evaluation
 	combatMoveTarget    vec.Vec2 // active short tactical reposition spot during BehaviorEngaging
 	hasCombatMove       bool
-	combatMoveBetter    bool // true when moving to a strictly better position (high ground/standoff/spacing)
+	combatMoveSpeedFrac float64 // 0.25..1.00 fraction of max speed scaled by position quality gain
 	idleDriveActive     bool  // true while autonomous behavior owns phys drive (preserves manual SetUnitDrive)
 	reloadTimer      float64
 	salvoLeft        int     // remaining staggered barrels queued in current burst
@@ -631,7 +631,7 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		guardPos:            st.Pos,
 		hasGuardPos:         true,
 		combatManeuverPhase: uint8(id % 4),
-		combatManeuverTimer: 36 + int((id*17)%45),
+		combatManeuverTimer: 24 + int((id*17)%30),
 		lastAttackedTick:    -10000,
 		rolloutProgress:     1.0,
 		prevRolloutProgress: 1.0,

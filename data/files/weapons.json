@@ -4,7 +4,9 @@
   "facingArmor": {
     "front": 0.75,
     "side": 1.30,
-    "rear": 1.75
+    "rear": 1.75,
+    "frontDeg": 150,
+    "rearDeg": 90
   },
   "accuracy": {
     "zeroInMoveTolerance": 4.0,
