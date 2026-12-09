@@ -43,9 +43,10 @@ type BodySpec struct {
 	Mass        float64
 	Friction    float64
 	Restitution float64
-	SizeClass   data.SizeClass
-	MaxSpeed    float64
-	MaxAccel    float64 // max longitudinal drive acceleration (u/s^2)
+	SizeClass       data.SizeClass
+	MaxSpeed        float64
+	MaxReverseSpeed float64 // max reverse drive speed (u/s); defaults to 0.45 * MaxSpeed when <= 0
+	MaxAccel        float64 // max longitudinal drive acceleration (u/s^2)
 	MaxBrake    float64 // max longitudinal braking deceleration (u/s^2)
 	TurnRate    float64 // max turn rate (rad/s)
 	Wheeled     bool
@@ -290,8 +291,20 @@ func (w *World) SetDrive(id BodyID, speed, desiredHeading float64) {
 	if !ok || b.Spec.Static {
 		return
 	}
+	if b.Spec.MaxSpeed > 0 {
+		if speed > b.Spec.MaxSpeed {
+			speed = b.Spec.MaxSpeed
+		}
+		maxRev := b.Spec.MaxReverseSpeed
+		if maxRev <= 0 {
+			maxRev = b.Spec.MaxSpeed * 0.45
+		}
+		if speed < -maxRev {
+			speed = -maxRev
+		}
+	}
 	if !b.HasDrive {
-		b.CmdSpeed = math.Max(0, b.Vel.Dot(vec.FromAngle(b.Angle)))
+		b.CmdSpeed = b.Vel.Dot(vec.FromAngle(b.Angle))
 	}
 	b.DriveSpeed = speed
 	b.DesiredDir = desiredHeading

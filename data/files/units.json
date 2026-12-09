@@ -1,4 +1,5 @@
 {
+  "baseLeash": 18.0,
   "sizeClasses": {
     "S": 1.5,
     "M": 2.2,
@@ -31,6 +32,7 @@
       "name": "Light tank",
       "class": "S",
       "movement": "ground",
+      "directionalArmor": true,
       "cost": 360,
       "buildSec": 40,
       "hp": 150,
@@ -50,6 +52,7 @@
       "name": "Battle tank",
       "class": "M",
       "movement": "ground",
+      "directionalArmor": true,
       "cost": 640,
       "buildSec": 58,
       "hp": 340,
@@ -89,6 +92,7 @@
       "name": "Assault tank",
       "class": "L",
       "movement": "ground",
+      "directionalArmor": true,
       "cost": 1200,
       "buildSec": 88,
       "hp": 620,

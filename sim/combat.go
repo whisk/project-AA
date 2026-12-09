@@ -260,7 +260,7 @@ func (w *World) expectedShotDamage(shooter *Unit, wDef data.WeaponDef, target *U
 	if wDef.ArmoredMult > 0 && !tDef.IsSoftArmor() {
 		dmg *= wDef.ArmoredMult
 	}
-	if target.Kind == EntityVehicle {
+	if target.Kind == EntityVehicle && tDef.DirectionalArmor {
 		shotDir := target.Pos.Sub(shooter.Pos)
 		if shotDir.LenSq() > 1e-4 {
 			dmg *= combat.FacingArmorMultiplier(target.Angle, target.TurretAngle, shotDir, w.gd.Weapons.FacingArmor)
@@ -482,8 +482,7 @@ func (w *World) stepCombat(dt float64) {
 
 		// Priority 2: Smart tactical target scoring with overkill avoidance & fire-stance gating
 		if !canShoot && !hasGroundAim {
-			autoAllowed := u.fireStance == FireAtWill ||
-				(u.fireStance == ReturnFire && w.tick-u.lastAttackedTick <= 300)
+			autoAllowed := u.fireStance == FireAtWill && !uDef.ManualFireOnly
 			if !autoAllowed {
 				u.targetID = 0
 			} else {
@@ -875,8 +874,8 @@ func (w *World) effectiveDirectDamage(p *combat.Projectile, target *Unit) float6
 		dmg *= wDef.ArmoredMult
 	}
 
-	// 2. Directional 50/50 hull + turret armor on living mobile vehicles (front / side / rear).
-	if target.Kind == EntityVehicle && p.Vel.LenSq() > 1e-4 {
+	// 2. Directional 50/50 hull + turret armor on vehicles with directionalArmor (tanks only; not buggies/artillery).
+	if target.Kind == EntityVehicle && uDef.DirectionalArmor && p.Vel.LenSq() > 1e-4 {
 		dmg *= combat.FacingArmorMultiplier(target.Angle, target.TurretAngle, p.Vel, w.gd.Weapons.FacingArmor)
 	}
 	return dmg

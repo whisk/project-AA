@@ -15,6 +15,7 @@ const (
 	CmdAttack
 	CmdAttackMove
 	CmdAttackGround
+	CmdPatrol
 	CmdStop
 	CmdHoldPosition
 	CmdSetFireStance
@@ -35,14 +36,11 @@ type FireStance uint8
 
 const (
 	FireAtWill FireStance = iota // engage any valid enemy in range (default)
-	ReturnFire                   // only auto-fire after being attacked (or on explicit Attack order)
 	HoldFire                     // never auto-fire (explicit Attack / Attack-Ground still fires)
 )
 
 func (s FireStance) String() string {
 	switch s {
-	case ReturnFire:
-		return "Return Fire"
 	case HoldFire:
 		return "Hold Fire"
 	default:
@@ -50,27 +48,68 @@ func (s FireStance) String() string {
 	}
 }
 
-// MoveStance controls autonomous movement, pursuing, and defensive front-facing hull pivoting.
+// MoveStance controls autonomous movement leashes (Idle Leash & Moving Leash) and defensive pivoting.
 type MoveStance uint8
 
 const (
-	MoveDefensive    MoveStance = iota // chase/reposition within ~18u leash of guard post, pivot to face threats (default)
-	MoveHoldPosition                   // stay strictly put and keep current hull facing (no chasing, no pivoting)
-	MoveAggressive                     // pursue visible enemies freely and pivot to face threats
+	MoveManeuver MoveStance = iota // Idle leash = X, Moving leash = 0; opportunistic when idle, stays on route when moving (default)
+	MoveHold                       // Idle leash = 0, Moving leash = 0; stays put & locked facing (only briefly yields to passing allies)
+	MoveRoam                       // Idle leash = 2X, Moving leash = X; wide opportunistic radius & tactical weave when moving
 )
 
 func (s MoveStance) String() string {
 	switch s {
-	case MoveHoldPosition:
-		return "Hold Position"
-	case MoveAggressive:
-		return "Aggressive"
+	case MoveHold:
+		return "Hold"
+	case MoveRoam:
+		return "Roam"
 	default:
-		return "Defensive"
+		return "Maneuver"
 	}
 }
 
-// OrderKind describes a living unit's current high-level order.
+// UnitBehavior identifies the unit's current explicit tactical FSM state.
+type UnitBehavior uint8
+
+const (
+	BehaviorIdle UnitBehavior = iota
+	BehaviorTransit
+	BehaviorCapturing
+	BehaviorEngaging
+	BehaviorRepositionLOF
+	BehaviorPursuing
+	BehaviorKiting
+	BehaviorYielding
+	BehaviorReturning
+	BehaviorUnwedging
+)
+
+func (b UnitBehavior) String() string {
+	switch b {
+	case BehaviorTransit:
+		return "Transit"
+	case BehaviorCapturing:
+		return "Capturing"
+	case BehaviorEngaging:
+		return "Engaging"
+	case BehaviorRepositionLOF:
+		return "Reposition LOF"
+	case BehaviorPursuing:
+		return "Pursuing"
+	case BehaviorKiting:
+		return "Kiting"
+	case BehaviorYielding:
+		return "Yielding"
+	case BehaviorReturning:
+		return "Returning"
+	case BehaviorUnwedging:
+		return "Unwedging"
+	default:
+		return "Idle"
+	}
+}
+
+// OrderKind describes a living unit's current high-level strategic order.
 type OrderKind uint8
 
 const (
@@ -79,7 +118,7 @@ const (
 	OrderAttackMove
 	OrderAttackUnit
 	OrderAttackGround
-	OrderHoldPosition
+	OrderPatrol
 )
 
 // Order is a single queued or active unit command.
@@ -149,7 +188,9 @@ type UnitSnapshot struct {
 	SinkProgress    float64 // 0..1 while over-depth flooding
 	WaterDepth      float64 // water depth above riverbed at unit position (0 on dry land)
 	Order             Order
+	Behavior          UnitBehavior
 	Waypoints         []vec.Vec2 // remaining active path waypoints (for selected-unit order overlay)
+	PatrolRoute       []vec.Vec2 // active looping patrol route waypoints (when Order.Kind == OrderPatrol)
 	OrderQueue        []Order    // Shift-queued follow-up orders
 	FireStance        FireStance
 	MoveStance        MoveStance

@@ -3,8 +3,8 @@
   "highGroundRangeBonusCap": 0.30,
   "facingArmor": {
     "front": 0.75,
-    "side": 1.60,
-    "rear": 2.20
+    "side": 1.30,
+    "rear": 1.75
   },
   "accuracy": {
     "zeroInMoveTolerance": 4.0,

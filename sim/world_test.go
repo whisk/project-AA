@@ -827,12 +827,12 @@ func TestWorldGroupFormationRoutingHoldStopAndQueue(t *testing.T) {
 		t.Fatalf("expected unit to complete queued 2-leg order near (56,86), got (%.1f,%.1f)", got.Pos.X, got.Pos.Y)
 	}
 
-	// Hold position sets OrderHoldPosition; Stop clears to OrderNone
+	// Hold position stops the unit (OrderNone) and switches MoveStance to MoveHold
 	w.Enqueue(sim.Command{Kind: sim.CmdHoldPosition, Player: 0, UnitIDs: []uint32{uID}})
 	w.Step()
 	for _, u := range w.Units() {
-		if u.ID == uID && u.Order.Kind != sim.OrderHoldPosition {
-			t.Fatalf("expected OrderHoldPosition after CmdHoldPosition, got %v", u.Order.Kind)
+		if u.ID == uID && (u.Order.Kind != sim.OrderNone || u.MoveStance != sim.MoveHold) {
+			t.Fatalf("expected OrderNone + MoveHold after CmdHoldPosition, got order=%v stance=%v", u.Order.Kind, u.MoveStance)
 		}
 	}
 	w.Enqueue(sim.Command{Kind: sim.CmdStop, Player: 0, UnitIDs: []uint32{uID}})

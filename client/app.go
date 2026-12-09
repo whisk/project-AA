@@ -289,7 +289,7 @@ func Run(view sim.View, cfg AppConfig) error {
 		frameAIMS := 0.0
 		frameSimSteps := 0
 		if world != nil {
-			if rl.IsKeyPressed(rl.KeySpace) || rl.IsKeyPressed(rl.KeyP) {
+			if rl.IsKeyPressed(rl.KeySpace) {
 				paused = !paused
 				if !paused {
 					awaitingMatchStart = false
@@ -329,6 +329,7 @@ func Run(view sim.View, cfg AppConfig) error {
 				if hud.buildTurretArmed {
 					sel.attackMoveArmed = false
 					sel.attackGroundArmed = false
+					sel.patrolArmed = false
 				}
 			}
 			placementHandled := false
@@ -453,6 +454,8 @@ func Run(view sim.View, cfg AppConfig) error {
 			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(248, 86, 78, 240))
 		} else if sel.attackGroundArmed {
 			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(255, 166, 56, 245))
+		} else if sel.patrolArmed {
+			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(74, 218, 242, 245))
 		}
 
 		// 2D screen-space HP, recharge, factory countdown, construction & control-group overlays

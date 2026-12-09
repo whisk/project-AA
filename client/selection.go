@@ -39,6 +39,7 @@ type selectionState struct {
 
 	attackMoveArmed   bool
 	attackGroundArmed bool
+	patrolArmed       bool
 
 	lastClickUnit uint32
 	lastClickTime float64
@@ -62,6 +63,7 @@ func (s *selectionState) clear() {
 	}
 	s.attackMoveArmed = false
 	s.attackGroundArmed = false
+	s.patrolArmed = false
 	s.boxDragging = false
 }
 
@@ -113,6 +115,7 @@ func (s *selectionState) prune(snaps []sim.UnitSnapshot) {
 	if len(s.selected) == 0 {
 		s.attackMoveArmed = false
 		s.attackGroundArmed = false
+		s.patrolArmed = false
 	}
 }
 
@@ -170,29 +173,38 @@ func (s *selectionState) handleInput(
 	altDown := act.AltDown
 	rlCam := cam.RaylibCamera()
 
-	// 1. Escape cancels armed attack modes first, then clears selection (unless Help panel already consumed Esc)
+	// 1. Escape cancels armed order modes first, then clears selection (unless Help panel already consumed Esc)
 	if !escConsumed && rl.IsKeyPressed(rl.KeyEscape) {
-		if s.attackMoveArmed || s.attackGroundArmed {
+		if s.attackMoveArmed || s.attackGroundArmed || s.patrolArmed {
 			s.attackMoveArmed = false
 			s.attackGroundArmed = false
+			s.patrolArmed = false
 		} else {
 			s.clear()
 		}
 	}
 
-	// 2. Unit order hotkeys: A (attack-move), G (attack-ground / force-fire), S (stop), H (hold position)
+	// 2. Unit order hotkeys: A (attack-move), P (patrol), G (attack-ground / force-fire), S (stop), H (hold)
 	if len(s.selected) > 0 {
 		if rl.IsKeyPressed(rl.KeyA) {
 			s.attackMoveArmed = !s.attackMoveArmed
+			s.attackGroundArmed = false
+			s.patrolArmed = false
+		}
+		if rl.IsKeyPressed(rl.KeyP) {
+			s.patrolArmed = !s.patrolArmed
+			s.attackMoveArmed = false
 			s.attackGroundArmed = false
 		}
 		if rl.IsKeyPressed(rl.KeyG) {
 			s.attackGroundArmed = !s.attackGroundArmed
 			s.attackMoveArmed = false
+			s.patrolArmed = false
 		}
 		if rl.IsKeyPressed(rl.KeyS) {
 			s.attackMoveArmed = false
 			s.attackGroundArmed = false
+			s.patrolArmed = false
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdStop,
 				Player:  -1,
@@ -202,6 +214,7 @@ func (s *selectionState) handleInput(
 		if rl.IsKeyPressed(rl.KeyH) {
 			s.attackMoveArmed = false
 			s.attackGroundArmed = false
+			s.patrolArmed = false
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdHoldPosition,
 				Player:  -1,
@@ -253,11 +266,12 @@ func (s *selectionState) handleInput(
 		}
 	}
 
-	// 4. Armed Attack-Move or Attack-Ground left-click
-	if !uiBlocked && (s.attackMoveArmed || s.attackGroundArmed) {
+	// 4. Armed Attack-Move, Attack-Ground, or Patrol left-click
+	if !uiBlocked && (s.attackMoveArmed || s.attackGroundArmed || s.patrolArmed) {
 		if act.OrderClick {
 			s.attackMoveArmed = false
 			s.attackGroundArmed = false
+			s.patrolArmed = false
 			return
 		}
 		if act.SelectClick && hoverOK && len(s.selected) > 0 {
@@ -266,6 +280,9 @@ func (s *selectionState) handleInput(
 			if s.attackGroundArmed {
 				cmdKind = sim.CmdAttackGround
 				pingCol = rl.NewColor(255, 162, 54, 255)
+			} else if s.patrolArmed {
+				cmdKind = sim.CmdPatrol
+				pingCol = rl.NewColor(74, 218, 242, 255)
 			}
 			world.Enqueue(sim.Command{
 				Kind:    cmdKind,
@@ -278,6 +295,7 @@ func (s *selectionState) handleInput(
 			if !shiftDown {
 				s.attackMoveArmed = false
 				s.attackGroundArmed = false
+				s.patrolArmed = false
 			}
 			return
 		}
@@ -783,7 +801,7 @@ func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, gd *data.GameData,
 			}
 			continue
 		}
-		if u.Order.Kind == sim.OrderNone || u.Order.Kind == sim.OrderHoldPosition {
+		if u.Order.Kind == sim.OrderNone {
 			continue
 		}
 
@@ -796,6 +814,8 @@ func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, gd *data.GameData,
 			lineCol = rl.NewColor(250, 96, 86, 155)
 		} else if u.Order.Kind == sim.OrderAttackGround {
 			lineCol = rl.NewColor(255, 168, 62, 165)
+		} else if u.Order.Kind == sim.OrderPatrol {
+			lineCol = rl.NewColor(74, 218, 242, 165)
 		}
 
 		// Build active leg screen polyline
@@ -817,6 +837,20 @@ func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, gd *data.GameData,
 		if len(trimmed) >= 2 {
 			drawDashedPolyline2D(trimmed, 1.25, 7.0, 5.0, lineCol)
 			drawDiamondMarker2D(trimmed[len(trimmed)-1], 3.5, lineCol)
+		}
+
+		// Looped Patrol route circuit trace
+		if u.Order.Kind == sim.OrderPatrol && len(u.PatrolRoute) >= 2 {
+			loopCol := rl.NewColor(74, 218, 242, 118)
+			rPts := make([]rl.Vector2, 0, len(u.PatrolRoute)+1)
+			for _, pt := range u.PatrolRoute {
+				wy := math.Max(ter.HeightAt(pt.X, pt.Y), ter.WaterLevel) + 0.35
+				sp := project(pt.X, pt.Y, wy)
+				rPts = append(rPts, sp)
+				drawDiamondMarker2D(sp, 3.2, loopCol)
+			}
+			rPts = append(rPts, rPts[0])
+			drawDashedPolyline2D(rPts, 1.15, 5.5, 5.5, loopCol)
 		}
 
 		prev := activePts[len(activePts)-1]
@@ -847,7 +881,7 @@ func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, gd *data.GameData,
 		leg := float32(vec.Clamp(float64(rect.W)*0.27, 4.5, 13.0))
 		drawCornerBrackets2D(rect, leg, 2.0, accent)
 
-		if u.Order.Kind == sim.OrderHoldPosition {
+		if u.Kind.IsVehicle() && u.MoveStance == sim.MoveHold {
 			inner := rect.Inset(3.5)
 			if inner.W > 6 && inner.H > 6 {
 				innerLeg := float32(vec.Clamp(float64(inner.W)*0.22, 3.0, 8.0))

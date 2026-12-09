@@ -137,6 +137,7 @@ func (h *hudState) drawTopBar(
 			if h.buildTurretArmed && sel != nil {
 				sel.attackMoveArmed = false
 				sel.attackGroundArmed = false
+				sel.patrolArmed = false
 			}
 		}
 		x += ctx.S(144)

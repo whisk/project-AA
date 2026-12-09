@@ -109,6 +109,8 @@ type Unit struct {
 	orderQueue     []Order
 	waypoints      []vec.Vec2
 	segStart       vec.Vec2
+	pathGoal       vec.Vec2
+	hasPathGoal    bool
 	pathPending    bool
 	repathForced   bool
 	inFormation    bool
@@ -124,15 +126,27 @@ type Unit struct {
 	rockPushTicks      int
 	rockPushedThisTick bool
 
-	// Combat weapon cooldown, staggered-salvo, targeting, stances, and static bracketing/zeroing-in state
+	// Combat weapon cooldown, staggered-salvo, targeting, stances, tactical FSM, and zeroing-in state
 	fireStance       FireStance
 	moveStance       MoveStance
+	behavior         UnitBehavior
 	guardPos         vec.Vec2
 	hasGuardPos      bool
-	lofProbeCD       int
-	lofGoal          vec.Vec2
-	hasLOFGoal       bool
-	idleDriveActive  bool // true while autonomous idle stance/pivot owns phys drive (preserves manual SetUnitDrive)
+	tacticalGoal     vec.Vec2
+	hasTacticalGoal  bool
+	tacticalGoalKind UnitBehavior // which tactical state owns tacticalGoal (LOF, Kite, Capture, Yield, Pursue, Return)
+	excursionActive  bool         // true after an autonomous idle excursion (so unit returns to guardPos once clear)
+	patrolRoute      []vec.Vec2   // looping waypoints for OrderPatrol
+	patrolIdx        int          // active leg index inside patrolRoute
+	lofProbeCD          int
+	kiteProbeCD         int
+	yieldTimer          int   // ticks remaining holding yielded position while friendly passes
+	combatManeuverPhase uint8    // deterministic offset seed for periodic combat repositioning
+	combatManeuverTimer int      // ticks until next periodic combat position evaluation
+	combatMoveTarget    vec.Vec2 // active short tactical reposition spot during BehaviorEngaging
+	hasCombatMove       bool
+	combatMoveBetter    bool // true when moving to a strictly better position (high ground/standoff/spacing)
+	idleDriveActive     bool  // true while autonomous behavior owns phys drive (preserves manual SetUnitDrive)
 	reloadTimer      float64
 	salvoLeft        int     // remaining staggered barrels queued in current burst
 	salvoTimer       float64 // seconds until next staggered barrel fires
@@ -329,6 +343,10 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 		if len(u.waypoints) > 0 {
 			wps = append([]vec.Vec2(nil), u.waypoints...)
 		}
+		var pr []vec.Vec2
+		if u.order.Kind == OrderPatrol && len(u.patrolRoute) > 0 {
+			pr = append([]vec.Vec2(nil), u.patrolRoute...)
+		}
 		var oq []Order
 		if len(u.orderQueue) > 0 {
 			oq = append([]Order(nil), u.orderQueue...)
@@ -412,7 +430,9 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			SinkProgress:      vec.Clamp(u.SinkTimer/sinkMax, 0, 1),
 			WaterDepth:        u.WaterDepth,
 			Order:             u.order,
+			Behavior:          u.behavior,
 			Waypoints:         wps,
+			PatrolRoute:       pr,
 			OrderQueue:        oq,
 			FireStance:        u.fireStance,
 			MoveStance:        u.moveStance,
@@ -562,10 +582,11 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		Friction:    fric,
 		Restitution: 0.06,
 		SizeClass:   uDef.Class,
-		Pos:         pos,
-		Angle:       angle,
-		MaxSpeed:    uDef.Speed,
-		MaxAccel:    maxAccel,
+		Pos:             pos,
+		Angle:           angle,
+		MaxSpeed:        uDef.Speed,
+		MaxReverseSpeed: uDef.EffectiveReverseSpeed(),
+		MaxAccel:        maxAccel,
 		MaxBrake:    maxBrake,
 		TurnRate:    turnRate,
 		Wheeled:     uDef.Wheeled,
@@ -573,35 +594,44 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 	})
 	st, _ := w.phys.Body(bodyID)
 
+	initFireStance := FireAtWill
+	if uDef.ManualFireOnly {
+		initFireStance = HoldFire
+	}
 	id := w.nextUnitID
 	w.nextUnitID++
 	u := &Unit{
-		ID:              id,
-		BodyID:          bodyID,
-		Kind:            entKind,
-		TypeKey:         typeKey,
-		Team:            team,
-		Wreck:           wreck,
-		Static:          uDef.Static && !wreck,
-		PartKind:        partKind,
-		Parts:           parts,
-		BreakTier:       tier,
-		HP:              hp,
-		MaxHP:           maxHP,
-		Mass:            mass,
-		Radius:          uDef.Radius,
-		Pos:             st.Pos,
-		PrevPos:         st.Pos,
-		Z:               st.Z,
-		PrevZ:           st.Z,
-		Angle:           st.Angle,
-		PrevAngle:       st.Angle,
-		TurretAngle:     st.Angle,
-		PrevTurretAngle: st.Angle,
+		ID:                  id,
+		BodyID:              bodyID,
+		Kind:                entKind,
+		TypeKey:             typeKey,
+		Team:                team,
+		Wreck:               wreck,
+		Static:              uDef.Static && !wreck,
+		PartKind:            partKind,
+		Parts:               parts,
+		BreakTier:           tier,
+		HP:                  hp,
+		MaxHP:               maxHP,
+		Mass:                mass,
+		Radius:              uDef.Radius,
+		Pos:                 st.Pos,
+		PrevPos:             st.Pos,
+		Z:                   st.Z,
+		PrevZ:               st.Z,
+		Angle:               st.Angle,
+		PrevAngle:           st.Angle,
+		TurretAngle:         st.Angle,
+		PrevTurretAngle:     st.Angle,
 		Scale:               1.0,
 		PrevScale:           1.0,
+		fireStance:          initFireStance,
+		moveStance:          MoveManeuver,
+		behavior:            BehaviorIdle,
 		guardPos:            st.Pos,
 		hasGuardPos:         true,
+		combatManeuverPhase: uint8(id % 4),
+		combatManeuverTimer: 36 + int((id*17)%45),
 		lastAttackedTick:    -10000,
 		rolloutProgress:     1.0,
 		prevRolloutProgress: 1.0,
@@ -728,9 +758,10 @@ func (w *World) Step() {
 		w.onTickHook(w)
 	}
 
-	// 3b. Budgeted HPA* pathfinding and physics steering for ordered vehicles
+	// 3b. Budgeted HPA* pathfinding, tactical behavior FSM, and unified locomotion for vehicles
 	tPath := time.Now()
 	w.rebuildTrafficCache()
+	w.rebuildCombatCaches()
 	w.stepPathfindingAndSteering()
 	pathUS := time.Since(tPath).Microseconds()
 
@@ -939,7 +970,7 @@ func (w *World) rebuildTrafficCache() {
 		if hasNext {
 			nextWP = u.waypoints[0]
 		}
-		stationary := u.order.Kind == OrderNone || u.order.Kind == OrderHoldPosition || u.Vel.LenSq() < 0.64
+		stationary := (u.order.Kind == OrderNone && !u.hasTacticalGoal) || u.Vel.LenSq() < 0.64
 		w.trafficActors = append(w.trafficActors, nav.TrafficActor{
 			ID:         u.ID,
 			Pos:        u.Pos,
@@ -1283,7 +1314,7 @@ func (w *World) applyCommands() {
 			w.Explode(cmd.Target, 18.0*scale, 220.0*scale, 0.74, 125.0*scale)
 		case CmdSandboxClear:
 			w.ClearUnits()
-		case CmdMove, CmdAttackMove, CmdAttack, CmdAttackGround, CmdStop, CmdHoldPosition, CmdSetFireStance, CmdSetMoveStance:
+		case CmdMove, CmdAttackMove, CmdAttack, CmdAttackGround, CmdPatrol, CmdStop, CmdHoldPosition, CmdSetFireStance, CmdSetMoveStance:
 			w.issueOrderCommand(cmd)
 		case CmdQueueUnit, CmdDequeueUnit, CmdSetRally, CmdToggleRepeat, CmdBuildDefence:
 			w.applyStructureCommand(cmd)
@@ -1367,7 +1398,7 @@ func (w *World) StateHash() string {
 		h.Write(buf[:4])
 		h.Write([]byte(u.TypeKey))
 		writeU64(uint64(int64(u.Team)))
-		h.Write([]byte{byte(u.PartKind), byte(u.Parts), u.BreakTier, byte(u.fireStance), byte(u.moveStance)})
+		h.Write([]byte{byte(u.PartKind), byte(u.Parts), u.BreakTier, byte(u.fireStance), byte(u.moveStance), byte(u.behavior)})
 		writeF64(u.HP)
 		writeF64(u.FadeTimer)
 		writeF64(u.Pos.X)

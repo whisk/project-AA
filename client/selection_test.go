@@ -95,12 +95,13 @@ func TestSelectionPruneAndGroupCentroid(t *testing.T) {
 		t.Fatalf("expected centroid (20, 30), got %v (ok=%v)", c, ok)
 	}
 
-	// Pruning the last selected unit must disarm both Attack-Move and Attack-Ground modes.
+	// Pruning the last selected unit must disarm Attack-Move, Attack-Ground, and Patrol modes.
 	s.attackMoveArmed = true
 	s.attackGroundArmed = true
+	s.patrolArmed = true
 	s.prune(nil)
-	if s.attackMoveArmed || s.attackGroundArmed {
-		t.Fatalf("expected empty prune to clear attackMoveArmed and attackGroundArmed, got move=%v ground=%v", s.attackMoveArmed, s.attackGroundArmed)
+	if s.attackMoveArmed || s.attackGroundArmed || s.patrolArmed {
+		t.Fatalf("expected empty prune to clear armed order modes, got move=%v ground=%v patrol=%v", s.attackMoveArmed, s.attackGroundArmed, s.patrolArmed)
 	}
 }
 

@@ -382,7 +382,14 @@ func (m *minimapWidget) HandleInput(
 			kind := sim.CmdMove
 			if sel.attackMoveArmed {
 				kind = sim.CmdAttackMove
-				sel.attackMoveArmed = false
+				if !shiftQueue {
+					sel.attackMoveArmed = false
+				}
+			} else if sel.patrolArmed {
+				kind = sim.CmdPatrol
+				if !shiftQueue {
+					sel.patrolArmed = false
+				}
 			}
 			world.Enqueue(sim.Command{
 				Player:  playerTeam,

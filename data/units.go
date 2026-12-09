@@ -36,7 +36,8 @@ type UnitDef struct {
 	Name            string        `json:"name"`
 	Class           SizeClass     `json:"class"`
 	Movement        MovementClass `json:"movement"`
-	Armor           string        `json:"armor,omitempty"` // "soft" (buggies, future robots) or default "armored" (tanks, structures)
+	Armor            string        `json:"armor,omitempty"`            // "soft" (buggies, future robots) or default "armored" (tanks, structures)
+	DirectionalArmor bool          `json:"directionalArmor,omitempty"` // front/side/rear facing armor multipliers (tanks only; not buggies/artillery)
 	Wheeled         bool          `json:"wheeled"`
 	Static          bool          `json:"static"`
 	IsEngineer      bool          `json:"isEngineer"`
@@ -44,13 +45,15 @@ type UnitDef struct {
 	IsHQ            bool          `json:"isHQ"`
 	IsFactory       bool          `json:"isFactory"`
 	FireWhenStopped bool          `json:"fireWhenStopped"`
+	ManualFireOnly  bool          `json:"manualFireOnly,omitempty"` // locked to HoldFire; fires only on explicit orders
 	Cost            float64       `json:"cost"`
 	BuildSec        float64       `json:"buildSec"`
 	HP              float64       `json:"hp"`
 	Mass            float64       `json:"mass"`
 	Radius          float64       `json:"radius"`
-	Speed           float64       `json:"speed"`
-	Accel           float64       `json:"accel"`    // longitudinal drive acceleration (u/s^2)
+	Speed            float64       `json:"speed"`
+	ReverseSpeed     float64       `json:"reverseSpeed,omitempty"` // max reverse speed (u/s); defaults to 0.45 * Speed
+	Accel            float64       `json:"accel"`                  // longitudinal drive acceleration (u/s^2)
 	Brake           float64       `json:"brake"`    // longitudinal braking deceleration (u/s^2)
 	TurnRate        float64       `json:"turnRate"` // max hull pivot rate (rad/s)
 	Sight           float64       `json:"sight"`
@@ -70,16 +73,33 @@ func (u UnitDef) EffectiveModelKey(fallbackTypeKey string) string {
 	return fallbackTypeKey
 }
 
+// EffectiveReverseSpeed returns ReverseSpeed if configured, otherwise 45% of forward Speed.
+func (u UnitDef) EffectiveReverseSpeed() float64 {
+	if u.ReverseSpeed > 0 {
+		return u.ReverseSpeed
+	}
+	return u.Speed * 0.45
+}
+
 // IsSoftArmor reports whether u is unarmored / soft-skinned (e.g. buggies, infantry/robots),
 // taking full damage from small-arms machineguns.
 func (u UnitDef) IsSoftArmor() bool {
 	return u.Armor == "soft"
 }
 
-// UnitsConfig holds size-class radii and unit definitions.
+// UnitsConfig holds size-class radii, tactical leash scale, and unit definitions.
 type UnitsConfig struct {
+	BaseLeash   float64               `json:"baseLeash,omitempty"` // base idle/moving leash distance X (default 18.0)
 	SizeClasses map[SizeClass]float64 `json:"sizeClasses"`
 	Units       map[string]UnitDef    `json:"units"`
+}
+
+// EffectiveBaseLeash returns the configured base leash distance X (default 18.0).
+func (c UnitsConfig) EffectiveBaseLeash() float64 {
+	if c.BaseLeash > 0 {
+		return c.BaseLeash
+	}
+	return 18.0
 }
 
 func (gd *GameData) validateUnits() error {

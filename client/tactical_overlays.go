@@ -396,11 +396,11 @@ func buildSelectionSummaryLines(selected []*sim.UnitSnapshot, gd *data.GameData)
 	return fmt.Sprintf("Selected (%d)", len(selected)), strings.Join(parts, ", ")
 }
 
+var mixedStanceColor = rl.NewColor(142, 150, 162, 255)
+
 func nextFireStance(s sim.FireStance) sim.FireStance {
 	switch s {
 	case sim.FireAtWill:
-		return sim.ReturnFire
-	case sim.ReturnFire:
 		return sim.HoldFire
 	default:
 		return sim.FireAtWill
@@ -409,53 +409,39 @@ func nextFireStance(s sim.FireStance) sim.FireStance {
 
 func nextMoveStance(s sim.MoveStance) sim.MoveStance {
 	switch s {
-	case sim.MoveDefensive:
-		return sim.MoveHoldPosition
-	case sim.MoveHoldPosition:
-		return sim.MoveAggressive
+	case sim.MoveManeuver:
+		return sim.MoveRoam
+	case sim.MoveRoam:
+		return sim.MoveHold
 	default:
-		return sim.MoveDefensive
+		return sim.MoveManeuver
 	}
 }
 
 func moveStancePill(s sim.MoveStance, mixed bool) (string, rl.Color) {
-	var lbl string
-	var col rl.Color
-	switch s {
-	case sim.MoveHoldPosition:
-		lbl = "[J] Hold"
-		col = rl.NewColor(246, 186, 68, 255)
-	case sim.MoveAggressive:
-		lbl = "[J] Aggressive"
-		col = rl.NewColor(242, 102, 74, 255)
-	default:
-		lbl = "[J] Defensive"
-		col = rl.NewColor(84, 198, 232, 255)
-	}
 	if mixed {
-		lbl += "*"
+		return "[J] Mixed", mixedStanceColor
 	}
-	return lbl, col
+	switch s {
+	case sim.MoveHold:
+		return "[J] Hold", rl.NewColor(246, 186, 68, 255)
+	case sim.MoveRoam:
+		return "[J] Roam", rl.NewColor(242, 118, 74, 255)
+	default:
+		return "[J] Maneuver", rl.NewColor(84, 198, 232, 255)
+	}
 }
 
 func fireStancePill(s sim.FireStance, mixed bool) (string, rl.Color) {
-	var lbl string
-	var col rl.Color
-	switch s {
-	case sim.ReturnFire:
-		lbl = "[F] Return Fire"
-		col = rl.NewColor(246, 204, 68, 255)
-	case sim.HoldFire:
-		lbl = "[F] Hold Fire"
-		col = rl.NewColor(218, 96, 92, 255)
-	default:
-		lbl = "[F] Fire at Will"
-		col = rl.NewColor(88, 224, 118, 255)
-	}
 	if mixed {
-		lbl += "*"
+		return "[F] Mixed", mixedStanceColor
 	}
-	return lbl, col
+	switch s {
+	case sim.HoldFire:
+		return "[F] Hold Fire", rl.NewColor(218, 96, 92, 255)
+	default:
+		return "[F] Fire at Will", rl.NewColor(88, 224, 118, 255)
+	}
 }
 
 type selectionStanceSummary struct {
@@ -520,11 +506,25 @@ func collectSelectedStances(snaps []sim.UnitSnapshot, sel *selectionState, playe
 	return out
 }
 
+func nextMoveStanceForSelection(stances selectionStanceSummary) sim.MoveStance {
+	if stances.moveMixed {
+		return sim.MoveManeuver
+	}
+	return nextMoveStance(stances.moveStance)
+}
+
+func nextFireStanceForSelection(stances selectionStanceSummary) sim.FireStance {
+	if stances.fireMixed {
+		return sim.FireAtWill
+	}
+	return nextFireStance(stances.fireStance)
+}
+
 func enqueueCycleMoveStance(world *sim.World, playerTeam int, stances selectionStanceSummary) bool {
 	if world == nil || len(stances.vehicleIDs) == 0 {
 		return false
 	}
-	next := nextMoveStance(stances.moveStance)
+	next := nextMoveStanceForSelection(stances)
 	world.Enqueue(sim.Command{
 		Kind:    sim.CmdSetMoveStance,
 		Player:  playerTeam,
@@ -538,7 +538,7 @@ func enqueueCycleFireStance(world *sim.World, playerTeam int, stances selectionS
 	if world == nil || len(stances.vehicleIDs) == 0 {
 		return false
 	}
-	next := nextFireStance(stances.fireStance)
+	next := nextFireStanceForSelection(stances)
 	world.Enqueue(sim.Command{
 		Kind:    sim.CmdSetFireStance,
 		Player:  playerTeam,

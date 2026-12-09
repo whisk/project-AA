@@ -266,8 +266,7 @@ func TestNextStanceCycling(t *testing.T) {
 		in   sim.FireStance
 		want sim.FireStance
 	}{
-		{sim.FireAtWill, sim.ReturnFire},
-		{sim.ReturnFire, sim.HoldFire},
+		{sim.FireAtWill, sim.HoldFire},
 		{sim.HoldFire, sim.FireAtWill},
 		{sim.FireStance(99), sim.FireAtWill},
 	}
@@ -281,10 +280,10 @@ func TestNextStanceCycling(t *testing.T) {
 		in   sim.MoveStance
 		want sim.MoveStance
 	}{
-		{sim.MoveDefensive, sim.MoveHoldPosition},
-		{sim.MoveHoldPosition, sim.MoveAggressive},
-		{sim.MoveAggressive, sim.MoveDefensive},
-		{sim.MoveStance(99), sim.MoveDefensive},
+		{sim.MoveManeuver, sim.MoveRoam},
+		{sim.MoveRoam, sim.MoveHold},
+		{sim.MoveHold, sim.MoveManeuver},
+		{sim.MoveStance(99), sim.MoveManeuver},
 	}
 	for _, tc := range moveCases {
 		if got := nextMoveStance(tc.in); got != tc.want {
@@ -300,12 +299,12 @@ func TestStancePillFormattingAndSelectionSummary(t *testing.T) {
 		label  string
 		accent rl.Color
 	}{
-		{sim.MoveDefensive, false, "[J] Defensive", rl.NewColor(84, 198, 232, 255)},
-		{sim.MoveDefensive, true, "[J] Defensive*", rl.NewColor(84, 198, 232, 255)},
-		{sim.MoveHoldPosition, false, "[J] Hold", rl.NewColor(246, 186, 68, 255)},
-		{sim.MoveHoldPosition, true, "[J] Hold*", rl.NewColor(246, 186, 68, 255)},
-		{sim.MoveAggressive, false, "[J] Aggressive", rl.NewColor(242, 102, 74, 255)},
-		{sim.MoveAggressive, true, "[J] Aggressive*", rl.NewColor(242, 102, 74, 255)},
+		{sim.MoveManeuver, false, "[J] Maneuver", rl.NewColor(84, 198, 232, 255)},
+		{sim.MoveManeuver, true, "[J] Mixed", mixedStanceColor},
+		{sim.MoveHold, false, "[J] Hold", rl.NewColor(246, 186, 68, 255)},
+		{sim.MoveHold, true, "[J] Mixed", mixedStanceColor},
+		{sim.MoveRoam, false, "[J] Roam", rl.NewColor(242, 118, 74, 255)},
+		{sim.MoveRoam, true, "[J] Mixed", mixedStanceColor},
 	}
 	for _, tc := range moveCases {
 		lbl, col := moveStancePill(tc.stance, tc.mixed)
@@ -321,11 +320,9 @@ func TestStancePillFormattingAndSelectionSummary(t *testing.T) {
 		accent rl.Color
 	}{
 		{sim.FireAtWill, false, "[F] Fire at Will", rl.NewColor(88, 224, 118, 255)},
-		{sim.FireAtWill, true, "[F] Fire at Will*", rl.NewColor(88, 224, 118, 255)},
-		{sim.ReturnFire, false, "[F] Return Fire", rl.NewColor(246, 204, 68, 255)},
-		{sim.ReturnFire, true, "[F] Return Fire*", rl.NewColor(246, 204, 68, 255)},
+		{sim.FireAtWill, true, "[F] Mixed", mixedStanceColor},
 		{sim.HoldFire, false, "[F] Hold Fire", rl.NewColor(218, 96, 92, 255)},
-		{sim.HoldFire, true, "[F] Hold Fire*", rl.NewColor(218, 96, 92, 255)},
+		{sim.HoldFire, true, "[F] Mixed", mixedStanceColor},
 	}
 	for _, tc := range fireCases {
 		lbl, col := fireStancePill(tc.stance, tc.mixed)
@@ -337,30 +334,36 @@ func TestStancePillFormattingAndSelectionSummary(t *testing.T) {
 	// Uniform owned vehicles mixed with a friendly factory and enemy tank
 	selected := []*sim.UnitSnapshot{
 		{ID: 1, Kind: sim.EntityStructure, Team: 0, IsFactory: true},
-		{ID: 2, Kind: sim.EntityVehicle, Team: 1, FireStance: sim.HoldFire, MoveStance: sim.MoveAggressive},
-		{ID: 3, Kind: sim.EntityVehicle, Team: 0, FireStance: sim.ReturnFire, MoveStance: sim.MoveHoldPosition},
-		{ID: 4, Kind: sim.EntityVehicle, Team: 0, FireStance: sim.ReturnFire, MoveStance: sim.MoveHoldPosition},
+		{ID: 2, Kind: sim.EntityVehicle, Team: 1, FireStance: sim.HoldFire, MoveStance: sim.MoveRoam},
+		{ID: 3, Kind: sim.EntityVehicle, Team: 0, FireStance: sim.HoldFire, MoveStance: sim.MoveHold},
+		{ID: 4, Kind: sim.EntityVehicle, Team: 0, FireStance: sim.HoldFire, MoveStance: sim.MoveHold},
 	}
 	sum := summarizeSelectionStances(selected, 0)
 	if len(sum.vehicleIDs) != 2 || sum.vehicleIDs[0] != 3 || sum.vehicleIDs[1] != 4 {
 		t.Fatalf("expected owned vehicle IDs [3 4], got %v", sum.vehicleIDs)
 	}
-	if sum.fireStance != sim.ReturnFire || sum.fireMixed {
-		t.Fatalf("expected uniform ReturnFire, got (%v, mixed=%v)", sum.fireStance, sum.fireMixed)
+	if sum.fireStance != sim.HoldFire || sum.fireMixed {
+		t.Fatalf("expected uniform HoldFire, got (%v, mixed=%v)", sum.fireStance, sum.fireMixed)
 	}
-	if sum.moveStance != sim.MoveHoldPosition || sum.moveMixed {
-		t.Fatalf("expected uniform MoveHoldPosition, got (%v, mixed=%v)", sum.moveStance, sum.moveMixed)
+	if sum.moveStance != sim.MoveHold || sum.moveMixed {
+		t.Fatalf("expected uniform MoveHold, got (%v, mixed=%v)", sum.moveStance, sum.moveMixed)
 	}
 
 	// Mixed stances across owned vehicles
-	selected[3].FireStance = sim.HoldFire
-	selected[3].MoveStance = sim.MoveAggressive
+	selected[3].FireStance = sim.FireAtWill
+	selected[3].MoveStance = sim.MoveRoam
 	mixedSum := summarizeSelectionStances(selected, 0)
-	if mixedSum.fireStance != sim.ReturnFire || !mixedSum.fireMixed {
-		t.Fatalf("expected ReturnFire with fireMixed=true, got (%v, mixed=%v)", mixedSum.fireStance, mixedSum.fireMixed)
+	if !mixedSum.fireMixed {
+		t.Fatalf("expected fireMixed=true, got (%v, mixed=%v)", mixedSum.fireStance, mixedSum.fireMixed)
 	}
-	if mixedSum.moveStance != sim.MoveHoldPosition || !mixedSum.moveMixed {
-		t.Fatalf("expected MoveHoldPosition with moveMixed=true, got (%v, mixed=%v)", mixedSum.moveStance, mixedSum.moveMixed)
+	if !mixedSum.moveMixed {
+		t.Fatalf("expected moveMixed=true, got (%v, mixed=%v)", mixedSum.moveStance, mixedSum.moveMixed)
+	}
+	if got := nextFireStanceForSelection(mixedSum); got != sim.FireAtWill {
+		t.Fatalf("expected cycling mixed fire stance to unify onto FireAtWill, got %v", got)
+	}
+	if got := nextMoveStanceForSelection(mixedSum); got != sim.MoveManeuver {
+		t.Fatalf("expected cycling mixed move stance to unify onto MoveManeuver, got %v", got)
 	}
 
 	// Sandbox mode (playerTeam < 0) includes vehicles from both teams
