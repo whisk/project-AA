@@ -7,6 +7,7 @@ type RGB [3]uint8
 
 // SurfaceSpeed holds speed multipliers by size class and wheeled modifier.
 type SurfaceSpeed struct {
+	XS      float64 `json:"XS,omitempty"`
 	S       float64 `json:"S"`
 	M       float64 `json:"M"`
 	L       float64 `json:"L"`
@@ -63,14 +64,18 @@ func (gd *GameData) validateSurfaces() error {
 	}
 	gd.Surfaces.ByName = make(map[string]SurfaceDef, len(gd.Surfaces.Surfaces))
 	maxID := uint8(0)
-	for _, s := range gd.Surfaces.Surfaces {
+	for i := range gd.Surfaces.Surfaces {
+		s := &gd.Surfaces.Surfaces[i]
 		if s.Name == "" {
 			return fmt.Errorf("surfaces: surface %d has empty name", s.ID)
+		}
+		if s.Passable && s.Speed.XS <= 0 {
+			s.Speed.XS = s.Speed.S
 		}
 		if _, dup := gd.Surfaces.ByName[s.Name]; dup {
 			return fmt.Errorf("surfaces: duplicate surface name %q", s.Name)
 		}
-		gd.Surfaces.ByName[s.Name] = s
+		gd.Surfaces.ByName[s.Name] = *s
 		if s.ID > maxID {
 			maxID = s.ID
 		}

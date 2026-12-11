@@ -14,6 +14,7 @@ const (
 type SizeClass string
 
 const (
+	SizeXS SizeClass = "XS"
 	SizeS  SizeClass = "S"
 	SizeM  SizeClass = "M"
 	SizeL  SizeClass = "L"
@@ -21,7 +22,7 @@ const (
 )
 
 // AllSizeClasses returns size classes in stable ascending order.
-var AllSizeClasses = []SizeClass{SizeS, SizeM, SizeL, SizeXL}
+var AllSizeClasses = []SizeClass{SizeXS, SizeS, SizeM, SizeL, SizeXL}
 
 // SuspensionDef configures a vehicle's spring-damper suspension feel.
 // Higher stiffness reduces bobbing amplitude and speeds up oscillation; higher damping settles faster.
@@ -36,14 +37,16 @@ type UnitDef struct {
 	Name            string        `json:"name"`
 	Class           SizeClass     `json:"class"`
 	Movement        MovementClass `json:"movement"`
-	Armor            string        `json:"armor,omitempty"`            // "soft" (buggies, future robots) or default "armored" (tanks, structures)
-	DirectionalArmor bool          `json:"directionalArmor,omitempty"` // front/side/rear facing armor multipliers (tanks only; not buggies/artillery)
-	Wheeled         bool          `json:"wheeled"`
-	Static          bool          `json:"static"`
-	IsEngineer      bool          `json:"isEngineer"`
-	IsDefence       bool          `json:"isDefence"`
-	IsHQ            bool          `json:"isHQ"`
-	IsFactory       bool          `json:"isFactory"`
+	Armor            string        `json:"armor,omitempty"`            // "soft" (buggies, robots) or default "armored" (tanks, structures)
+	Robot            bool          `json:"robot,omitempty"`            // true for bipedal foot robots (360° agility, cover/stealth, steeper slopes, scrap-only death)
+	DirectionalArmor bool          `json:"directionalArmor,omitempty"` // front/side/rear facing armor multipliers (tanks only; not buggies/artillery/robots)
+	Wheeled          bool          `json:"wheeled"`
+	Static           bool          `json:"static"`
+	IsEngineer       bool          `json:"isEngineer"`
+	IsDefence        bool          `json:"isDefence"`
+	IsHQ             bool          `json:"isHQ"`
+	IsFactory        bool          `json:"isFactory"`
+	Produces         []string      `json:"produces,omitempty"` // optional per-factory buildable unit list (empty falls back to default roster)
 	FireWhenStopped bool          `json:"fireWhenStopped"`
 	ManualFireOnly  bool          `json:"manualFireOnly,omitempty"` // locked to HoldFire; fires only on explicit orders
 	Cost            float64       `json:"cost"`
@@ -73,10 +76,14 @@ func (u UnitDef) EffectiveModelKey(fallbackTypeKey string) string {
 	return fallbackTypeKey
 }
 
-// EffectiveReverseSpeed returns ReverseSpeed if configured, otherwise 45% of forward Speed.
+// EffectiveReverseSpeed returns ReverseSpeed if configured, full Speed for robots,
+// otherwise 45% of forward Speed for vehicles.
 func (u UnitDef) EffectiveReverseSpeed() float64 {
 	if u.ReverseSpeed > 0 {
 		return u.ReverseSpeed
+	}
+	if u.Robot {
+		return u.Speed
 	}
 	return u.Speed * 0.45
 }
@@ -103,6 +110,13 @@ func (c UnitsConfig) EffectiveBaseLeash() float64 {
 }
 
 func (gd *GameData) validateUnits() error {
+	if gd.Units.SizeClasses == nil {
+		gd.Units.SizeClasses = make(map[SizeClass]float64)
+	}
+	// Default SizeXS gracefully when omitted in frozen baseline fixtures.
+	if gd.Units.SizeClasses[SizeXS] <= 0 {
+		gd.Units.SizeClasses[SizeXS] = 0.85
+	}
 	for _, sc := range AllSizeClasses {
 		if gd.Units.SizeClasses[sc] <= 0 {
 			return fmt.Errorf("units: missing size class radius for %s", sc)
@@ -115,6 +129,11 @@ func (gd *GameData) validateUnits() error {
 		if u.Weapon != "" {
 			if _, ok := gd.Weapons.Weapons[u.Weapon]; !ok {
 				return fmt.Errorf("unit %q: unknown weapon %q", uKey, u.Weapon)
+			}
+		}
+		for _, pKey := range u.Produces {
+			if _, ok := gd.Units.Units[pKey]; !ok {
+				return fmt.Errorf("unit %q: produces unknown unit %q", uKey, pKey)
 			}
 		}
 	}

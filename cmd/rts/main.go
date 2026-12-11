@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -34,7 +35,7 @@ func run() (exitCode int) {
 	mapFlag := flag.String("map", "phase2_main", "built-in map name (phase2_main, phase2_flagship, phase1_huge, phase1_main, phase1_tiny), 'random' (or 'random:preset[:biome[:symmetry]]'), or path to map package dir / sketch .txt")
 	presetFlag := flag.String("preset", "medium", "preset for -map random: small (512x512) | medium (1024x1024) | large (1536x1536) | huge (2048x1536)")
 	biomeFlag := flag.String("biome", "temperate", "biome for -map random: temperate | desert | arctic | volcanic | zstyle | random")
-	symmetryFlag := flag.String("symmetry", "mirror-x", "symmetry for -map random: mirror-x | rot180 | mirror-y | none")
+	symmetryFlag := flag.String("symmetry", "", "symmetry for -map random: rot180 | hybrid | mirror-x | mirror-y | none (default: rot180 or hybrid)")
 	seedFlag := flag.Int64("seed", 42, "seed (used for simulation, raw sketches, and -map random; auto-randomized for -map random if omitted)")
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
@@ -45,7 +46,7 @@ func run() (exitCode int) {
 	heightFlag := flag.Int("height", 720, "window/screenshot height")
 	sandboxFlag := flag.Bool("sandbox", false, "run interactive physics sandbox mode (1-3 tanks, 4 boulder, 5-8 artillery/turrets, X blast)")
 	staticFlag := flag.Bool("static", false, "open static map viewer without starting a live simulation world")
-	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension | orders | ballistics | factory | trees | ruins | traps | artillery | path | path_wild | path_city | path_maze | path_huge (implies -sandbox)")
+	sceneFlag := flag.String("scene", "", "built-in sandbox scene: push | blast | cliff | wrecks | water | suspension | orders | ballistics | factory | trees | ruins | traps | artillery | robots | path | path_wild | path_city | path_maze | path_huge (implies -sandbox)")
 	physFlag := flag.String("phys", "box2d", "physics backend: box2d | chipmunk")
 	headlessFlag := flag.Bool("headless", false, "run simulation without opening a window and print winner, tick, and state hash")
 	aiVsAIFlag := flag.Bool("ai-vs-ai", false, "attach Basic AI to both Blue (0) and Red (1) players")
@@ -172,7 +173,16 @@ func run() (exitCode int) {
 			view = world
 			title = fmt.Sprintf("rts-demo — %s (%dx%d, %s)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, world.BackendName())
 			if len(ter.Meta.HQs) > 0 {
-				defaultCam = sim.SandboxCamHint{X: ter.Meta.HQs[0].Pos.X + 16, Y: ter.Meta.HQs[0].Pos.Y, Zoom: 112}
+				hqPos := ter.Meta.HQs[0].Pos
+				inwardX := float64(ter.Width)*0.5 - hqPos.X
+				inwardY := float64(ter.Height)*0.5 - hqPos.Y
+				if d := math.Hypot(inwardX, inwardY); d > 1.0 {
+					inwardX = inwardX / d * 14.0
+					inwardY = inwardY / d * 14.0
+				} else {
+					inwardX, inwardY = 14.0, 0
+				}
+				defaultCam = sim.SandboxCamHint{X: hqPos.X + inwardX, Y: hqPos.Y + inwardY, Zoom: 112}
 				hasDefaultCam = true
 			}
 			seedCopy := *seedFlag
@@ -550,7 +560,11 @@ func generateRandomMap(spec string, seed int64, presetFlag, biomeFlag, symmetryF
 		biome = biomes[idx]
 	}
 	if sym == "" {
-		sym = string(mapfmt.SymmetryMirrorX)
+		if seed&1 == 1 {
+			sym = string(mapfmt.SymmetryHybrid)
+		} else {
+			sym = string(mapfmt.SymmetryRot180)
+		}
 	}
 
 	canonicalName := fmt.Sprintf("random:%s:%s:%s", preset, biome, sym)

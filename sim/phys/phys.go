@@ -48,11 +48,14 @@ type BodySpec struct {
 	MaxReverseSpeed float64 // max reverse drive speed (u/s); defaults to 0.45 * MaxSpeed when <= 0
 	MaxAccel        float64 // max longitudinal drive acceleration (u/s^2)
 	MaxBrake    float64 // max longitudinal braking deceleration (u/s^2)
-	TurnRate    float64 // max turn rate (rad/s)
-	Wheeled     bool
-	Rolling     bool    // roundish boulders & stone chunks use lower isotropic rolling resistance
-	NonBlocking bool    // tiny Tier-3 scrap shards do not collide with living vehicles
-	WadeDepth   float64 // max water depth (world units) before engine floods; 0 = non-living (sinks to bed, never drowns)
+	TurnRate        float64 // max turn rate (rad/s)
+	Wheeled         bool
+	Foot            bool    // bipedal foot robot: 360° omnidirectional step-drive, foot cliff contour, crisp stopping
+	PassByFoot      bool    // static obstacle (e.g. tank_trap) that Foot bodies slip past while blocking vehicles
+	MaxSlope        float64 // optional per-body walkable slope limit (defaults to Physics.MaxSlope or EffectiveRobotMaxSlope)
+	Rolling         bool    // roundish boulders & stone chunks use lower isotropic rolling resistance
+	NonBlocking     bool    // tiny Tier-3 scrap shards do not collide with living vehicles
+	WadeDepth       float64 // max water depth (world units) before engine floods; 0 = non-living (sinks to bed, never drowns)
 }
 
 // BodyState2D is the horizontal kinematic state owned by the 2D physics backend.
@@ -143,6 +146,11 @@ type Backend interface {
 // Factory constructs a fresh empty Backend instance.
 type Factory func() Backend
 
+type physCliff struct {
+	seg     terrain.CliffSegment
+	forFoot bool
+}
+
 // World combines a 2D Backend with the custom vertical terrain/cliff/airborne layer.
 type World struct {
 	backend  Backend
@@ -150,7 +158,7 @@ type World struct {
 	gd       *data.GameData
 	bodies   map[BodyID]*BodyState
 	order    []BodyID // kept sorted in ascending BodyID order; never iterate Go maps in logic!
-	cliffs   []terrain.CliffSegment
+	cliffs   []physCliff
 	nextID   BodyID
 	landings []LandingEvent
 	contacts []ContactEvent
@@ -203,10 +211,16 @@ func NewWorldWithOptions(backend Backend, ter *terrain.Terrain, gd *data.GameDat
 		}
 	}
 
-	// Register traced one-way cliff segments in deterministic slice order.
-	w.cliffs = append([]terrain.CliffSegment(nil), ter.CliffSegments...)
-	for i, seg := range w.cliffs {
-		backend.AddCliff(CliffID(i+1), seg.A, seg.B)
+	// Register traced one-way cliff segments in deterministic slice order:
+	// vehicle cliffs (MaxSlope) followed by steeper foot cliffs (EffectiveRobotMaxSlope).
+	w.cliffs = make([]physCliff, 0, len(ter.CliffSegments)+len(ter.FootCliffSegments))
+	for _, seg := range ter.CliffSegments {
+		w.cliffs = append(w.cliffs, physCliff{seg: seg, forFoot: false})
+		backend.AddCliff(CliffID(len(w.cliffs)), seg.A, seg.B)
+	}
+	for _, seg := range ter.FootCliffSegments {
+		w.cliffs = append(w.cliffs, physCliff{seg: seg, forFoot: true})
+		backend.AddCliff(CliffID(len(w.cliffs)), seg.A, seg.B)
 	}
 	return w
 }
@@ -240,6 +254,13 @@ func (w *World) AddBody(spec BodySpec) BodyID {
 	}
 	if !spec.Static && spec.Mass <= 0 {
 		spec.Mass = 10.0
+	}
+	if spec.MaxSlope <= 0 {
+		if spec.Foot {
+			spec.MaxSlope = w.gd.Physics.EffectiveRobotMaxSlope()
+		} else {
+			spec.MaxSlope = w.gd.Physics.MaxSlope
+		}
 	}
 	if spec.Shape == ShapeBox && (spec.HalfExtents.X <= 0 || spec.HalfExtents.Y <= 0) {
 		// Default tank hull proportions: slightly longer than wide, inscribed inside footprint Radius.
@@ -417,6 +438,9 @@ func (w *World) AllowBodyBody(idA, idB BodyID) bool {
 	if a.Spec.NonBlocking || b.Spec.NonBlocking {
 		return false
 	}
+	if (a.Spec.Foot && b.Spec.PassByFoot) || (b.Spec.Foot && a.Spec.PassByFoot) {
+		return false
+	}
 	topA := a.Z + a.Spec.BodyHeight
 	topB := b.Z + b.Spec.BodyHeight
 	if a.Z < topB && b.Z < topA {
@@ -478,7 +502,11 @@ func (w *World) AllowBodyCliff(bodyID BodyID, cliffID CliffID) bool {
 	if idx < 0 || idx >= len(w.cliffs) {
 		return false
 	}
-	seg := w.cliffs[idx]
+	entry := w.cliffs[idx]
+	if b.Spec.Foot != entry.forFoot {
+		return false
+	}
+	seg := entry.seg
 
 	// 1. Bodies at or above the cliff top (within stepHeight) can freely drive or be pushed off.
 	if b.Z+w.gd.Physics.StepHeight >= seg.TopHeight {
@@ -544,6 +572,10 @@ func (w *World) stepSub(dt float64) {
 		surf := w.ter.SurfaceAt(b.Pos.X, b.Pos.Y)
 		grad := w.ter.GradientAt(b.Pos.X, b.Pos.Y)
 		slope := grad.Len()
+		bodyMaxSlope := b.Spec.MaxSlope
+		if bodyMaxSlope <= 0 {
+			bodyMaxSlope = maxSlope
+		}
 
 		bedZ := w.ter.HeightAt(b.Pos.X, b.Pos.Y)
 		waterLevel := w.ter.WaterLevel
@@ -637,7 +669,7 @@ func (w *World) stepSub(dt float64) {
 			}
 
 			// Riverbed dry friction for non-driving bodies (keeps sunken wrecks/boulders settled)
-			if !allowDrive && slope <= maxSlope*1.05 {
+			if !allowDrive && slope <= bodyMaxSlope*1.05 {
 				fwd := vec.FromAngle(b.Angle)
 				lat := fwd.Perp()
 				vFwd := b.Vel.Dot(fwd)
@@ -656,11 +688,14 @@ func (w *World) stepSub(dt float64) {
 			}
 
 			// Wading / stalling drive force & steering
-			if allowDrive && slope <= maxSlope*1.05 {
+			if allowDrive && slope <= bodyMaxSlope*1.05 {
 				targetSpeed := b.DriveSpeed * driveScale
-				fwd := vec.FromAngle(b.Angle)
-				lat := fwd.Perp()
-				curFwd := b.Vel.Dot(fwd)
+				driveDir := vec.FromAngle(b.Angle)
+				if b.Spec.Foot {
+					driveDir = vec.FromAngle(b.DesiredDir)
+				}
+				lat := driveDir.Perp()
+				curFwd := b.Vel.Dot(driveDir)
 				curLat := b.Vel.Dot(lat)
 				maxAcc := b.Spec.MaxAccel
 				if maxAcc <= 0 {
@@ -675,7 +710,7 @@ func (w *World) stepSub(dt float64) {
 				uphillComp := 0.0
 				if slope > 0.02 && b.DriveSpeed > 0.1 {
 					denom := math.Sqrt(1.0 + slope*slope)
-					if ug := (grav * 0.50 / denom) * grad.Dot(fwd); ug > 0 {
+					if ug := (grav * 0.50 / denom) * grad.Dot(driveDir); ug > 0 {
 						uphillComp = ug * 1.05
 					}
 				}
@@ -683,7 +718,7 @@ func (w *World) stepSub(dt float64) {
 				accCmd := vec.Clamp((b.CmdSpeed-curFwd)*5.5+uphillComp, -maxBrake, drawbarMax) * fric
 				latCap := math.Max(14.0, maxBrake*1.2)
 				latGrip := vec.Clamp(-curLat*6.5*fric, -latCap, latCap)
-				driveForce := fwd.Scale(b.Spec.Mass * accCmd).Add(lat.Scale(b.Spec.Mass * latGrip))
+				driveForce := driveDir.Scale(b.Spec.Mass * accCmd).Add(lat.Scale(b.Spec.Mass * latGrip))
 				w.backend.ApplyForce(id, driveForce)
 
 				turnRate := b.Spec.TurnRate
@@ -719,9 +754,12 @@ func (w *World) stepSub(dt float64) {
 		if slope > 0.02 {
 			denom := math.Sqrt(1.0 + slope*slope)
 			slopeScale := 1.0
-			if slope > maxSlope {
-				// Stronger downhill slide on slopes steeper than maxSlope
+			if slope > bodyMaxSlope {
+				// Stronger downhill slide on slopes steeper than walkable limit
 				slopeScale = 1.35
+			} else if b.Spec.Foot {
+				// Bipedal walkers plant feet firmly on walkable slopes instead of rolling back like wheels
+				slopeScale = 0.35
 			}
 			fSlope := grad.Scale(-b.Spec.Mass * grav * slopeScale / denom)
 			w.backend.ApplyForce(id, fSlope)
@@ -730,14 +768,19 @@ func (w *World) stepSub(dt float64) {
 		// Stage 2b: Simple anisotropic dry ground friction for grounded non-driving bodies.
 		// Intact tracked/wheeled vehicles roll much more freely along their heading (forward/back)
 		// than sideways across their treads/tires; dead wrecks and metal debris scrape isotropically.
-		if !b.HasDrive && slope <= maxSlope*1.05 {
+		if !b.HasDrive && slope <= bodyMaxSlope*1.05 {
 			fwd := vec.FromAngle(b.Angle)
 			lat := fwd.Perp()
 			vFwd := b.Vel.Dot(fwd)
 			vLat := b.Vel.Dot(lat)
 
 			var muFwd, muLat, angMu float64
-			if b.Spec.Rolling {
+			if b.Spec.Foot {
+				// Bipedal walkers plant feet isotropically and stop crisply without vehicle coasting
+				muFwd = 1.65 * fric
+				muLat = 1.65 * fric
+				angMu = 1.80 * fric
+			} else if b.Spec.Rolling {
 				// Roundish loose boulders & stone chunks roll isotropically with low rolling resistance
 				// (heavy/medium tanks can shove them, light tanks bounce off, steep slopes make them roll)
 				muFwd = 0.28 * fric
@@ -776,13 +819,17 @@ func (w *World) stepSub(dt float64) {
 		}
 
 		// Stage 1: Drive force & steering torque (grounded non-sinking units only)
-		if b.HasDrive && slope <= maxSlope*1.05 {
+		if b.HasDrive && slope <= bodyMaxSlope*1.05 {
 			speedMult := surfaceSpeedMult(surf, b.Spec.SizeClass, b.Spec.Wheeled)
 			if surf.Name == "water" {
 				speedMult = 0.78
 			}
 			targetSpeed := b.DriveSpeed * speedMult
 			fwd := vec.FromAngle(b.Angle)
+			if b.Spec.Foot {
+				// Bipedal walkers step immediately in any 360° direction without hull-pivot delay
+				fwd = vec.FromAngle(b.DesiredDir)
+			}
 			lat := fwd.Perp()
 
 			curFwd := b.Vel.Dot(fwd)
@@ -802,14 +849,18 @@ func (w *World) stepSub(dt float64) {
 			uphillComp := 0.0
 			if slope > 0.02 && b.DriveSpeed > 0.1 {
 				denom := math.Sqrt(1.0 + slope*slope)
-				if ug := (grav / denom) * grad.Dot(fwd); ug > 0 {
+				slopeFactor := 1.0
+				if b.Spec.Foot {
+					slopeFactor = 0.35
+				}
+				if ug := (grav * slopeFactor / denom) * grad.Dot(fwd); ug > 0 {
 					uphillComp = ug * 1.05
 				}
 			}
 			dragComp := math.Max(0, curFwd) * 0.35 * fric
 			drawbarMax := math.Max(18.0, maxAcc*2.0) + uphillComp + dragComp
 			accCmd := vec.Clamp((b.CmdSpeed-curFwd)*5.5+uphillComp+dragComp, -maxBrake, drawbarMax) * fric
-			// Tracked/wheeled lateral grip resists sideways skidding on slopes & turns independently of engine accel
+			// Tracked/wheeled/foot lateral grip resists sideways skidding on slopes & turns independently of engine accel
 			latCap := math.Max(14.0, maxBrake*1.25)
 			latGrip := vec.Clamp(-curLat*7.5*fric, -latCap, latCap)
 
@@ -880,7 +931,11 @@ func (w *World) stepSub(dt float64) {
 				impact := -b.VZ
 				grad := w.ter.GradientAt(b.Pos.X, b.Pos.Y)
 				slope := grad.Len()
-				if slope > maxSlope {
+				bodyMaxSlope := b.Spec.MaxSlope
+				if bodyMaxSlope <= 0 {
+					bodyMaxSlope = maxSlope
+				}
+				if slope > bodyMaxSlope {
 					// Never stick or clip into a sheer cliff face: deflect briskly downhill so
 					// falling hulls (including heavies) clear the cliff wall cleanly onto flat ground.
 					downhill := grad.Norm().Neg()
@@ -963,7 +1018,11 @@ func (w *World) stepSub(dt float64) {
 			goingOffBrink := slope > maxSlope
 			if drop > stepH || goingOffBrink {
 				b.Airborne = true
-				if slope > maxSlope {
+				bodyMaxSlope := b.Spec.MaxSlope
+				if bodyMaxSlope <= 0 {
+					bodyMaxSlope = maxSlope
+				}
+				if slope > bodyMaxSlope {
 					downhill := grad.Norm().Neg()
 					launchSpeed := math.Max(7.2, b.Spec.Radius*2.8)
 					if b.Vel.Dot(downhill) < launchSpeed {
@@ -1193,6 +1252,11 @@ func surfaceSpeedMult(s data.SurfaceDef, sc data.SizeClass, wheeled bool) float6
 		return s.Speed.Wheeled
 	}
 	switch sc {
+	case data.SizeXS:
+		if s.Speed.XS > 0 {
+			return s.Speed.XS
+		}
+		return s.Speed.S
 	case data.SizeS:
 		return s.Speed.S
 	case data.SizeM:

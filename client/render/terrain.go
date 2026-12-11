@@ -5,16 +5,19 @@ import (
 	"image/color"
 	"math"
 	"runtime"
+	"sync"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/data"
+	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/sim"
 	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
 const (
-	chunkSize = 64
+	chunkSize       = 64
+	maxAlbedoTexDim = 4096
 )
 
 const terrainVS = `#version 330
@@ -51,7 +54,7 @@ in vec2 fragTexCoord;
 in vec3 fragNormal;
 in vec4 fragLightSpace;
 
-uniform sampler2D texture0; // albedo + biome grain + sector tint
+uniform sampler2D texture0; // 2x2/unit high-res albedo RGB + A=lava emissive mask (1.0=normal, <1.0=molten lava)
 uniform sampler2D texture1; // R=baked terrain shadow, G=cliff edge/AO, B=water depth, A=shadow ceiling
 uniform sampler2D texture2; // real-time directional shadow depth map of 3D objects (bound via MapNormal)
 
@@ -63,9 +66,27 @@ uniform vec3 highTint;
 uniform vec3 cliffEdgeColor;
 uniform float shadowEnabled;
 uniform float shadowTexelSize;
+uniform float uTime;
 
 out vec4 finalColor;
 ` + glslShadowTapBilinear + `
+float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 float sampleShadowPCF(vec4 lightPos) {
     if (shadowEnabled < 0.5) return 1.0;
     vec3 proj = lightPos.xyz / max(lightPos.w, 0.0001);
@@ -92,12 +113,25 @@ float sampleShadowPCF(vec4 lightPos) {
 }
 
 void main() {
-    vec3 albedo = texture(texture0, fragTexCoord).rgb;
+    vec4 albedoSample = texture(texture0, fragTexCoord);
+    vec3 albedo = albedoSample.rgb;
+    float lavaEmissive = clamp((1.0 - albedoSample.a) * 1.275, 0.0, 1.0);
     vec3 cue = texture(texture1, fragTexCoord).rgb;
 
     float bakedShadow = cue.r; // 1.0 = sunlit, 0.0 = terrain cast shadow
     float cliffAO = cue.g;     // 1.0 = open, lower = cliff edge / base AO
     float waterMask = cue.b;   // > 0.05 = underwater
+
+    // Resolution-independent world-space procedural micro-detail with Nyquist fwidth distance fade
+    vec2 wp = fragWorldPos.xz;
+    float fw = max(length(fwidth(wp)), 0.001);
+    float fadeMed = 1.0 - smoothstep(0.18, 0.55, fw);
+    float fadeFine = 1.0 - smoothstep(0.06, 0.20, fw);
+    float nMed = vnoise2(wp * 2.4) - 0.5;
+    float nFine = vnoise2(wp * 7.5 + vec2(19.3, 7.1)) - 0.5;
+    float dryDetailMask = (1.0 - lavaEmissive) * (1.0 - smoothstep(0.05, 0.45, waterMask));
+    float micro = (nMed * 0.065 * fadeMed + nFine * 0.055 * fadeFine) * dryDetailMask;
+    albedo = clamp(albedo * (1.0 + micro), 0.0, 1.0);
 
     vec3 N = normalize(fragNormal);
     vec3 L = normalize(sunDir);
@@ -109,12 +143,13 @@ void main() {
     float bandPos = relH / max(1.0, heightBandInterval);
     float bandIdx = floor(bandPos);
     float bandSmooth = bandIdx + smoothstep(0.82, 1.0, fract(bandPos));
-    float bandT = clamp(bandSmooth * 0.17, 0.0, 0.56);
+    float bandT = clamp(bandSmooth * 0.17, 0.0, 0.56) * (1.0 - lavaEmissive);
     vec3 landCol = mix(albedo, highTint, bandT);
-    landCol *= (0.90 + clamp(bandSmooth * 0.07, 0.0, 0.24));
+    landCol *= mix(0.90 + clamp(bandSmooth * 0.07, 0.0, 0.24), 1.0, lavaEmissive);
 
     // 2. Hillshading from NW directional sun + combined real-time object & baked terrain shadows
-    float ndotl = clamp(dot(N, L), 0.0, 1.0);
+    float microLit = (nFine - nMed * 0.5) * 0.045 * fadeFine * dryDetailMask;
+    float ndotl = clamp(dot(N, L) + microLit, 0.0, 1.0);
     float dynShadow = sampleShadowPCF(fragLightSpace);
     float shadow = min(dynShadow, bakedShadow);
 
@@ -133,22 +168,29 @@ void main() {
         float distMajor = abs(fract(mCoord + 0.5) - 0.5) / max(fwidth(mCoord), 0.0001);
         float majorLine = 1.0 - smoothstep(0.55, 1.45, distMajor);
 
-        float flatMask = 1.0 - smoothstep(0.42, 0.75, slope);
+        float flatMask = (1.0 - smoothstep(0.42, 0.75, slope)) * (1.0 - lavaEmissive);
         float dryMask = smoothstep(waterLevel + 0.05, waterLevel + 0.35, h);
         landCol *= 1.0 - minorLine * 0.085 * flatMask * dryMask;
         landCol *= 1.0 - majorLine * 0.14 * flatMask * dryMask;
     }
 
     // 4. Cliff crest dark outline + darkened base AO band
-    float cliffFactor = clamp(1.0 - cliffAO, 0.0, 1.0);
+    float cliffFactor = clamp(1.0 - cliffAO, 0.0, 1.0) * (1.0 - lavaEmissive);
     landCol = mix(landCol, cliffEdgeColor, cliffFactor * 0.75);
 
     // 5. Damp shoreline darkening & subtle underwater bed attenuation (translucent water plane draws over this)
-    float dampShore = (1.0 - smoothstep(0.0, 0.55, abs(h - waterLevel))) * step(h, waterLevel + 0.55);
+    float dampShore = (1.0 - smoothstep(0.0, 0.55, abs(h - waterLevel))) * step(h, waterLevel + 0.55) * (1.0 - lavaEmissive);
     landCol *= (1.0 - dampShore * 0.18);
     if (h < waterLevel) {
         float subT = clamp((waterLevel - h) / 2.6, 0.0, 1.0);
         landCol = mix(landCol, landCol * vec3(0.62, 0.74, 0.80), subT);
+    }
+
+    // 6. Emissive molten lava glow unaffected by darkness/shadows, with gentle heat pulse
+    if (lavaEmissive > 0.005) {
+        float pulse = 0.88 + 0.12 * sin(uTime * 2.4 + wp.x * 0.45 - wp.y * 0.38);
+        vec3 emissiveCol = albedo * (1.26 * pulse) + vec3(0.18, 0.07, 0.0) * lavaEmissive * pulse;
+        landCol = mix(landCol, emissiveCol, lavaEmissive);
     }
 
     finalColor = vec4(clamp(landCol, 0.0, 1.0), 1.0);
@@ -184,6 +226,8 @@ type TerrainRenderer struct {
 
 	shader             rl.Shader
 	material           rl.Material
+	albedoImg          *image.RGBA
+	albedoScale        int
 	albedoTex          rl.Texture2D
 	cueTex             rl.Texture2D
 	lastSurfaceVersion uint64
@@ -197,6 +241,7 @@ type TerrainRenderer struct {
 	locLightVP         int32
 	locShadowEnabled   int32
 	locShadowTexelSize int32
+	locTime            int32
 	cameraPitchDeg     float64
 
 	VisibleChunks int
@@ -245,6 +290,7 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	tr.locLightVP = rl.GetShaderLocation(tr.shader, "lightVP")
 	tr.locShadowEnabled = rl.GetShaderLocation(tr.shader, "shadowEnabled")
 	tr.locShadowTexelSize = rl.GetShaderLocation(tr.shader, "shadowTexelSize")
+	tr.locTime = rl.GetShaderLocation(tr.shader, "uTime")
 
 	// Set static shader uniforms from physics.json and biome palette
 	// Map sim sunDir (X east, Y south, Z up) to raylib (X east, Y up, Z south)
@@ -261,14 +307,17 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	rl.SetShaderValue(tr.shader, tr.locHighTint, rgbToFloat3(biome.HighTint), rl.ShaderUniformVec3)
 	rl.SetShaderValue(tr.shader, tr.locCliffEdgeCol, rgbToFloat3(biome.CliffEdge), rl.ShaderUniformVec3)
 
-	// 2. Build natural terrain albedo texture (no sector color tinting) and shadow/cliff-AO/water cue texture
-	albedoImg := buildBaseAlbedoImage(ter, gd)
+	// 2. Build 4x (2x2/unit) high-res natural terrain albedo texture and 1x1 shadow/cliff-AO/water cue texture
+	tr.albedoScale = terrainAlbedoScale(ter.Width, ter.Height)
+	tr.albedoImg = buildBaseAlbedoImage(ter, gd)
 	cueImg := buildCueImage(ter, gd)
 
-	tr.albedoTex = uploadRGBA(albedoImg)
+	tr.albedoTex = uploadRGBA(tr.albedoImg)
 	tr.cueTex = uploadRGBA(cueImg)
 	tr.lastSurfaceVersion = ter.SurfaceVersion
-	rl.SetTextureFilter(tr.albedoTex, rl.FilterBilinear)
+	_, _, _, _, _ = ter.ConsumeDirtySurfaceRect()
+	rl.GenTextureMipmaps(&tr.albedoTex)
+	rl.SetTextureFilter(tr.albedoTex, rl.FilterTrilinear)
 	rl.SetTextureWrap(tr.albedoTex, rl.WrapClamp)
 	rl.SetTextureFilter(tr.cueTex, rl.FilterBilinear)
 	rl.SetTextureWrap(tr.cueTex, rl.WrapClamp)
@@ -340,9 +389,24 @@ func (tr *TerrainRenderer) DrawShadowPass(_ sim.View, _ *ShadowMap, _, _, _, _, 
 func (tr *TerrainRenderer) Draw(view sim.View, sm *ShadowMap, minX, minY, maxX, maxY, orthoHeight, timeSec float64) {
 	ter := view.Terrain()
 	if ter != nil && ter.SurfaceVersion != tr.lastSurfaceVersion {
-		albedoImg := buildBaseAlbedoImage(ter, view.GameData())
-		rl.UpdateTexture(tr.albedoTex, albedoImg.Pix)
+		gd := view.GameData()
+		minX, minY, maxX, maxY, ok := ter.ConsumeDirtySurfaceRect()
+		if ok && tr.albedoImg != nil && tr.albedoScale > 0 {
+			subPix, rect := updateBaseAlbedoRect(tr.albedoImg, ter, gd, tr.albedoScale, minX, minY, maxX, maxY)
+			if len(subPix) > 0 && rect.Width > 0 && rect.Height > 0 {
+				rl.UpdateTextureRec(tr.albedoTex, rect, subPix)
+				rl.GenTextureMipmaps(&tr.albedoTex)
+			}
+		} else {
+			tr.albedoScale = terrainAlbedoScale(ter.Width, ter.Height)
+			tr.albedoImg = buildBaseAlbedoImage(ter, gd)
+			rl.UpdateTexture(tr.albedoTex, tr.albedoImg.Pix)
+			rl.GenTextureMipmaps(&tr.albedoTex)
+		}
 		tr.lastSurfaceVersion = ter.SurfaceVersion
+	}
+	if tr.locTime >= 0 {
+		rl.SetShaderValue(tr.shader, tr.locTime, []float32{float32(timeSec)}, rl.ShaderUniformFloat)
 	}
 	ident := rl.MatrixIdentity()
 
@@ -491,70 +555,848 @@ func buildChunkMesh(ter *terrain.Terrain, x0, y0, x1, y1, step int) meshBuf {
 	return meshBuf{mesh: m}
 }
 
-func buildBaseAlbedoImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
+type surfaceKind uint8
+
+const (
+	surfGround surfaceKind = iota
+	surfRoad
+	surfMud
+	surfSand
+	surfSnow
+	surfRock
+	surfRubble
+	surfWater
+	surfLava
+	surfDirtRoad
+	surfMarsh
+	surfConcrete
+	surfScorched
+)
+
+type albedoPalette struct {
+	colors      [16][3]float64
+	kinds       [16]surfaceKind
+	isSlopeBase [16]bool
+	isManmade   [16]bool
+	baseRGB     [3]float64
+	roadRGB     [3]float64
+	rockRGB     [3]float64
+	sandRGB     [3]float64
+	mudRGB      [3]float64
+	waterRGB    [3]float64
+	waterDeep   [3]float64
+	gentleMax   float64
+	maxSlope    float64
+	waterLevel  float64
+	maxID       uint8
+}
+
+// terrainAlbedoScale chooses the high-resolution albedo scale (2x2 texels per world unit,
+// i.e. 4x total pixels) for all maps up to 2048x2048, capping texture dimensions at 4096.
+func terrainAlbedoScale(w, h int) int {
+	if w <= 0 || h <= 0 {
+		return 1
+	}
+	if w*2 <= maxAlbedoTexDim && h*2 <= maxAlbedoTexDim {
+		return 2
+	}
+	return 1
+}
+
+func surfaceKindFromName(name string) surfaceKind {
+	switch name {
+	case "road":
+		return surfRoad
+	case "mud":
+		return surfMud
+	case "sand":
+		return surfSand
+	case "snow":
+		return surfSnow
+	case "rock":
+		return surfRock
+	case "rubble":
+		return surfRubble
+	case "water":
+		return surfWater
+	case "lava":
+		return surfLava
+	case "dirt_road":
+		return surfDirtRoad
+	case "marsh":
+		return surfMarsh
+	case "concrete":
+		return surfConcrete
+	case "scorched":
+		return surfScorched
+	default:
+		return surfGround
+	}
+}
+
+func rgbToF64(c data.RGB) [3]float64 {
+	return [3]float64{float64(c[0]), float64(c[1]), float64(c[2])}
+}
+
+func buildAlbedoPalette(ter *terrain.Terrain, gd *data.GameData) albedoPalette {
 	biome := gd.Surfaces.Biome(ter.Biome)
-	w, h := ter.Width, ter.Height
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-
-	baseRGB := biome.Colors[biome.BaseSurface]
-	rockRGB, hasRock := biome.Colors["rock"]
-	if !hasRock {
-		rockRGB = baseRGB
+	baseCol := biome.Colors[biome.BaseSurface]
+	if baseCol == (data.RGB{}) {
+		baseCol = data.RGB{94, 132, 74}
 	}
-	sandRGB, hasSand := biome.Colors["sand"]
-	if !hasSand {
-		sandRGB = baseRGB
+	pal := albedoPalette{
+		baseRGB:    rgbToF64(baseCol),
+		gentleMax:  gd.Physics.GentleMaxSlope,
+		maxSlope:   gd.Physics.MaxSlope,
+		waterLevel: ter.WaterLevel,
 	}
-	mudRGB, hasMud := biome.Colors["mud"]
-	if !hasMud {
-		mudRGB = sandRGB
+	if pal.gentleMax <= 0 {
+		pal.gentleMax = 0.35
+	}
+	if pal.maxSlope <= pal.gentleMax {
+		pal.maxSlope = 0.72
 	}
 
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			sDef := ter.SurfaceAt(float64(x), float64(y))
-			hVal := float64(ter.Heights[y*w+x])
+	pick := func(name string, fallback [3]float64) [3]float64 {
+		if c, ok := biome.Colors[name]; ok && c != (data.RGB{}) {
+			return rgbToF64(c)
+		}
+		return fallback
+	}
+	pal.roadRGB = pick("road", [3]float64{94, 96, 100})
+	pal.rockRGB = pick("rock", pal.baseRGB)
+	pal.sandRGB = pick("sand", pal.baseRGB)
+	pal.mudRGB = pick("mud", pal.sandRGB)
+	pal.waterRGB = pick("water", [3]float64{42, 98, 146})
+	if biome.WaterDeep != (data.RGB{}) {
+		pal.waterDeep = rgbToF64(biome.WaterDeep)
+	} else {
+		pal.waterDeep = [3]float64{24, 62, 102}
+	}
 
-			var r, g, b float64
-			if sDef.Name == "water" || hVal < ter.WaterLevel {
-				// Paint natural sandy-to-silty riverbed underneath the translucent water plane
-				bedT := vec.Clamp((ter.WaterLevel-hVal)/2.4, 0.0, 1.0)
-				r = vec.Lerp(float64(sandRGB[0]), float64(mudRGB[0]), bedT)
-				g = vec.Lerp(float64(sandRGB[1]), float64(mudRGB[1]), bedT)
-				b = vec.Lerp(float64(sandRGB[2]), float64(mudRGB[2]), bedT)
-			} else if sDef.Name == biome.BaseSurface || sDef.Name == "rock" || sDef.Name == "ground" {
-				// Blend grass/base -> rock smoothly per pixel from continuous slope rather than
-				// snapping to discrete 2x2 surface-grid cells along ramps and cliffs.
-				sl := ter.SlopeAt(float64(x), float64(y))
-				rockT := vec.Smoothstep(gd.Physics.GentleMaxSlope*1.10, gd.Physics.MaxSlope*1.05, sl)
-				r = vec.Lerp(float64(baseRGB[0]), float64(rockRGB[0]), rockT)
-				g = vec.Lerp(float64(baseRGB[1]), float64(rockRGB[1]), rockT)
-				b = vec.Lerp(float64(baseRGB[2]), float64(rockRGB[2]), rockT)
-			} else {
-				rgb, ok := biome.Colors[sDef.Name]
-				if !ok {
-					rgb = baseRGB
-				}
-				r, g, b = float64(rgb[0]), float64(rgb[1]), float64(rgb[2])
-			}
+	for i := range pal.colors {
+		pal.colors[i] = pal.baseRGB
+		pal.kinds[i] = surfGround
+	}
 
-			// Subtle deterministic organic grain on land & riverbed so surfaces feel tactile, not plastic
-			if sDef.Name != "lava" {
-				grain := hashNoise(x, y) * 7.0
-				r += grain
-				g += grain
-				b += grain * 0.8
-			}
-
-			img.SetRGBA(x, y, color.RGBA{
-				R: clampByte(r),
-				G: clampByte(g),
-				B: clampByte(b),
-				A: 255,
-			})
+	for id, sDef := range gd.Surfaces.ByID {
+		if id >= len(pal.colors) {
+			break
+		}
+		if sDef.Name == "" {
+			continue
+		}
+		k := surfaceKindFromName(sDef.Name)
+		pal.kinds[id] = k
+		pal.colors[id] = pick(sDef.Name, pal.baseRGB)
+		if (sDef.Name == biome.BaseSurface || sDef.Name == "ground") && k != surfRock {
+			pal.isSlopeBase[id] = true
+		}
+		if k == surfRoad || k == surfConcrete {
+			pal.isManmade[id] = true
+		}
+		if uint8(id) > pal.maxID {
+			pal.maxID = uint8(id)
 		}
 	}
+	return pal
+}
+
+func buildBaseAlbedoImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
+	scale := terrainAlbedoScale(ter.Width, ter.Height)
+	imgW := ter.Width * scale
+	imgH := ter.Height * scale
+	img := image.NewRGBA(image.Rect(0, 0, imgW, imgH))
+	buildBaseAlbedoRect(img, ter, gd, scale, 0, 0, imgW, imgH)
 	return img
+}
+
+// updateBaseAlbedoRect recomputes only the texels covering world bounds [minX..maxX] x [minY..maxY]
+// into dst, returning a tightly packed RGBA byte slice and raylib Rectangle for rl.UpdateTextureRec.
+func updateBaseAlbedoRect(
+	dst *image.RGBA,
+	ter *terrain.Terrain,
+	gd *data.GameData,
+	scale int,
+	minX, minY, maxX, maxY int,
+) ([]byte, rl.Rectangle) {
+	if dst == nil || ter == nil || gd == nil || scale <= 0 {
+		return nil, rl.Rectangle{}
+	}
+	imgW := dst.Bounds().Dx()
+	imgH := dst.Bounds().Dy()
+	tx0 := clampInt(minX*scale, 0, imgW)
+	ty0 := clampInt(minY*scale, 0, imgH)
+	tx1 := clampInt((maxX+1)*scale, 0, imgW)
+	ty1 := clampInt((maxY+1)*scale, 0, imgH)
+	if tx1 <= tx0 || ty1 <= ty0 {
+		return nil, rl.Rectangle{}
+	}
+
+	buildBaseAlbedoRect(dst, ter, gd, scale, tx0, ty0, tx1, ty1)
+
+	subW := tx1 - tx0
+	subH := ty1 - ty0
+	subPix := make([]byte, subW*subH*4)
+	rowBytes := subW * 4
+	for row := 0; row < subH; row++ {
+		srcOff := (ty0+row)*dst.Stride + tx0*4
+		copy(subPix[row*rowBytes:(row+1)*rowBytes], dst.Pix[srcOff:srcOff+rowBytes])
+	}
+	rect := rl.NewRectangle(float32(tx0), float32(ty0), float32(subW), float32(subH))
+	return subPix, rect
+}
+
+// buildBaseAlbedoRect renders high-resolution (scale x scale per world unit) terrain albedo into
+// dst over the half-open texel rectangle [tx0, tx1) x [ty0, ty1).
+func buildBaseAlbedoRect(dst *image.RGBA, ter *terrain.Terrain, gd *data.GameData, scale, tx0, ty0, tx1, ty1 int) {
+	if dst == nil || ter == nil || gd == nil || scale <= 0 {
+		return
+	}
+	imgW := dst.Bounds().Dx()
+	imgH := dst.Bounds().Dy()
+	tx0 = clampInt(tx0, 0, imgW)
+	ty0 = clampInt(ty0, 0, imgH)
+	tx1 = clampInt(tx1, 0, imgW)
+	ty1 = clampInt(ty1, 0, imgH)
+	if tx1 <= tx0 || ty1 <= ty0 {
+		return
+	}
+
+	pal := buildAlbedoPalette(ter, gd)
+	invScale := 1.0 / float64(scale)
+	rows := ty1 - ty0
+	cols := tx1 - tx0
+
+	renderRows := func(yStart, yEnd int) {
+		for ty := yStart; ty < yEnd; ty++ {
+			wy := (float64(ty) + 0.5) * invScale
+			rowOff := ty * dst.Stride
+			for tx := tx0; tx < tx1; tx++ {
+				wx := (float64(tx) + 0.5) * invScale
+				c := evalAlbedoTexel(ter, &pal, tx, ty, wx, wy)
+				off := rowOff + tx*4
+				dst.Pix[off+0] = c.R
+				dst.Pix[off+1] = c.G
+				dst.Pix[off+2] = c.B
+				dst.Pix[off+3] = c.A
+			}
+		}
+	}
+
+	// Parallelize large full/regional builds across CPU cores while keeping small dirty rects zero-overhead.
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 1 && rows >= 64 && rows*cols >= 65536 {
+		if workers > rows {
+			workers = rows
+		}
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for wi := 0; wi < workers; wi++ {
+			r0 := ty0 + (rows*wi)/workers
+			r1 := ty0 + (rows*(wi+1))/workers
+			go func(a, b int) {
+				defer wg.Done()
+				renderRows(a, b)
+			}(r0, r1)
+		}
+		wg.Wait()
+	} else {
+		renderRows(ty0, ty1)
+	}
+}
+
+func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, wy float64) color.RGBA {
+	const cellSize = float64(mapfmt.SurfaceCellSize)
+	const invCell = 1.0 / cellSize
+
+	surfCols := ter.SurfCols
+	surfRows := ter.SurfRows
+	surfs := ter.Surfaces
+
+	sampleSurfID := func(cx, cy int) uint8 {
+		if cx < 0 {
+			cx = 0
+		} else if cx >= surfCols {
+			cx = surfCols - 1
+		}
+		if cy < 0 {
+			cy = 0
+		} else if cy >= surfRows {
+			cy = surfRows - 1
+		}
+		id := surfs[cy*surfCols+cx]
+		if id > pal.maxID {
+			return 0
+		}
+		return id
+	}
+
+	// 1. Check unwarped bilinear man-made weight (road/concrete) so warp reduces smoothly
+	// from +/-0.45u on natural terrain to +/-0.12u along crisp paved roads & concrete slabs.
+	ugx := wx*invCell - 0.5
+	ugy := wy*invCell - 0.5
+	ucx0 := int(math.Floor(ugx))
+	ucy0 := int(math.Floor(ugy))
+	ufx := ugx - float64(ucx0)
+	ufy := ugy - float64(ucy0)
+
+	uid00 := sampleSurfID(ucx0, ucy0)
+	uid10 := sampleSurfID(ucx0+1, ucy0)
+	uid01 := sampleSurfID(ucx0, ucy0+1)
+	uid11 := sampleSurfID(ucx0+1, ucy0+1)
+
+	warpAmp := 0.45
+	if pal.isManmade[uid00] || pal.isManmade[uid10] || pal.isManmade[uid01] || pal.isManmade[uid11] {
+		manmadeW := 0.0
+		if pal.isManmade[uid00] {
+			manmadeW += (1.0 - ufx) * (1.0 - ufy)
+		}
+		if pal.isManmade[uid10] {
+			manmadeW += ufx * (1.0 - ufy)
+		}
+		if pal.isManmade[uid01] {
+			manmadeW += (1.0 - ufx) * ufy
+		}
+		if pal.isManmade[uid11] {
+			manmadeW += ufx * ufy
+		}
+		warpAmp = vec.Lerp(0.45, 0.12, vec.Smoothstep(0.0, 0.35, manmadeW))
+	}
+
+	// 2. Multi-frequency deterministic domain warp for organic curved transitions
+	warpX := (valueNoise2D(wx*0.28, wy*0.28, 11)*0.68 + valueNoise2D(wx*0.72, wy*0.72, 37)*0.32) * warpAmp
+	warpY := (valueNoise2D(wx*0.28, wy*0.28, 73)*0.68 + valueNoise2D(wx*0.72, wy*0.72, 109)*0.32) * warpAmp
+
+	swx := wx + warpX
+	swy := wy + warpY
+
+	gx := swx*invCell - 0.5
+	gy := swy*invCell - 0.5
+	cx0 := int(math.Floor(gx))
+	cy0 := int(math.Floor(gy))
+	fx := gx - float64(cx0)
+	fy := gy - float64(cy0)
+
+	id00 := sampleSurfID(cx0, cy0)
+	id10 := sampleSurfID(cx0+1, cy0)
+	id01 := sampleSurfID(cx0, cy0+1)
+	id11 := sampleSurfID(cx0+1, cy0+1)
+
+	hVal := sampleHeightFast(ter.Heights, ter.Width, ter.Height, wx, wy)
+
+	var r, g, b float64
+	var lavaEmissive float64
+	var roadW, dirtRoadW, concW, lavaW float64
+
+	// Fast path when all 4 warped cell corners share the exact same surface ID
+	if id00 == id10 && id00 == id01 && id00 == id11 {
+		k := pal.kinds[id00]
+		slope := 0.0
+		if k != surfRoad && k != surfConcrete && k != surfLava {
+			slope = sampleSlopeFast(ter.Heights, ter.Width, ter.Height, wx, wy)
+		}
+		r, g, b, lavaEmissive = evalSurfaceColor(pal, id00, k, 1.0, tx, ty, wx, wy, hVal, slope)
+		switch k {
+		case surfRoad:
+			roadW = 1.0
+		case surfDirtRoad:
+			dirtRoadW = 1.0
+		case surfConcrete:
+			concW = 1.0
+		case surfLava:
+			lavaW = 1.0
+		}
+	} else {
+		// Accumulate bilinear weights across up to 4 unique surfaces (zero allocations)
+		w00 := (1.0 - fx) * (1.0 - fy)
+		w10 := fx * (1.0 - fy)
+		w01 := (1.0 - fx) * fy
+		w11 := fx * fy
+
+		var uIDs [4]uint8
+		var uWts [4]float64
+		nUnique := 0
+		addCorner := func(id uint8, w float64) {
+			if w <= 1e-6 {
+				return
+			}
+			for i := 0; i < nUnique; i++ {
+				if uIDs[i] == id {
+					uWts[i] += w
+					return
+				}
+			}
+			uIDs[nUnique] = id
+			uWts[nUnique] = w
+			nUnique++
+		}
+		addCorner(id00, w00)
+		addCorner(id10, w10)
+		addCorner(id01, w01)
+		addCorner(id11, w11)
+
+		needSlope := false
+		for i := 0; i < nUnique; i++ {
+			k := pal.kinds[uIDs[i]]
+			if k != surfRoad && k != surfConcrete && k != surfLava {
+				needSlope = true
+				break
+			}
+		}
+		slope := 0.0
+		if needSlope {
+			slope = sampleSlopeFast(ter.Heights, ter.Width, ter.Height, wx, wy)
+		}
+
+		for i := 0; i < nUnique; i++ {
+			id := uIDs[i]
+			w := uWts[i]
+			k := pal.kinds[id]
+			sr, sg, sb, em := evalSurfaceColor(pal, id, k, w, tx, ty, wx, wy, hVal, slope)
+			r += sr * w
+			g += sg * w
+			b += sb * w
+			lavaEmissive += em * w
+			switch k {
+			case surfRoad:
+				roadW += w
+			case surfDirtRoad:
+				dirtRoadW += w
+			case surfConcrete:
+				concW += w
+			case surfLava:
+				lavaW += w
+			}
+		}
+	}
+
+	// 3. Crisp surface-edge shoulders/verges along road, dirt_road, and concrete borders
+	if roadW > 0.18 && roadW < 0.72 {
+		curb := vec.Smoothstep(0.20, 0.40, roadW) * (1.0 - vec.Smoothstep(0.48, 0.68, roadW))
+		gravel := hashNoise(tx, ty)*6.0 + valueNoise2D(wx*1.8, wy*1.8, 211)*4.0
+		cr := vec.Lerp(pal.roadRGB[0], 186.0, 0.48) + gravel
+		cg := vec.Lerp(pal.roadRGB[1], 182.0, 0.48) + gravel
+		cb := vec.Lerp(pal.roadRGB[2], 172.0, 0.48) + gravel*0.85
+		mixT := curb * 0.52
+		r = vec.Lerp(r, cr, mixT)
+		g = vec.Lerp(g, cg, mixT)
+		b = vec.Lerp(b, cb, mixT)
+	}
+	if dirtRoadW > 0.16 && dirtRoadW < 0.72 {
+		verge := vec.Smoothstep(0.16, 0.38, dirtRoadW) * (1.0 - vec.Smoothstep(0.48, 0.72, dirtRoadW))
+		dust := hashNoise(tx, ty) * 4.0
+		r += (13.0 + dust) * verge * 0.65
+		g += (11.0 + dust) * verge * 0.65
+		b += (6.0 + dust*0.7) * verge * 0.65
+	}
+	if concW > 0.22 && concW < 0.66 {
+		bevel := vec.Smoothstep(0.24, 0.42, concW) * (1.0 - vec.Smoothstep(0.48, 0.66, concW))
+		r += 14.0 * bevel * 0.55
+		g += 14.0 * bevel * 0.55
+		b += 13.0 * bevel * 0.55
+	}
+
+	// 4. Smooth sandy-to-silty underwater riverbed transition below WaterLevel
+	if hVal < pal.waterLevel && lavaW < 0.5 {
+		subMask := vec.Smoothstep(pal.waterLevel, pal.waterLevel-0.35, hVal) * (1.0 - lavaW)
+		br, bg, bb := evalRiverbedColor(pal, tx, ty, wx, wy, hVal)
+		r = vec.Lerp(r, br, subMask)
+		g = vec.Lerp(g, bg, subMask)
+		b = vec.Lerp(b, bb, subMask)
+		lavaEmissive *= (1.0 - subMask)
+	}
+
+	alpha := uint8(255)
+	if lavaEmissive > 0.004 {
+		alpha = clampByte(255.0 - vec.Clamp(lavaEmissive, 0.0, 1.0)*200.0)
+	}
+
+	return color.RGBA{
+		R: clampByte(r),
+		G: clampByte(g),
+		B: clampByte(b),
+		A: alpha,
+	}
+}
+
+func evalRiverbedColor(pal *albedoPalette, tx, ty int, wx, wy, hVal float64) (float64, float64, float64) {
+	bedT := vec.Clamp((pal.waterLevel-hVal)/2.4, 0.0, 1.0)
+	r := vec.Lerp(pal.sandRGB[0], pal.mudRGB[0], bedT)
+	g := vec.Lerp(pal.sandRGB[1], pal.mudRGB[1], bedT)
+	b := vec.Lerp(pal.sandRGB[2], pal.mudRGB[2], bedT)
+
+	// Subtle deep-channel cool silt tint
+	coolT := bedT * 0.16
+	r = vec.Lerp(r, pal.waterDeep[0], coolT)
+	g = vec.Lerp(g, pal.waterDeep[1], coolT)
+	b = vec.Lerp(b, pal.waterDeep[2], coolT)
+
+	// Subtle riverbed pebbles & current ripples
+	ripple := valueNoise2D(wx*0.55, wy*0.55, 801)*6.5 + hashNoise(tx, ty)*5.0
+	return r + ripple, g + ripple*0.95, b + ripple*0.85
+}
+
+func evalRockColor(pal *albedoPalette, base [3]float64, tx, ty int, wx, wy, hVal float64) (float64, float64, float64) {
+	// Layered geological cliff strata modulated by elevation + horizontal warp
+	strataWarp := valueNoise2D(wx*0.14, wy*0.14, 601)*1.4 + valueNoise2D(wx*0.45, wy*0.45, 602)*0.45
+	strata := math.Sin((hVal*1.35 + strataWarp) * 2.2)
+
+	// Dark fractured slate crevices
+	crev1 := math.Abs(valueNoise2D(wx*0.65+strataWarp*0.3, wy*0.65, 603))
+	crev2 := math.Abs(valueNoise2D(wx*1.45, wy*1.45-strataWarp*0.2, 604))
+	crevice := vec.Smoothstep(0.18, 0.02, crev1)*0.65 + vec.Smoothstep(0.14, 0.02, crev2)*0.35
+
+	grain := hashNoise(tx, ty) * 6.5
+	r := base[0] + strata*11.0 - crevice*28.0 + grain
+	g := base[1] + strata*10.5 - crevice*27.0 + grain
+	b := base[2] + strata*9.5 - crevice*25.0 + grain*0.9
+	return r, g, b
+}
+
+func evalSurfaceColor(
+	pal *albedoPalette,
+	id uint8,
+	k surfaceKind,
+	weight float64,
+	tx, ty int,
+	wx, wy, hVal, slope float64,
+) (r, g, b, emissive float64) {
+	base := pal.colors[id]
+	fine := hashNoise(tx, ty)
+
+	switch k {
+	case surfGround:
+		// Multi-scale organic meadow mottling: broad 14u tonal patches + medium 4u clover/soil + 0.5u grass tufts
+		broad := valueNoise2D(wx*0.072, wy*0.072, 101)
+		med := valueNoise2D(wx*0.26, wy*0.26, 102)
+		tuft := valueNoise2D(wx*1.85, wy*1.85, 103)
+		r = base[0] + broad*10.0 + med*5.5 + tuft*4.0 + fine*4.5
+		g = base[1] + broad*12.5 + med*7.0 + tuft*5.5 + fine*5.0
+		b = base[2] + broad*4.5 + med*3.0 + tuft*2.5 + fine*3.2
+
+	case surfRoad:
+		// Dark paved asphalt aggregate + worn lighter tire tracks + weathered micro-cracks
+		agg := fine*5.5 + valueNoise2D(wx*1.65, wy*1.65, 201)*3.5
+		macro := valueNoise2D(wx*0.18, wy*0.18, 205) * 5.0
+		r = base[0] + agg + macro
+		g = base[1] + agg + macro
+		b = base[2] + agg*0.95 + macro*0.95
+
+		// Subtle worn lighter tire track band inside roadbed
+		if weight > 0.62 {
+			trackZone := vec.Smoothstep(0.64, 0.78, weight) * (1.0 - 0.55*vec.Smoothstep(0.92, 1.0, weight))
+			trackMod := 0.7 + 0.3*valueNoise2D(wx*0.35, wy*0.35, 204)
+			wear := trackZone * trackMod * 9.5
+			r += wear
+			g += wear
+			b += wear * 0.9
+		}
+		// Subtle weathered asphalt micro-cracks
+		crackN := math.Abs(valueNoise2D(wx*0.85, wy*0.85, 203))
+		if crackN < 0.085 {
+			crack := vec.Smoothstep(0.085, 0.015, crackN) * 15.0
+			r -= crack
+			g -= crack
+			b -= crack * 0.95
+		}
+
+	case surfDirtRoad:
+		// Warm earthy packed-gravel grain + compacted darker wheel ruts + broad dusty variation
+		gravel := fine*7.0 + valueNoise2D(wx*1.4, wy*1.4, 901)*5.5
+		broad := valueNoise2D(wx*0.16, wy*0.16, 903) * 7.5
+		r = base[0] + gravel + broad
+		g = base[1] + gravel*0.9 + broad*0.85
+		b = base[2] + gravel*0.75 + broad*0.65
+
+		if weight > 0.62 {
+			rutZone := vec.Smoothstep(0.62, 0.76, weight) * (1.0 - vec.Smoothstep(0.88, 0.99, weight))
+			rutMod := 0.65 + 0.35*valueNoise2D(wx*0.32, wy*0.32, 902)
+			r -= rutZone * rutMod * 14.0
+			g -= rutZone * rutMod * 12.5
+			b -= rutZone * rutMod * 10.0
+			if weight > 0.94 {
+				crown := vec.Smoothstep(0.94, 1.0, weight) * 5.0
+				r += crown
+				g += crown * 0.9
+				b += crown * 0.6
+			}
+		}
+
+	case surfMud:
+		// Rich boggy soil with wet glossy puddle mottling & cool sky reflection tint in hollows
+		pool := valueNoise2D(wx*0.24, wy*0.24, 301)*0.65 + valueNoise2D(wx*0.58, wy*0.58, 302)*0.35
+		clod := valueNoise2D(wx*1.5, wy*1.5, 303)*4.5 + fine*5.5
+		r = base[0] + clod
+		g = base[1] + clod*0.88
+		b = base[2] + clod*0.75
+		if pool < -0.10 {
+			wet := vec.Smoothstep(-0.10, -0.55, pool)
+			r += -19.0*wet + 2.0*wet
+			g += -15.0*wet + 7.0*wet
+			b += -9.0*wet + 15.0*wet
+		} else if pool > 0.12 {
+			dry := vec.Smoothstep(0.12, 0.58, pool)
+			r += 11.0 * dry
+			g += 9.0 * dry
+			b += 5.5 * dry
+		}
+
+	case surfMarsh:
+		// Deep olive-peat wetland patches with dark shallow water pockets & brighter sedge/reed tufts
+		bog := valueNoise2D(wx*0.30, wy*0.30, 1001)*0.60 + valueNoise2D(wx*0.75, wy*0.75, 1002)*0.40
+		r = base[0] + fine*4.5
+		g = base[1] + fine*5.0
+		b = base[2] + fine*3.8
+		if bog < -0.10 {
+			poolT := vec.Smoothstep(-0.10, -0.52, bog) * 0.65
+			r = vec.Lerp(r, pal.waterDeep[0]*0.95+10.0, poolT)
+			g = vec.Lerp(g, pal.waterDeep[1]*0.90+12.0, poolT)
+			b = vec.Lerp(b, pal.waterDeep[2]*0.70+6.0, poolT)
+		}
+		reed := valueNoise2D(wx*1.9, wy*1.9, 1003)
+		if reed > 0.30 && bog > -0.18 {
+			tuft := vec.Smoothstep(0.30, 0.78, reed)
+			r += 17.0 * tuft
+			g += 24.0 * tuft
+			b += 8.0 * tuft
+		}
+
+	case surfSand:
+		// Wind-swept directional dune ripples + broad dune sweep + fine bright silica grain
+		warp := valueNoise2D(wx*0.18, wy*0.18, 401)
+		ripple := math.Sin(wx*0.70 + wy*0.45 + warp*2.2)
+		dune := valueNoise2D(wx*0.06, wy*0.06, 402) * 8.0
+		glint := 0.0
+		if fine > 0.84 {
+			glint = 7.5
+		}
+		r = base[0] + ripple*7.5 + dune + fine*5.5 + glint
+		g = base[1] + ripple*6.5 + dune*0.92 + fine*5.0 + glint
+		b = base[2] + ripple*4.5 + dune*0.75 + fine*4.2 + glint*0.8
+
+	case surfSnow:
+		// Wind-carved sastrugi drift undulations, cool pale-blue shadow hollows & crisp frost highlights
+		sw := valueNoise2D(wx*0.16, wy*0.16, 501)
+		drift := math.Sin(wx*0.42-wy*0.28+sw*2.4)*0.60 + valueNoise2D(wx*0.35, wy*0.35, 502)*0.40
+		r = base[0] + fine*4.0
+		g = base[1] + fine*4.0
+		b = base[2] + fine*4.5
+		if drift < 0 {
+			// Cool pale-blue shadow hollows
+			r += drift * 15.0
+			g += drift * 8.5
+			b += drift * 2.0
+		} else {
+			// Crisp bright frost crests
+			r += drift * 9.5
+			g += drift * 9.5
+			b += drift * 10.5
+		}
+
+	case surfRock:
+		r, g, b = evalRockColor(pal, base, tx, ty, wx, wy, hVal)
+
+	case surfRubble:
+		// High-contrast chunky angular masonry/stone scatter + dusty mortar speckles
+		jx := valueNoise2D(wx*0.9, wy*0.9, 701) * 0.35
+		jy := valueNoise2D(wx*0.9, wy*0.9, 702) * 0.35
+		blockA := hash2D(int(math.Floor(wx*1.15+jx)), int(math.Floor(wy*1.15+jy)), 703)
+		blockB := hash2D(int(math.Floor((wx+wy)*0.92)), int(math.Floor((wx-wy)*0.92)), 704)
+		chunk := (blockA*0.65 + blockB*0.35) * 26.0
+		r = base[0] + chunk + fine*8.5
+		g = base[1] + chunk*0.96 + fine*8.0
+		b = base[2] + chunk*0.90 + fine*7.5
+		if blockA > 0.62 {
+			// Broken brick / warm masonry highlight
+			r += 11.0
+			g += 3.0
+			b -= 4.0
+		} else if blockB < -0.55 {
+			// Deep angular shadow pocket between rubble chunks
+			r -= 24.0
+			g -= 22.0
+			b -= 20.0
+		}
+
+	case surfConcrete:
+		// Poured industrial concrete slabs with crisp 4.0u expansion joints, per-slab tint & oil weathering
+		slabX := int(math.Floor(wx * 0.25))
+		slabY := int(math.Floor(wy * 0.25))
+		slabTint := hash2D(slabX, slabY, 1101) * 5.5
+		lx := wx - float64(slabX)*4.0
+		ly := wy - float64(slabY)*4.0
+		dJoint := math.Min(math.Min(lx, 4.0-lx), math.Min(ly, 4.0-ly))
+		joint := 1.0 - vec.Smoothstep(0.06, 0.22, dJoint)
+		stain := valueNoise2D(wx*0.32, wy*0.32, 1102)
+		oil := 0.0
+		if stain < -0.32 {
+			oil = vec.Smoothstep(-0.32, -0.78, stain) * 14.0
+		}
+		r = base[0] + slabTint - joint*24.0 - oil + fine*3.8
+		g = base[1] + slabTint - joint*24.0 - oil*1.05 + fine*3.8
+		b = base[2] + slabTint*0.95 - joint*23.0 - oil*1.20 + fine*3.6
+
+	case surfScorched:
+		// Deep charred soot-black blast center fading irregularly into ashy umber/charcoal margins
+		soot := valueNoise2D(wx*0.45, wy*0.45, 1201)*0.60 + valueNoise2D(wx*1.15, wy*1.15, 1202)*0.40
+		charDepth := vec.Smoothstep(0.32, 0.88, weight)
+		ash := 0.0
+		if soot > 0.26 {
+			ash = vec.Smoothstep(0.26, 0.78, soot)
+		}
+		r = base[0] - charDepth*22.0 + ash*15.0 + fine*6.0
+		g = base[1] - charDepth*21.0 + ash*12.0 + fine*5.5
+		b = base[2] - charDepth*19.0 + ash*9.0 + fine*5.0
+
+	case surfWater:
+		if hVal < pal.waterLevel {
+			r, g, b = evalRiverbedColor(pal, tx, ty, wx, wy, hVal)
+		} else {
+			ripple := valueNoise2D(wx*0.45, wy*0.45, 802)*9.0 + fine*4.5
+			r = base[0] + ripple*0.75
+			g = base[1] + ripple*0.95
+			b = base[2] + ripple*1.05
+		}
+
+	case surfLava:
+		// Glowing orange-yellow molten veins coursing between dark cooled basalt crust plates
+		lwX := wx*0.32 + valueNoise2D(wx*0.22, wy*0.22, 851)*1.3
+		lwY := wy*0.32 + valueNoise2D(wx*0.22, wy*0.22, 852)*1.3
+		ridge := 1.0 - math.Abs(valueNoise2D(lwX, lwY, 853))
+		vein := vec.Smoothstep(0.38, 0.88, ridge)
+		hotCore := vec.Smoothstep(0.76, 0.97, ridge)
+
+		crustGrain := fine*5.0 + valueNoise2D(wx*1.2, wy*1.2, 854)*6.0
+		crustR := 60.0 + crustGrain
+		crustG := 30.0 + crustGrain*0.6
+		crustB := 24.0 + crustGrain*0.5
+
+		moltenR := math.Min(255.0, base[0]*1.05+10.0)
+		moltenG := math.Min(255.0, base[1]*1.18+12.0)
+		moltenB := math.Min(255.0, base[2]*0.95+4.0)
+
+		r = vec.Lerp(crustR, moltenR, vein)
+		g = vec.Lerp(crustG, moltenG, vein)
+		b = vec.Lerp(crustB, moltenB, vein)
+
+		r = vec.Lerp(r, 255.0, hotCore)
+		g = vec.Lerp(g, 226.0, hotCore)
+		b = vec.Lerp(b, 92.0, hotCore)
+		emissive = vec.Clamp(vein*0.85+hotCore*0.15, 0.0, 1.0)
+	}
+
+	// Continuous slope -> stratified rock transition on steep hills and cliffs
+	if k != surfRock && k != surfRoad && k != surfConcrete && k != surfLava {
+		var rockT float64
+		if pal.isSlopeBase[id] {
+			if slope > pal.gentleMax*1.05 {
+				rockT = vec.Smoothstep(pal.gentleMax*1.10, pal.maxSlope*1.05, slope)
+			}
+		} else if slope > pal.maxSlope*0.95 {
+			rockT = vec.Smoothstep(pal.maxSlope*0.95, pal.maxSlope*1.45, slope)
+		}
+		if rockT > 0.001 {
+			rr, rg, rb := evalRockColor(pal, pal.rockRGB, tx, ty, wx, wy, hVal)
+			r = vec.Lerp(r, rr, rockT)
+			g = vec.Lerp(g, rg, rockT)
+			b = vec.Lerp(b, rb, rockT)
+		}
+	}
+
+	return r, g, b, emissive
+}
+
+func sampleHeightFast(heights []float32, w, h int, wx, wy float64) float64 {
+	if wx < 0 {
+		wx = 0
+	} else if maxX := float64(w - 1); wx > maxX {
+		wx = maxX
+	}
+	if wy < 0 {
+		wy = 0
+	} else if maxY := float64(h - 1); wy > maxY {
+		wy = maxY
+	}
+	x0 := int(wx)
+	y0 := int(wy)
+	x1 := x0 + 1
+	if x1 >= w {
+		x1 = w - 1
+	}
+	y1 := y0 + 1
+	if y1 >= h {
+		y1 = h - 1
+	}
+	tx := wx - float64(x0)
+	ty := wy - float64(y0)
+	row0 := y0 * w
+	row1 := y1 * w
+	h00 := float64(heights[row0+x0])
+	h10 := float64(heights[row0+x1])
+	h01 := float64(heights[row1+x0])
+	h11 := float64(heights[row1+x1])
+	hx0 := h00 + (h10-h00)*tx
+	hx1 := h01 + (h11-h01)*tx
+	return hx0 + (hx1-hx0)*ty
+}
+
+func sampleSlopeFast(heights []float32, w, h int, wx, wy float64) float64 {
+	const eps = 0.5
+	maxX := float64(w - 1)
+	maxY := float64(h - 1)
+	x0 := wx - eps
+	if x0 < 0 {
+		x0 = 0
+	}
+	x1 := wx + eps
+	if x1 > maxX {
+		x1 = maxX
+	}
+	y0 := wy - eps
+	if y0 < 0 {
+		y0 = 0
+	}
+	y1 := wy + eps
+	if y1 > maxY {
+		y1 = maxY
+	}
+	dx := x1 - x0
+	dy := y1 - y0
+	gx, gy := 0.0, 0.0
+	if dx > 1e-6 {
+		gx = (sampleHeightFast(heights, w, h, x1, wy) - sampleHeightFast(heights, w, h, x0, wy)) / dx
+	}
+	if dy > 1e-6 {
+		gy = (sampleHeightFast(heights, w, h, wx, y1) - sampleHeightFast(heights, w, h, wx, y0)) / dy
+	}
+	return math.Sqrt(gx*gx + gy*gy)
+}
+
+func hash2D(ix, iy int, seed uint64) float64 {
+	h := uint64(ix)*0x9e3779b97f4a7c15 ^ uint64(iy)*0xbf58476d1ce4e5b9 ^ seed*0x94d049bb133111eb
+	h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+	h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+	h ^= h >> 31
+	return (float64(h>>11)/float64(uint64(1)<<53))*2.0 - 1.0
+}
+
+func valueNoise2D(x, y float64, seed uint64) float64 {
+	ix := int(math.Floor(x))
+	iy := int(math.Floor(y))
+	fx := x - float64(ix)
+	fy := y - float64(iy)
+	ux := fx * fx * (3.0 - 2.0*fx)
+	uy := fy * fy * (3.0 - 2.0*fy)
+
+	n00 := hash2D(ix, iy, seed)
+	n10 := hash2D(ix+1, iy, seed)
+	n01 := hash2D(ix, iy+1, seed)
+	n11 := hash2D(ix+1, iy+1, seed)
+
+	nx0 := n00 + (n10-n00)*ux
+	nx1 := n01 + (n11-n01)*ux
+	return nx0 + (nx1-nx0)*uy
 }
 
 // buildCueImage precomputes:

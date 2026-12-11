@@ -82,7 +82,7 @@ func TestDataSchemaInvariants(t *testing.T) {
 	}
 
 	// 3. Units invariants & weapon cross-references
-	validClass := map[SizeClass]bool{SizeS: true, SizeM: true, SizeL: true, SizeXL: true}
+	validClass := map[SizeClass]bool{SizeXS: true, SizeS: true, SizeM: true, SizeL: true, SizeXL: true}
 	for key, u := range gd.Units.Units {
 		if !validClass[u.Class] {
 			t.Errorf("unit %q has unknown class %q", key, u.Class)
@@ -102,8 +102,8 @@ func TestDataSchemaInvariants(t *testing.T) {
 			if u.WadeDepth <= 0 {
 				t.Errorf("mobile unit %q requires positive wadeDepth", key)
 			}
-			if u.Suspension.Stiffness <= 0 || u.Suspension.Damping <= 0 || u.Suspension.Travel <= 0 {
-				t.Errorf("mobile unit %q requires valid suspension config, got %+v", key, u.Suspension)
+			if !u.Robot && (u.Suspension.Stiffness <= 0 || u.Suspension.Damping <= 0 || u.Suspension.Travel <= 0) {
+				t.Errorf("mobile vehicle %q requires valid suspension config, got %+v", key, u.Suspension)
 			}
 		}
 	}
@@ -113,7 +113,7 @@ func TestDataSchemaInvariants(t *testing.T) {
 		if s.Name == "" || s.Friction <= 0 || s.Roughness < 0 || s.Roughness > 1.0 {
 			t.Errorf("surface %q invalid friction/roughness: %+v", s.Name, s)
 		}
-		if s.Passable && (s.Speed.S <= 0 || s.Speed.M <= 0 || s.Speed.L <= 0 || s.Speed.XL <= 0) {
+		if s.Passable && (s.Speed.XS <= 0 || s.Speed.S <= 0 || s.Speed.M <= 0 || s.Speed.L <= 0 || s.Speed.XL <= 0) {
 			t.Errorf("passable surface %q must have positive class speeds: %+v", s.Name, s.Speed)
 		}
 	}

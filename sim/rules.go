@@ -56,6 +56,36 @@ func (w *World) BuildableUnits() []string {
 	return econ.BuildableRoster(w.gd.Units, rosterRulesFor(w.gd, w.ter))
 }
 
+// BuildableUnitsForFactory returns the ordered list of mobile units that a specific factory
+// structure (e.g. "hq", "factory", "robot_factory") can produce on this map.
+func (w *World) BuildableUnitsForFactory(factoryTypeKey string) []string {
+	mapRoster := w.BuildableUnits()
+	fDef, ok := w.gd.Units.Units[factoryTypeKey]
+	if !ok || !fDef.IsFactory || len(fDef.Produces) == 0 {
+		return mapRoster
+	}
+	allowed := make(map[string]bool, len(mapRoster))
+	for _, k := range mapRoster {
+		allowed[k] = true
+	}
+	out := make([]string, 0, len(fDef.Produces))
+	for _, k := range fDef.Produces {
+		if allowed[k] {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (w *World) factoryCanProduce(factoryTypeKey, unitKey string) bool {
+	for _, k := range w.BuildableUnitsForFactory(factoryTypeKey) {
+		if k == unitKey {
+			return true
+		}
+	}
+	return false
+}
+
 // CanBuildUnit reports whether player can queue typeKey right now, along with any remaining
 // escalation unlock seconds (0 when unlocked) and a short status reason.
 func (w *World) CanBuildUnit(player int, typeKey string) (bool, float64, string) {
@@ -147,18 +177,27 @@ func (w *World) SpawnStarterSquads() {
 			along float64
 			side  float64
 		}
-		isHuge := w.ter.Width >= 900 || w.ter.Height >= 900
 		var layout []spec
-		if isHuge {
+		if _, hasGrunt := w.gd.Units.Units["grunt_robot"]; hasGrunt {
 			layout = []spec{
-				{"scout_buggy", 23.0, -5.5},
-				{"scout_buggy", 23.0, +5.5},
-				{"light_tank", 16.5, 0.0},
+				{"grunt_robot", 24.0, -3.2},
+				{"grunt_robot", 24.0, +3.2},
+				{"scout_buggy", 21.0, +7.0},
+				{"light_tank", 17.5, -5.5},
 			}
 		} else {
-			layout = []spec{
-				{"scout_buggy", 22.5, +4.0},
-				{"light_tank", 17.0, -4.0},
+			isHuge := w.ter.Width >= 900 || w.ter.Height >= 900
+			if isHuge {
+				layout = []spec{
+					{"scout_buggy", 23.0, -5.5},
+					{"scout_buggy", 23.0, +5.5},
+					{"light_tank", 16.5, 0.0},
+				}
+			} else {
+				layout = []spec{
+					{"scout_buggy", 22.5, +4.0},
+					{"light_tank", 17.0, -4.0},
+				}
 			}
 		}
 		for _, s := range layout {
@@ -214,7 +253,7 @@ func (w *World) snapSpawnToNav(typeKey string, p vec.Vec2) vec.Vec2 {
 	if !ok {
 		return p
 	}
-	ci := terrain.ClassIndex(uDef.Class)
+	ci := terrain.UnitNavClass(uDef)
 	if cx, cy, ok := w.nav.NearestPassable(ci, p, 14); ok {
 		return w.nav.CellCenter(cx, cy)
 	}

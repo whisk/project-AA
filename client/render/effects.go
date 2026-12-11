@@ -41,9 +41,13 @@ func DrawProjectiles(view sim.View, ter *terrain.Terrain, alpha float64, minX, m
 		dy := p.VZ / spd3
 		dz := p.Vel.Y / spd3
 
-		// Small-arms machinegun bullets: sleek, ultra-thin high-velocity tracer needles
+		// Small-arms machinegun bullets & sniper rounds: sleek high-velocity tracer needles
 		if p.Kind == "bullet" {
+			isSniper := p.WeaponKey == "sniper_rifle"
 			tailLen := vec.Clamp(spd3*0.026, 2.2, 6.4)
+			if isSniper {
+				tailLen = vec.Clamp(spd3*0.042, 6.0, 14.5)
+			}
 			if traveled := pos.Dist(p.StartPos); traveled < tailLen {
 				tailLen = math.Max(0.20, traveled)
 			}
@@ -58,8 +62,13 @@ func DrawProjectiles(view sim.View, ter *terrain.Terrain, alpha float64, minX, m
 				float32(z-dy*tailLen),
 				float32(pos.Y-dz*tailLen),
 			)
-			rl.DrawCylinderEx(tail, mid, 0.012, 0.042, 4, rl.NewColor(255, 214, 120, 155))
-			rl.DrawCylinderEx(mid, head, 0.042, 0.058, 4, rl.NewColor(255, 246, 210, 245))
+			if isSniper {
+				rl.DrawCylinderEx(tail, mid, 0.018, 0.055, 4, rl.NewColor(136, 232, 255, 175))
+				rl.DrawCylinderEx(mid, head, 0.055, 0.080, 4, rl.NewColor(244, 252, 255, 255))
+			} else {
+				rl.DrawCylinderEx(tail, mid, 0.012, 0.042, 4, rl.NewColor(255, 214, 120, 155))
+				rl.DrawCylinderEx(mid, head, 0.042, 0.058, 4, rl.NewColor(255, 246, 210, 245))
+			}
 			continue
 		}
 
@@ -175,7 +184,11 @@ func drawRocketProjectile(
 			py += math.Sin(seed*1.3) * wobble
 			pz += 0.35 * ageFrac
 
-			puffR := float32(0.36 + 1.05*ageFrac)
+			puffScale := 1.0
+			if p.WeaponKey == "at_rocket" {
+				puffScale = 0.62
+			}
+			puffR := float32((0.36 + 1.05*ageFrac) * puffScale)
 			alpha := uint8(vec.Clamp((1.0-ageFrac)*(1.0-ageFrac*0.35)*195.0, 18.0, 205.0))
 			shadeR := uint8(vec.Lerp(246, 198, ageFrac))
 			shadeG := uint8(vec.Lerp(238, 202, ageFrac))

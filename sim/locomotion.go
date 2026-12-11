@@ -35,10 +35,29 @@ func (w *World) unitClass(u *Unit) data.SizeClass {
 	return data.SizeS
 }
 
+func (w *World) unitWheeled(u *Unit) bool {
+	if uDef, ok := w.gd.Units.Units[u.TypeKey]; ok {
+		return uDef.Wheeled
+	}
+	return false
+}
+
+func (w *World) unitNavClass(u *Unit) int {
+	if uDef, ok := w.gd.Units.Units[u.TypeKey]; ok && uDef.Class != "" {
+		return terrain.UnitNavClass(uDef)
+	}
+	return terrain.NavS
+}
+
 func (w *World) navSubject(u *Unit, ci int, finalApproaching bool) nav.SubjectState {
 	uDef := w.gd.Units.Units[u.TypeKey]
+	maxSl := w.gd.Physics.MaxSlope
+	if uDef.Robot {
+		maxSl = w.gd.Physics.EffectiveRobotMaxSlope()
+	}
 	return nav.SubjectState{
 		ID:               u.ID,
+		Team:             u.Team,
 		ClassIdx:         ci,
 		Pos:              u.Pos,
 		Angle:            u.Angle,
@@ -46,7 +65,7 @@ func (w *World) navSubject(u *Unit, ci int, finalApproaching bool) nav.SubjectSt
 		Mass:             u.Mass,
 		MaxSpeed:         uDef.Speed,
 		WadeDepth:        uDef.WadeDepth,
-		MaxSlope:         w.gd.Physics.MaxSlope,
+		MaxSlope:         maxSl,
 		FinalApproaching: finalApproaching,
 	}
 }
@@ -59,10 +78,11 @@ func (w *World) repathUnit(u *Unit, dest vec.Vec2, forced bool) {
 	u.pathGoal = dest
 	u.hasPathGoal = true
 	w.pathfinder.Enqueue(path.Request{
-		ID:    u.ID,
-		Class: w.unitClass(u),
-		Start: u.Pos,
-		Goal:  dest,
+		ID:      u.ID,
+		Class:   w.unitClass(u),
+		Wheeled: w.unitWheeled(u),
+		Start:   u.Pos,
+		Goal:    dest,
 	})
 }
 
@@ -89,7 +109,7 @@ func (w *World) stepPathfindingAndSteering() {
 				continue
 			}
 			delete(w.pendingGroups, res.ID)
-			ci := terrain.ClassIndex(gp.class)
+			ci := gp.navClass
 			for i, uid := range gp.unitIDs {
 				u, exists := w.units[uid]
 				if !exists || !u.Kind.IsVehicle() || !u.pathPending {
@@ -134,7 +154,7 @@ func (w *World) stepPathfindingAndSteering() {
 			continue
 		}
 		newWPs := nav.TrimPassedLeadingWaypoints(u.Pos, res.Waypoints)
-		ci := terrain.ClassIndex(w.unitClass(u))
+		ci := w.unitNavClass(u)
 		if !nav.ShouldAcceptRepath(w.nav, ci, u.Pos, u.waypoints, newWPs, forced) {
 			continue
 		}
@@ -172,7 +192,7 @@ func (w *World) driveToGoal(u *Unit, goal vec.Vec2, opts driveOptions) bool {
 		return false
 	}
 
-	ci := terrain.ClassIndex(w.unitClass(u))
+	ci := w.unitNavClass(u)
 	uDef := w.gd.Units.Units[u.TypeKey]
 
 	// Active reverse-unwedge recovery takes priority over forward path following.
@@ -318,8 +338,8 @@ func (w *World) driveToGoal(u *Unit, goal vec.Vec2, opts driveOptions) bool {
 				return true
 			}
 			stuckThresh := 32
-			if ci >= 2 {
-				stuckThresh = 42 // slower-accelerating L/XL tanks need slightly longer before declaring stuck
+			if terrain.NavBaseSizeIndex(ci) >= terrain.NavL {
+				stuckThresh = 42 // slower-accelerating L/XL vehicles need slightly longer before declaring stuck
 			}
 			if u.stuckTicks >= stuckThresh && u.repathCooldown == 0 && !u.pathPending {
 				u.stuckTicks = 0
@@ -493,6 +513,45 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 	finalApproaching := isFinal && !opts.passThrough && dist < stopR*2.2
 	subj := w.navSubject(u, ci, finalApproaching)
 	wantDir, trafficSpdScale := nav.ApplyTrafficPassing(w.ter, w.nav, subj, wantDir, dist, w.trafficActors)
+	// Robots weaving through dense forests smoothly deflect around individual standing tree trunks.
+	if uDef.Robot && dist > 1.2 && len(w.coverObstacles) > 0 {
+		right := wantDir.Perp()
+		var treeDeflect float64
+		for _, obs := range w.coverObstacles {
+			if obs.PartKind != PartTree {
+				continue
+			}
+			combR := u.Radius + obs.Radius + 0.35
+			look := combR + 2.4
+			dx := obs.Pos.X - u.Pos.X
+			if dx > look || dx < -look {
+				continue
+			}
+			dy := obs.Pos.Y - u.Pos.Y
+			if dy > look || dy < -look {
+				continue
+			}
+			rel := vec.V2(dx, dy)
+			ahead := rel.Dot(wantDir)
+			if ahead <= -0.25 || ahead > look {
+				continue
+			}
+			lat := rel.Dot(right)
+			if math.Abs(lat) >= combR+0.55 {
+				continue
+			}
+			prox := vec.Clamp(1.0-ahead/look, 0, 1)
+			side := -1.0
+			if lat < 0 || (math.Abs(lat) < 0.05 && u.ID%2 == 0) {
+				side = 1.0
+			}
+			treeDeflect += side * (0.65 + 0.85*prox) * (1.0 - math.Abs(lat)/(combR+0.65))
+		}
+		if math.Abs(treeDeflect) > 0.02 {
+			treeDeflect = vec.Clamp(treeDeflect, -1.35, 1.35)
+			wantDir = wantDir.Add(right.Scale(treeDeflect)).Norm()
+		}
+	}
 	spd *= trafficSpdScale
 	desiredHeading := nav.GuardCliffHeading(w.ter, w.nav, subj, wantDir.Angle(), w.trafficActors)
 
@@ -526,7 +585,7 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 		arrivalBlending = blend > 0.15
 	}
 
-	if !arrivalBlending {
+	if !arrivalBlending && !uDef.Robot {
 		if slope > 0.12 {
 			if angDiff > 1.25 {
 				spd *= 0.80

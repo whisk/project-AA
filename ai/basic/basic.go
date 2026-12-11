@@ -433,29 +433,45 @@ func (a *AI) planProduction(
 			}
 		}
 
-		// Pick unit: prioritize having a fast scout_buggy while neutral flags exist, then a couple
-		// early light_tanks, then follow the mastery production cycle filtered by buildable roster.
+		facBuildable := view.BuildableUnitsForFactory(fac.TypeKey)
+		if len(facBuildable) == 0 {
+			continue
+		}
+		facAllowed := make(map[string]bool, len(facBuildable))
+		for _, k := range facBuildable {
+			facAllowed[k] = true
+		}
+		canQueueAtFac := func(key string) bool {
+			return facAllowed[key] && canQueue(key)
+		}
+
+		// Pick unit: prioritize having a fast scout_buggy while neutral flags exist, early light_tanks
+		// and grunts, then follow the mastery production cycle filtered to this factory's roster.
 		var unitKey string
-		if s.scoutCount == 0 && (neutralFlags > 0 || tick < 1200) && canQueue("scout_buggy") {
+		if s.scoutCount == 0 && (neutralFlags > 0 || tick < 1200) && canQueueAtFac("scout_buggy") {
 			unitKey = "scout_buggy"
 			s.scoutCount++
-		} else if tick < 900 && s.lightCount < 2 && canQueue("light_tank") {
+		} else if tick < 900 && s.lightCount < 2 && canQueueAtFac("light_tank") {
 			unitKey = "light_tank"
 			s.lightCount++
 		} else {
 			for tries := 0; tries < len(cycle); tries++ {
 				cand := cycle[a.prodCursor%len(cycle)]
 				a.prodCursor++
-				if canQueue(cand) {
+				if canQueueAtFac(cand) {
 					unitKey = cand
 					break
 				}
 			}
 		}
 		if unitKey == "" {
-			for _, k := range buildable {
-				if canQueue(k) {
+			// Fallback to factory's own roster (e.g. Robot Factory when cycle has no robots)
+			start := a.prodCursor % len(facBuildable)
+			for i := 0; i < len(facBuildable); i++ {
+				k := facBuildable[(start+i)%len(facBuildable)]
+				if canQueueAtFac(k) {
 					unitKey = k
+					a.prodCursor++
 					break
 				}
 			}
@@ -471,10 +487,10 @@ func (a *AI) planProduction(
 		tooHeavyForEcon := (draw > econ.IncomeRate*1.18 && econ.Stored < uDef.Cost*0.45) ||
 			(econ.Efficiency < 0.72 && econ.Stored < uDef.Cost*0.35 && uDef.Cost >= 300)
 		if tooHeavyForEcon {
-			fallbacks := []string{"medium_tank", "light_tank", "scout_buggy"}
+			fallbacks := []string{"medium_tank", "light_tank", "rocket_robot", "scout_buggy", "grunt_robot"}
 			bestFallback := ""
 			for _, fb := range fallbacks {
-				if !canQueue(fb) {
+				if !canQueueAtFac(fb) {
 					continue
 				}
 				fbDef := gd.Units.Units[fb]

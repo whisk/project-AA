@@ -148,7 +148,7 @@ func TestDefaultStarterCrewsByMapSize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
-	checkMap := func(mapName string, wantBuggies, wantLights int) {
+	checkMap := func(mapName string, wantGrunts, wantBuggies, wantLights int) {
 		t.Helper()
 		pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/"+mapName)
 		if err != nil {
@@ -160,7 +160,7 @@ func TestDefaultStarterCrewsByMapSize(t *testing.T) {
 		w.SpawnStarterSquads()
 
 		for team := 0; team < 2; team++ {
-			buggies, lights, others, turrets := 0, 0, 0, 0
+			grunts, buggies, lights, others, turrets := 0, 0, 0, 0, 0
 			var hqPos vec.Vec2
 			var turPos vec.Vec2
 			for _, u := range w.Units() {
@@ -180,6 +180,8 @@ func TestDefaultStarterCrewsByMapSize(t *testing.T) {
 					continue
 				}
 				switch u.TypeKey {
+				case "grunt_robot":
+					grunts++
 				case "scout_buggy":
 					buggies++
 				case "light_tank":
@@ -188,18 +190,18 @@ func TestDefaultStarterCrewsByMapSize(t *testing.T) {
 					others++
 				}
 			}
-			if buggies != wantBuggies || lights != wantLights || others != 0 {
-				t.Fatalf("%s team %d starter crew = (%d buggies, %d lights, %d others), want (%d, %d, 0)",
-					mapName, team, buggies, lights, others, wantBuggies, wantLights)
+			if grunts != wantGrunts || buggies != wantBuggies || lights != wantLights || others != 0 {
+				t.Fatalf("%s team %d starter crew = (%d grunts, %d buggies, %d lights, %d others), want (%d, %d, %d, 0)",
+					mapName, team, grunts, buggies, lights, others, wantGrunts, wantBuggies, wantLights)
 			}
 			if turrets != 1 || turPos.Dist(hqPos) > 26.0 {
 				t.Fatalf("%s team %d expected 1 starter turret near HQ (got %d, dist=%.1f)", mapName, team, turrets, turPos.Dist(hqPos))
 			}
 		}
 	}
-	checkMap("phase1_tiny", 1, 1)
-	checkMap("phase1_main", 1, 1)
-	checkMap("phase1_huge", 2, 1)
+	checkMap("phase1_tiny", 2, 1, 1)
+	checkMap("phase1_main", 2, 1, 1)
+	checkMap("phase1_huge", 2, 1, 1)
 }
 
 func TestBuggyMachinegunVsSoftAndArmoredTargets(t *testing.T) {

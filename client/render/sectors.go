@@ -29,6 +29,8 @@ func (s *sectorBorderStrip) unload() {
 	}
 }
 
+type borderGridPt struct{ x, y int }
+
 // buildSectorBorderStrips extracts the dual border graph from the 2-unit SectorGrid, tracks the
 // adjacent (secA, secB) pair for every boundary chain, smooths grid zigzags while locking junctions,
 // and builds tightly terrain-draped alternating border-post stripe GPU meshes.
@@ -39,7 +41,7 @@ func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 		return nil
 	}
 
-	type gridPt struct{ x, y int }
+	type gridPt = borderGridPt
 	type secPair struct{ a, b int }
 	type edge struct {
 		a, b gridPt
@@ -185,8 +187,9 @@ func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 			pts[i] = vec.V2(float64(p.x)*cs, float64(p.y)*cs)
 		}
 
-		pts = smoothPolyline(pts, ch.closed, 4, 0.5)
-		pts = simplifyPolyline(pts, 0.35)
+		pinned := detectSharpOrthoCorners(ch.pts, ch.closed, 3)
+		pts = smoothPolylinePinned(pts, pinned, ch.closed, 2, 0.38)
+		pts = simplifyPolyline(pts, 0.25)
 		pts = resamplePolyline(pts, drapeStep)
 		if len(pts) < 2 {
 			continue
@@ -221,14 +224,24 @@ func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 			return vec.V3(p.X, y, p.Y)
 		}
 
-		// Compute smooth mitered perpendicular normals along the polyline
+		// Compute true mitered perpendicular offset vectors along the polyline so 90-degree corners
+		// form razor-sharp constant-width architectural joints without pinching or rounding.
 		norms := make([]vec.Vec2, len(pts))
 		for i := range pts {
-			var dir vec.Vec2
 			if i == 0 {
-				dir = pts[1].Sub(pts[0])
+				d := pts[1].Sub(pts[0])
+				if d.LenSq() < 1e-8 {
+					norms[i] = vec.V2(0, 1)
+				} else {
+					norms[i] = d.Norm().Perp()
+				}
 			} else if i == len(pts)-1 {
-				dir = pts[i].Sub(pts[i-1])
+				d := pts[i].Sub(pts[i-1])
+				if d.LenSq() < 1e-8 {
+					norms[i] = vec.V2(0, 1)
+				} else {
+					norms[i] = d.Norm().Perp()
+				}
 			} else {
 				d0 := pts[i].Sub(pts[i-1])
 				d1 := pts[i+1].Sub(pts[i])
@@ -238,12 +251,18 @@ func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 				if d1.LenSq() > 1e-8 {
 					d1 = d1.Norm()
 				}
-				dir = d0.Add(d1)
-			}
-			if dir.LenSq() < 1e-8 {
-				norms[i] = vec.V2(0, 1)
-			} else {
-				norms[i] = dir.Norm().Perp()
+				sum := d0.Add(d1)
+				if sum.LenSq() < 1e-8 {
+					norms[i] = d1.Perp()
+				} else {
+					miter := sum.Norm().Perp()
+					denom := miter.Dot(d1.Perp())
+					scale := 1.0
+					if math.Abs(denom) > 0.35 {
+						scale = vec.Clamp(1.0/denom, -1.45, 1.45)
+					}
+					norms[i] = miter.Scale(scale)
+				}
 			}
 		}
 
@@ -257,6 +276,9 @@ func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 				continue
 			}
 
+			la, ra := a.Sub(na.Scale(halfWidth)), a.Add(na.Scale(halfWidth))
+			lb, rb := b.Sub(nb.Scale(halfWidth)), b.Add(nb.Scale(halfWidth))
+
 			pos := 0.0
 			for pos < segLen-1e-5 {
 				bandIdx := int(math.Floor((cumDist + pos) / stripeLen))
@@ -268,21 +290,11 @@ func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 
 				t0 := pos / segLen
 				t1 := endPos / segLen
-				p0 := a.Lerp(b, t0)
-				p1 := a.Lerp(b, t1)
-				n0 := na.Lerp(nb, t0)
-				if n0.LenSq() > 1e-8 {
-					n0 = n0.Norm()
-				}
-				n1 := na.Lerp(nb, t1)
-				if n1.LenSq() > 1e-8 {
-					n1 = n1.Norm()
-				}
 
-				l0 := sampleVert(p0.Sub(n0.Scale(halfWidth)))
-				r0 := sampleVert(p0.Add(n0.Scale(halfWidth)))
-				r1 := sampleVert(p1.Add(n1.Scale(halfWidth)))
-				l1 := sampleVert(p1.Sub(n1.Scale(halfWidth)))
+				l0 := sampleVert(la.Lerp(lb, t0))
+				r0 := sampleVert(ra.Lerp(rb, t0))
+				r1 := sampleVert(ra.Lerp(rb, t1))
+				l1 := sampleVert(la.Lerp(lb, t1))
 
 				// Winding (l0, r0, r1, l1) faces +Y up toward the top-down camera
 				if bandIdx%2 == 0 {
@@ -353,7 +365,69 @@ func drawSectorBorders(strips []sectorBorderStrip, mat rl.Material, view sim.Vie
 	}
 }
 
-func smoothPolyline(pts []vec.Vec2, closed bool, iters int, alpha float64) []vec.Vec2 {
+// detectSharpOrthoCorners marks grid chain vertices that form a clean 90-degree turn between
+// straight horizontal/vertical runs of at least minRun steps on both sides, so flat-land and
+// road-crossing corners remain razor-sharp while 1-2 step curved cliff/shoreline staircases smooth out.
+func detectSharpOrthoCorners(pts []borderGridPt, closed bool, minRun int) []bool {
+	n := len(pts)
+	pinned := make([]bool, n)
+	if n < 2*minRun+1 {
+		return pinned
+	}
+	stepDir := func(a, b borderGridPt) [2]int {
+		return [2]int{b.x - a.x, b.y - a.y}
+	}
+	if closed {
+		m := n - 1
+		if m < 2*minRun {
+			return pinned
+		}
+		for i := 0; i < m; i++ {
+			dIn := stepDir(pts[(i+m-1)%m], pts[i])
+			dOut := stepDir(pts[i], pts[(i+1)%m])
+			if dIn == dOut {
+				continue
+			}
+			ok := true
+			for s := 2; s <= minRun; s++ {
+				if stepDir(pts[(i+m-s)%m], pts[(i+m-s+1)%m]) != dIn {
+					ok = false
+					break
+				}
+				if stepDir(pts[(i+s-1)%m], pts[(i+s)%m]) != dOut {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				pinned[i] = true
+			}
+		}
+		pinned[m] = pinned[0]
+		return pinned
+	}
+
+	for i := minRun; i < n-minRun; i++ {
+		dIn := stepDir(pts[i-1], pts[i])
+		dOut := stepDir(pts[i], pts[i+1])
+		if dIn == dOut {
+			continue
+		}
+		ok := true
+		for s := 2; s <= minRun; s++ {
+			if stepDir(pts[i-s], pts[i-s+1]) != dIn || stepDir(pts[i+s-1], pts[i+s]) != dOut {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			pinned[i] = true
+		}
+	}
+	return pinned
+}
+
+func smoothPolylinePinned(pts []vec.Vec2, pinned []bool, closed bool, iters int, alpha float64) []vec.Vec2 {
 	n := len(pts)
 	if n < 3 {
 		return pts
@@ -365,6 +439,9 @@ func smoothPolyline(pts []vec.Vec2, closed bool, iters int, alpha float64) []vec
 		if closed {
 			m := n - 1
 			for i := 0; i < m; i++ {
+				if len(pinned) == n && pinned[i] {
+					continue
+				}
 				prev := cur[(i+m-1)%m]
 				succ := cur[(i+1)%m]
 				avg := prev.Add(succ).Scale(0.5)
@@ -373,6 +450,9 @@ func smoothPolyline(pts []vec.Vec2, closed bool, iters int, alpha float64) []vec
 			next[m] = next[0]
 		} else {
 			for i := 1; i < n-1; i++ {
+				if len(pinned) == n && pinned[i] {
+					continue
+				}
 				avg := cur[i-1].Add(cur[i+1]).Scale(0.5)
 				next[i] = cur[i].Lerp(avg, alpha)
 			}

@@ -3,7 +3,6 @@ package sim
 import (
 	"math"
 
-	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
@@ -111,6 +110,32 @@ func (w *World) isSpottedByTeam(team int, pos vec.Vec2) bool {
 	return false
 }
 
+// isUnitSpottedByTeam reports whether target is spotted by team, honoring reduced spotting
+// range against robots concealed underneath living tree canopies.
+func (w *World) isUnitSpottedByTeam(team int, target *Unit) bool {
+	if target == nil || team < 0 || team > 1 {
+		return false
+	}
+	if !w.isRobotConcealed(target) {
+		return w.isSpottedByTeam(team, target.Pos)
+	}
+	cov := w.gd.Weapons.EffectiveCover()
+	for _, ally := range w.aliveTeam[team] {
+		if ally == nil || ally.HP <= 0 {
+			continue
+		}
+		sight := w.gd.Units.Units[ally.TypeKey].Sight
+		if sight <= 0 {
+			continue
+		}
+		effSight := math.Max(cov.CanopyMinSpotDist, sight*cov.CanopySightMult)
+		if ally.Pos.DistSq(target.Pos) <= effSight*effSight {
+			return true
+		}
+	}
+	return false
+}
+
 // assessSituation builds the deterministic SituationAwareness snapshot for u.
 func (w *World) assessSituation(u *Unit, traits TacticalTraits, idleLeash, moveLeash float64) SituationAwareness {
 	var sa SituationAwareness
@@ -131,7 +156,7 @@ func (w *World) assessSituation(u *Unit, traits TacticalTraits, idleLeash, moveL
 			if att, ok := w.units[u.lastAttackerID]; ok && att.Kind.IsAlive() && att.HP > 0 && att.Team != u.Team {
 				sa.Attacker = att
 				sa.AttackerPos = att.Pos
-				if w.isSpottedByTeam(u.Team, att.Pos) {
+				if w.isUnitSpottedByTeam(u.Team, att) {
 					sa.AttackerVisible = true
 					if sa.CanFire {
 						effR := w.effectiveWeaponRange(u, att)
@@ -191,7 +216,7 @@ func (w *World) assessSituation(u *Unit, traits TacticalTraits, idleLeash, moveL
 				if d2 > searchR2 {
 					continue
 				}
-				if !w.isSpottedByTeam(u.Team, e.Pos) {
+				if !w.isUnitSpottedByTeam(u.Team, e) {
 					continue
 				}
 				d := math.Sqrt(d2)
@@ -297,7 +322,7 @@ func (w *World) evaluateRelativeStrength(u, threat *Unit) RelativeStrength {
 		if e.ID != threat.ID && e.Pos.DistSq(threat.Pos) > enemyR2 {
 			continue
 		}
-		if !w.isSpottedByTeam(u.Team, e.Pos) {
+		if !w.isUnitSpottedByTeam(u.Team, e) {
 			continue
 		}
 		dps := w.unitThreatDPS(e, u)
@@ -332,7 +357,7 @@ func (w *World) findReachableUnownedFlag(u *Unit, anchor vec.Vec2, maxDist float
 	if w.ter == nil || w.nav == nil {
 		return vec.Vec2{}, -1, false
 	}
-	ci := terrain.ClassIndex(w.unitClass(u))
+	ci := w.unitNavClass(u)
 	ux, uy, okU := w.nav.NearestPassable(ci, u.Pos, 8)
 	if !okU {
 		return vec.Vec2{}, -1, false
@@ -374,7 +399,7 @@ func (w *World) detectBlockingFriendly(u *Unit) (vec.Vec2, bool) {
 	if w.nav == nil || u.Team < 0 || u.Team > 1 {
 		return vec.Vec2{}, false
 	}
-	ci := terrain.ClassIndex(w.unitClass(u))
+	ci := w.unitNavClass(u)
 	for _, oid := range w.order {
 		if oid == u.ID {
 			continue

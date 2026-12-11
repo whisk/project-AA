@@ -736,6 +736,8 @@ func buildRenderItemsInto(dst []render.UnitRenderItem, view sim.View, snaps []si
 			Scale:             vec.Lerp(u.PrevScale, u.Scale, alpha),
 			Recoil:            vec.Lerp(u.PrevRecoil, u.Recoil, alpha),
 			Recoil2:           vec.Lerp(u.PrevRecoil2, u.Recoil2, alpha),
+			WalkPhase:         vec.Lerp(u.PrevWalkPhase, u.WalkPhase, alpha),
+			WalkBlend:         vec.Lerp(u.PrevWalkBlend, u.WalkBlend, alpha),
 			Radius:            u.Radius,
 			VZ:                u.VZ,
 			Airborne:          u.Airborne,

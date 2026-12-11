@@ -10,12 +10,16 @@ type rawSeg struct {
 	a, b vec.Vec2
 }
 
-// traceCliffs extracts oriented cliff polyline segments using marching squares over the
-// slope > MaxSlope boundary (specifically the uphill edge of cliff bands), then simplifies
-// chained polylines with Ramer-Douglas-Peucker.
+// traceCliffs extracts oriented cliff polyline segments at Physics.MaxSlope.
 func (t *Terrain) traceCliffs() []CliffSegment {
+	return t.traceCliffsAt(t.GameData.Physics.MaxSlope)
+}
+
+// traceCliffsAt extracts oriented cliff polyline segments using marching squares over the
+// slope > thresh boundary (specifically the uphill edge of cliff bands), then simplifies
+// chained polylines with Ramer-Douglas-Peucker.
+func (t *Terrain) traceCliffsAt(thresh float64) []CliffSegment {
 	w, h := t.Width, t.Height
-	thresh := t.GameData.Physics.MaxSlope
 
 	// Sample scalar cliff-ness field on a 2-unit grid for clean, fast contour extraction.
 	const step = 2

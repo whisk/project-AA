@@ -11,6 +11,7 @@ import (
 // blocking wreck participating in local traffic avoidance and bottleneck convoy spacing.
 type TrafficActor struct {
 	ID         uint32
+	Team       int
 	Pos        vec.Vec2
 	Vel        vec.Vec2
 	NextWP     vec.Vec2
@@ -26,6 +27,7 @@ type TrafficActor struct {
 // SubjectState holds the steering subject's physical and terrain clearance parameters.
 type SubjectState struct {
 	ID               uint32
+	Team             int
 	ClassIdx         int
 	Pos              vec.Vec2
 	Angle            float64
@@ -165,6 +167,10 @@ func ApplyTrafficPassing(
 		if o.ID == subj.ID {
 			continue
 		}
+		// Never politely steer around a much lighter enemy unit that we can physically overrun/crush!
+		if o.IsVehicle && subj.Team >= 0 && o.Team >= 0 && o.Team != subj.Team && subj.Mass >= o.Mass*4.0 {
+			continue
+		}
 		combR := subj.Radius + o.Radius
 		lookDist := math.Max(8.5, combR*3.4)
 		dx := o.Pos.X - subj.Pos.X
@@ -199,7 +205,7 @@ func ApplyTrafficPassing(
 		//    - L/XL also steer around dead tank wrecks when an open flank exists (if pinched
 		//      in a narrow choke, chooseFlank returns 0 and heavies push through).
 		if o.IsBoulder || o.IsWreck {
-			shouldAvoid := o.IsWreck || ci <= 1
+			shouldAvoid := o.IsWreck || !terrain.CanCrushWrecks(ci)
 			if shouldAvoid && ahead > -combR*0.25 && d < combR*2.9 && math.Abs(lat) <= corridorW {
 				side := chooseFlank(lat, o.ID)
 				if side != 0 {
@@ -338,7 +344,7 @@ func GuardCliffHeading(ter *terrain.Terrain, grid *terrain.NavGrid, subj Subject
 		}
 		idx := cy*grid.Cols + cx
 		score := math.Min(12.0, float64(grid.Clearance[subj.ClassIdx][idx])) - float64(grid.WreckCost[idx])*0.08
-		if subj.ClassIdx <= 1 {
+		if !terrain.CanCrushWrecks(subj.ClassIdx) {
 			pNear := subj.Pos.Add(dir.Scale(subj.Radius + 1.25))
 			for i := range actors {
 				o := &actors[i]

@@ -13,7 +13,7 @@ import (
 const (
 	// clusterCells is the width/height of one HPA* cluster in 2-unit nav cells (16 cells = 32 world units).
 	clusterCells = 16
-	numClasses   = 4
+	numClasses   = terrain.NumNavClasses
 )
 
 type portalEdge struct {
@@ -68,7 +68,7 @@ func (h *HPAStar) Prebuild() {
 	}
 	var wg sync.WaitGroup
 	for ci := 0; ci < numClasses; ci++ {
-		if h.graphs[ci].built {
+		if h.graphs[ci].built || !h.ng.ActiveClasses[ci] {
 			continue
 		}
 		wg.Add(1)
@@ -162,7 +162,8 @@ func (h *HPAStar) StepBudget(maxNodes int) []Result {
 		copy(h.queue, h.queue[1:])
 		h.queue = h.queue[:len(h.queue)-1]
 
-		wps, ok, expanded, fallback := h.findPath(req.Class, req.Start, req.Goal)
+		ci := terrain.NavClassFor(req.Class, req.Wheeled)
+		wps, ok, expanded, fallback := h.findPath(ci, req.Start, req.Goal)
 		used += expanded
 		results = append(results, Result{
 			ID:        req.ID,
@@ -175,14 +176,24 @@ func (h *HPAStar) StepBudget(maxNodes int) []Result {
 	return results
 }
 
-// FindPathImmediate computes a smoothed path immediately without going through the FIFO queue.
+// FindPathImmediate computes a smoothed path immediately without going through the FIFO queue
+// for the tracked/foot navigation layer matching class.
 func (h *HPAStar) FindPathImmediate(class data.SizeClass, start, goal vec.Vec2) ([]vec.Vec2, bool) {
-	wps, ok, _, _ := h.findPath(class, start, goal)
+	wps, ok, _, _ := h.findPath(terrain.ClassIndex(class), start, goal)
 	return wps, ok
 }
 
-func (h *HPAStar) findPath(class data.SizeClass, start, goal vec.Vec2) ([]vec.Vec2, bool, int, bool) {
-	ci := terrain.ClassIndex(class)
+// FindPathImmediateNav computes a smoothed path immediately for any navigation layer [0..NumNavClasses-1]
+// (including wheeled layers NavSWheeled, NavMWheeled, NavLWheeled).
+func (h *HPAStar) FindPathImmediateNav(navClass int, start, goal vec.Vec2) ([]vec.Vec2, bool) {
+	wps, ok, _, _ := h.findPath(navClass, start, goal)
+	return wps, ok
+}
+
+func (h *HPAStar) findPath(ci int, start, goal vec.Vec2) ([]vec.Vec2, bool, int, bool) {
+	if ci < 0 || ci >= numClasses {
+		ci = terrain.NavS
+	}
 	ng := h.ng
 
 	sx, sy, okS := ng.NearestPassable(ci, start, 18)

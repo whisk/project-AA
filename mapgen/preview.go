@@ -72,8 +72,10 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 				r, g, b = previewSurfaceColor(pkg.Meta.Biome, surf)
 				band := math.Floor(hVal / 6.0)
 				bandLift := vec.Clamp(band*9.0, 0, 45)
-				if surf == SurfRoad {
-					bandLift *= 0.35
+				if surf == SurfRoad || surf == SurfConcrete {
+					bandLift *= 0.30
+				} else if surf == SurfDirtRoad {
+					bandLift *= 0.45
 				}
 				r += bandLift
 				g += bandLift * 0.95
@@ -94,8 +96,8 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 				g *= shade
 				b *= shade
 
-				// Contour lines every 3 units (skip on roads so roads stay crisp)
-				if surf != SurfRoad {
+				// Contour lines every 3 units (skip on paved roads, dirt roads, and concrete pads so they stay crisp)
+				if surf != SurfRoad && surf != SurfDirtRoad && surf != SurfConcrete {
 					mod := math.Mod(hVal, 3.0)
 					if mod < 0.22 {
 						r *= 0.86
@@ -239,14 +241,38 @@ func previewSurfaceColor(biome string, surf uint8) (float64, float64, float64) {
 	case SurfRoad:
 		switch biome {
 		case "arctic":
-			return 134, 142, 150
+			return 102, 110, 120
 		case "volcanic":
-			return 116, 106, 98
+			return 98, 92, 88
+		case "desert":
+			return 108, 102, 94
 		default:
-			return 154, 144, 126
+			return 96, 98, 102
+		}
+	case SurfDirtRoad:
+		switch biome {
+		case "arctic":
+			return 144, 146, 148
+		case "volcanic":
+			return 116, 100, 86
+		case "desert":
+			return 168, 138, 98
+		default:
+			return 154, 132, 98
 		}
 	case SurfMud:
 		return 96, 78, 56
+	case SurfMarsh:
+		switch biome {
+		case "desert":
+			return 108, 114, 72
+		case "arctic":
+			return 92, 116, 112
+		case "volcanic":
+			return 68, 70, 58
+		default:
+			return 66, 94, 62
+		}
 	case SurfSand:
 		return 204, 184, 134
 	case SurfSnow:
@@ -261,6 +287,22 @@ func previewSurfaceColor(biome string, surf uint8) (float64, float64, float64) {
 		return 116, 118, 112
 	case SurfRubble:
 		return 128, 120, 112
+	case SurfConcrete:
+		switch biome {
+		case "desert":
+			return 172, 162, 144
+		case "arctic":
+			return 160, 168, 176
+		case "volcanic":
+			return 130, 126, 122
+		default:
+			return 158, 158, 152
+		}
+	case SurfScorched:
+		if biome == "volcanic" {
+			return 44, 38, 36
+		}
+		return 60, 54, 48
 	}
 	switch biome {
 	case "desert":

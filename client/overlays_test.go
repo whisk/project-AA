@@ -242,7 +242,7 @@ func TestBuildUnitTooltipInfoAndSelectionSummary(t *testing.T) {
 		BuildQueue: []string{"heavy_tank"}, BuildTimeLeftSec: 44.2,
 	}
 	infoEF := buildUnitTooltipInfo(enemyFac, gd, 0)
-	if infoEF.Title != "Factory" || infoEF.Badge != "RED" {
+	if infoEF.Title != "Vehicle factory" || infoEF.Badge != "RED" {
 		t.Fatalf("unexpected enemy factory tooltip: %+v", infoEF)
 	}
 	if strings.Contains(infoEF.Line1, "Assault") || !strings.Contains(infoEF.Line1, "0:45") {

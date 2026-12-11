@@ -7,10 +7,11 @@ import (
 
 // Request represents a queued pathfinding query for a unit or formation group.
 type Request struct {
-	ID    uint32 // stable unitID or groupID key for deterministic FIFO deduplication
-	Class data.SizeClass
-	Start vec.Vec2
-	Goal  vec.Vec2
+	ID      uint32 // stable unitID or groupID key for deterministic FIFO deduplication
+	Class   data.SizeClass
+	Wheeled bool
+	Start   vec.Vec2
+	Goal    vec.Vec2
 }
 
 // Result is a completed pathfinding response returned by StepBudget.
@@ -30,5 +31,6 @@ type Pathfinder interface {
 	QueueLen() int
 	StepBudget(maxNodes int) []Result
 	FindPathImmediate(class data.SizeClass, start, goal vec.Vec2) ([]vec.Vec2, bool)
+	FindPathImmediateNav(navClass int, start, goal vec.Vec2) ([]vec.Vec2, bool)
 	InvalidateRect(minX, minY, maxX, maxY float64)
 }

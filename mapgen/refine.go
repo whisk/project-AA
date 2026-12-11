@@ -14,15 +14,19 @@ const GeneratorVersion = "0.2.0-phase2"
 
 // Surface IDs matching data/files/surfaces.json.
 const (
-	SurfGround uint8 = 0
-	SurfRoad   uint8 = 1
-	SurfMud    uint8 = 2
-	SurfSand   uint8 = 3
-	SurfSnow   uint8 = 4
-	SurfRock   uint8 = 5
-	SurfRubble uint8 = 6
-	SurfWater  uint8 = 7
-	SurfLava   uint8 = 8
+	SurfGround   uint8 = 0
+	SurfRoad     uint8 = 1
+	SurfMud      uint8 = 2
+	SurfSand     uint8 = 3
+	SurfSnow     uint8 = 4
+	SurfRock     uint8 = 5
+	SurfRubble   uint8 = 6
+	SurfWater    uint8 = 7
+	SurfLava     uint8 = 8
+	SurfDirtRoad uint8 = 9
+	SurfMarsh    uint8 = 10
+	SurfConcrete uint8 = 11
+	SurfScorched uint8 = 12
 )
 
 // RefineConfig configures the sketch-to-map refiner.
@@ -114,6 +118,14 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 	for _, ra := range rampAnchors {
 		rampCenters = append(rampCenters, ra.center)
 	}
+	for r := 0; r < exp.Rows; r++ {
+		for c := 0; c < exp.Cols; c++ {
+			f := exp.FeatureAt(c, r)
+			if f == 'B' || f == 'D' {
+				rampCenters = append(rampCenters, cellCenter(c, r, exp.CellSize))
+			}
+		}
+	}
 
 	// Precompute spatial flattening fields around markers and ramps via bounding boxes
 	// (mathematically identical to per-pixel loops, but O(M*R^2) instead of O(W*H*M)).
@@ -122,15 +134,26 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 	markerBumpField := buildFlattenField(w, h, markerCenters, cs*0.65)
 	rampBumpField := buildFlattenField(w, h, rampCenters, cs*0.85)
 
-	// Step 1: Upsample heights with symmetric domain warping so cliff borders curve naturally.
+	// Step 1: Upsample heights with multi-octave symmetric domain warping so plateaus, ridges,
+	// and shorelines curve organically instead of following boxy grid lines.
 	rawH := make([]float64, w*h)
 	isWaterPix := make([]bool, w*h)
 	isLavaPix := make([]bool, w*h)
 	hillMaskRaw := make([]float64, w*h)
 	warpedFeat := make([]byte, w*h)
 
-	warpAmp := cs * 0.34
-	warpFreq := 1.0 / (cs * 1.35)
+	warpT := vec.Clamp((cs-16.0)/16.0, 0, 1)
+	macroWarpAmp := cs * vec.Lerp(0.22, 0.28, warpT)
+	macroWarpFreq := 1.0 / (cs * 2.25)
+	detailWarpAmp := cs * vec.Lerp(0.10, 0.14, warpT)
+	detailWarpFreq := 1.0 / (cs * 0.90)
+	maxWarpLen := cs * vec.Lerp(0.34, 0.42, warpT)
+
+	hasHybridBox := exp.Symmetry == mapfmt.SymmetryHybrid && exp.CenterBox[2] > exp.CenterBox[0] && exp.CenterBox[3] > exp.CenterBox[1]
+	hx0W := float64(exp.CenterBox[0]) * cs
+	hy0W := float64(exp.CenterBox[1]) * cs
+	hx1W := float64(exp.CenterBox[2]) * cs
+	hy1W := float64(exp.CenterBox[3]) * cs
 
 	for y := 0; y < h; y++ {
 		fy := float64(y) + 0.5
@@ -138,39 +161,156 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 		for x := 0; x < w; x++ {
 			fx := float64(x) + 0.5
 			idx := rowOff + x
-			sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
-			// Dampen warp smoothly near map borders, marker pads, and ramp centres.
+			effSym := exp.Symmetry
+			if hasHybridBox && (fx < hx0W || fx > hx1W || fy < hy0W || fy > hy1W) {
+				effSym = mapfmt.SymmetryRot180
+			}
+			sx, sy := canonicalCoords(fx, fy, w, h, effSym)
+			// Dampen warp smoothly near map borders, hybrid central frame, marker pads, and ramp centres.
 			damp := borderDamp(fx, fy, w, h, cs*0.65)
+			if hasHybridBox {
+				// Dampen warp right along the 4 edges of CenterBox so border cliffs/moats align cleanly with ∂CenterBox
+				// and the outer rot180 warp field transitions without a discontinuity into the asymmetric center.
+				inX := fx >= hx0W-cs*0.65 && fx <= hx1W+cs*0.65
+				inY := fy >= hy0W-cs*0.65 && fy <= hy1W+cs*0.65
+				if inX && inY {
+					dEdge := math.Min(
+						math.Min(math.Abs(fx-hx0W), math.Abs(fx-hx1W)),
+						math.Min(math.Abs(fy-hy0W), math.Abs(fy-hy1W)),
+					)
+					if (fx >= hx0W && fx <= hx1W) || (fy >= hy0W && fy <= hy1W) {
+						damp *= vec.Smoothstep(0, cs*0.65, dEdge)
+					}
+				}
+			}
 			damp *= markerWarpField[idx]
 			damp *= 0.15 + 0.85*rampWarpField[idx]
 
-			dx := FBM2D(sx*warpFreq, sy*warpFreq, cfg.Seed+17, 3) * warpAmp * damp
-			dy := FBM2D(sx*warpFreq+31.7, sy*warpFreq-19.3, cfg.Seed+53, 3) * warpAmp * damp
+			dxMacro := FBM2D(sx*macroWarpFreq, sy*macroWarpFreq, cfg.Seed+17, 3) * macroWarpAmp
+			dyMacro := FBM2D(sx*macroWarpFreq+31.7, sy*macroWarpFreq-19.3, cfg.Seed+53, 3) * macroWarpAmp
+			dxDetail := FBM2D((sx+dxMacro*0.5)*detailWarpFreq+13.1, (sy+dyMacro*0.5)*detailWarpFreq-7.9, cfg.Seed+89, 2) * detailWarpAmp
+			dyDetail := FBM2D((sx+dxMacro*0.5)*detailWarpFreq-23.4, (sy+dyMacro*0.5)*detailWarpFreq+17.2, cfg.Seed+131, 2) * detailWarpAmp
+
+			dx := (dxMacro + dxDetail) * damp
+			dy := (dyMacro + dyDetail) * damp
+			if wLen := math.Hypot(dx, dy); wLen > maxWarpLen {
+				scale := maxWarpLen / wLen
+				dx *= scale
+				dy *= scale
+			}
 			// Flip warp vector components for mirrored halves so geometry stays strictly symmetric.
-			dx, dy = reflectWarp(dx, dy, fx, fy, w, h, exp.Symmetry)
+			dx, dy = reflectWarp(dx, dy, fx, fy, w, h, effSym)
 
 			wx := vec.Clamp(fx+dx, 0, float64(w)-0.001)
 			wy := vec.Clamp(fy+dy, 0, float64(h)-0.001)
 
-			c := clampInt(int(wx)/exp.CellSize, 0, exp.Cols-1)
-			r := clampInt(int(wy)/exp.CellSize, 0, exp.Rows-1)
+			// Bilinear-weighted contour sampling across the 4 surrounding sketch cell centers:
+			// eliminates 90-degree Lego cell corners and turns staircases into smooth flowing curves,
+			// while preserving crisp cliff levels without phantom intermediate shelves.
+			gx := wx/cs - 0.5
+			gy := wy/cs - 0.5
+			c0 := int(math.Floor(gx))
+			r0 := int(math.Floor(gy))
+			tx := gx - float64(c0)
+			ty := gy - float64(r0)
+			cc0 := clampInt(c0, 0, exp.Cols-1)
+			cc1 := clampInt(c0+1, 0, exp.Cols-1)
+			rr0 := clampInt(r0, 0, exp.Rows-1)
+			rr1 := clampInt(r0+1, 0, exp.Rows-1)
 
-			feat := exp.FeatureAt(c, r)
-			lvl := exp.HeightAt(c, r)
-			warpedFeat[idx] = feat
+			wts := [4]float64{
+				(1.0 - tx) * (1.0 - ty),
+				tx * (1.0 - ty),
+				(1.0 - tx) * ty,
+				tx * ty,
+			}
+			corners := [4][2]int{
+				{cc0, rr0}, {cc1, rr0}, {cc0, rr1}, {cc1, rr1},
+			}
 
-			if feat == '~' || feat == 'B' || feat == 'D' {
-				isWaterPix[idx] = true
-				rawH[idx] = 0.4
-			} else if feat == 'L' {
+			var waterW, lavaW, hillW float64
+			var dryLvls [4]uint8
+			var dryWts [4]float64
+			dryN := 0
+
+			var hintChars [4]byte
+			var hintWts [4]float64
+			hintN := 0
+
+			for k := 0; k < 4; k++ {
+				wk := wts[k]
+				f := exp.FeatureAt(corners[k][0], corners[k][1])
+				switch f {
+				case '~', 'B', 'D':
+					waterW += wk
+				case 'L':
+					lavaW += wk
+				default:
+					if f == 'h' {
+						hillW += wk
+					}
+					lvl := exp.HeightAt(corners[k][0], corners[k][1])
+					found := false
+					for j := 0; j < dryN; j++ {
+						if dryLvls[j] == lvl {
+							dryWts[j] += wk
+							found = true
+							break
+						}
+					}
+					if !found {
+						dryLvls[dryN] = lvl
+						dryWts[dryN] = wk
+						dryN++
+					}
+					if f == 'm' || f == 'M' || f == 's' || f == 'n' || f == 'c' || f == 'x' {
+						hf := false
+						for j := 0; j < hintN; j++ {
+							if hintChars[j] == f {
+								hintWts[j] += wk
+								hf = true
+								break
+							}
+						}
+						if !hf {
+							hintChars[hintN] = f
+							hintWts[hintN] = wk
+							hintN++
+						}
+					}
+				}
+			}
+
+			if lavaW >= 0.50 {
 				isLavaPix[idx] = true
 				rawH[idx] = 0.4
+				warpedFeat[idx] = 'L'
+			} else if waterW >= 0.50 {
+				isWaterPix[idx] = true
+				rawH[idx] = 0.4
+				warpedFeat[idx] = '~'
 			} else {
-				rawH[idx] = cfg.BaseHeight + float64(lvl)*cfg.LevelHeight
+				bestLvl := uint8(0)
+				bestW := -1.0
+				for j := 0; j < dryN; j++ {
+					if dryWts[j] > bestW+1e-9 || (math.Abs(dryWts[j]-bestW) <= 1e-9 && dryLvls[j] > bestLvl) {
+						bestW = dryWts[j]
+						bestLvl = dryLvls[j]
+					}
+				}
+				rawH[idx] = cfg.BaseHeight + float64(bestLvl)*cfg.LevelHeight
+
+				bestHint := byte('.')
+				bestHW := 0.45
+				for j := 0; j < hintN; j++ {
+					if hintWts[j] > bestHW+1e-9 || (math.Abs(hintWts[j]-bestHW) <= 1e-9 && hintChars[j] > bestHint) {
+						bestHW = hintWts[j]
+						bestHint = hintChars[j]
+					}
+				}
+				warpedFeat[idx] = bestHint
 			}
-			if feat == 'h' {
-				hillMaskRaw[idx] = 1.0
-			}
+			hillMaskRaw[idx] = hillW
 		}
 	}
 
@@ -187,11 +327,14 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 	hillWeight := make([]float64, w*h)
 	boxBlurSeparable(hillMaskRaw, tmp, hillWeight, w, h, 6)
 
-	// Step 3: Add deterministic rolling hills, shallow dells, and organic bumps BEFORE solving ramps,
-	// so the harmonic ramp solver seamlessly interpolates the undulating plateau rims with zero kinks.
-	swellFreq := 1.0 / (cs * 2.1)
-	bumpFreq := 1.0 / (cs * 0.85)
+	// Step 3: Add deterministic multi-scale rolling hills, macro-undulation, shallow dells,
+	// and organic bumps BEFORE solving ramps so the harmonic ramp solver seamlessly interpolates
+	// undulating plateau rims with zero kinks.
+	macroUndulFreq := 1.0 / (cs * 2.85)
+	swellFreq := 1.0 / (cs * 1.50)
+	bumpFreq := 1.0 / (cs * 0.75)
 	hillFreq := 1.0 / (cs * 1.15)
+	minDryHeight := cfg.WaterLevel + 0.65
 	for y := 0; y < h; y++ {
 		fy := float64(y) + 0.5
 		rowOff := y * w
@@ -204,47 +347,74 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 			sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
 			// Keep marker pads and ramp openings calm so bases sit flat and ramp mouths stay clean.
 			padFactor := markerBumpField[idx] * rampBumpField[idx]
-			// Broad swells & shallow dells plus medium bumps across all land
-			swell := FBM2D(sx*swellFreq-11.3, sy*swellFreq+23.7, cfg.Seed+197, 3) * 1.15
-			bump := FBM2D(sx*bumpFreq, sy*bumpFreq, cfg.Seed+211, 3) * 0.55
-			n := (swell + bump) * padFactor
+			// Broad macro-undulation + medium swells + fine organic surface variation
+			macro := FBM2D(sx*macroUndulFreq-11.3, sy*macroUndulFreq+23.7, cfg.Seed+197, 3) * 1.25
+			swell := FBM2D(sx*swellFreq+19.1, sy*swellFreq-14.3, cfg.Seed+233, 3) * 0.68
+			bump := FBM2D(sx*bumpFreq, sy*bumpFreq, cfg.Seed+211, 2) * 0.30
+			n := vec.Clamp(macro+swell+bump, -1.65, 1.85) * padFactor
 			if hw := hillWeight[idx]; hw > 0.001 {
-				// Smooth rolling hill / dell relief in 'h' regions
-				hill := FBM2D(sx*hillFreq+7.1, sy*hillFreq+13.9, cfg.Seed+307, 3) * 2.5
+				// Smooth rolling hill / foothill knoll relief in 'h' regions
+				hill := FBM2D(sx*hillFreq+7.1, sy*hillFreq+13.9, cfg.Seed+307, 3) * 2.45
 				n += hill * hw * padFactor
 			}
-			heights[idx] += n
+			nh := heights[idx] + n
+			if nh < minDryHeight && heights[idx] >= minDryHeight {
+				nh = minDryHeight
+			}
+			heights[idx] = nh
 		}
 	}
 
-	// Step 2b: Carve/relax smooth harmonic elliptic ramps across every cliff crossing marked with '/' or '='.
+	// Step 2b: Carve/relax smooth harmonic elliptic ramps across every cliff crossing marked with '/', '=', or 'd'.
 	applyRamps(exp, rampAnchors, heights, cfg)
 
 	// Step 4: Carve water and lava basins cleanly below WaterLevel with gently sloping banks.
-	hasHazard := false
+	hasWater, hasLava := false, false
 	isHazardPix := make([]bool, w*h)
 	for i := range isHazardPix {
-		if isWaterPix[i] || isLavaPix[i] {
+		if isWaterPix[i] {
 			isHazardPix[i] = true
-			hasHazard = true
+			hasWater = true
+		} else if isLavaPix[i] {
+			isHazardPix[i] = true
+			hasLava = true
 		}
 	}
-	var waterDist []int
-	if hasHazard {
-		waterDist = applyWater(isHazardPix, heights, w, h, cfg.WaterLevel)
+	var waterDist, lavaDist []int
+	if hasWater || hasLava {
+		applyWater(isHazardPix, heights, w, h, cfg.WaterLevel)
+		if hasWater {
+			waterDist = computeMaskManhattan(isWaterPix, w, h, 8)
+		}
+		if hasLava {
+			lavaDist = computeMaskManhattan(isLavaPix, w, h, 9)
+		}
 	}
 
-	// Step 5: Smooth road network ribbons & gentle flattened road bed for '=' cells.
-	roadSegs := collectRoadSegments(exp)
+	// Step 5: Smooth Chaikin-curved paved road ('=') & dirt track ('d') networks with gentle graded beds.
+	roadSegs := collectSmoothRoadSegments(exp, '=', 0)
+	dirtRoadSegs := collectSmoothRoadSegments(exp, 'd', '=')
 	sw, sh := w/mapfmt.SurfaceCellSize, h/mapfmt.SurfaceCellSize
 	roadSurfMask := make([]bool, sw*sh)
+	dirtRoadSurfMask := make([]bool, sw*sh)
 	if len(roadSegs) > 0 {
-		applyRoadBedAndMask(roadSegs, heights, isHazardPix, roadSurfMask, w, h, sw, sh, cfg)
+		applyRoadBedAndMask(roadSegs, heights, isHazardPix, roadSurfMask, w, h, sw, sh, 3.05, 5.2, cfg)
+	}
+	if len(dirtRoadSegs) > 0 {
+		applyRoadBedAndMask(dirtRoadSegs, heights, isHazardPix, dirtRoadSurfMask, w, h, sw, sh, 2.05, 3.6, cfg)
 	}
 
 	// Flatten marker pads so HQs, factories, flags, and abandoned vehicles rest on level ground.
-	for _, mc := range markerCenters {
-		flattenPad(heights, w, h, mc.X, mc.Y, 6.5, 10.0)
+	for _, m := range exp.Markers {
+		mc := cellCenter(m.Col, m.Row, exp.CellSize)
+		switch m.Kind {
+		case mapfmt.MarkerHQ:
+			flattenPad(heights, w, h, mc.X, mc.Y, 8.5, 13.0)
+		case mapfmt.MarkerFactory:
+			flattenPad(heights, w, h, mc.X, mc.Y, 7.0, 10.5)
+		default:
+			flattenPad(heights, w, h, mc.X, mc.Y, 6.5, 10.0)
+		}
 	}
 
 	// Clamp to [0, MaxHeight] and convert to float32.
@@ -253,11 +423,14 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 		heightsF32[i] = float32(vec.Clamp(v, 0, cfg.MaxHeight))
 	}
 
-	// Step 6: Build 2-unit surface grid (water, lava, roads, cliff rock, sketch hints m/s/n, biome rules).
+	// Step 6: Build 2-unit surface grid (water, lava, paved & dirt roads, cliff rock,
+	// sketch hints m/s/n/M/c/x, organic sandy/marsh shores, scorched lava margins, biome rules).
 	baseSurf := biomeBaseSurface(exp.Biome)
 	surfaces := make([]uint8, sw*sh)
 	snowLine := cfg.BaseHeight + 3.6*cfg.LevelHeight
 	snowNoiseFreq := 1.0 / (cs * 1.4)
+	shoreNoiseFreq := 1.0 / (cs * 1.15)
+	ashNoiseFreq := 1.0 / (cs * 0.90)
 
 	for cy := 0; cy < sh; cy++ {
 		wy := cy*mapfmt.SurfaceCellSize + 1
@@ -283,6 +456,10 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 				surfaces[sIdx] = SurfRoad
 				continue
 			}
+			if dirtRoadSurfMask[sIdx] && slope <= cfg.MaxSlope {
+				surfaces[sIdx] = SurfDirtRoad
+				continue
+			}
 			if slope > cfg.GentleMaxSlope*1.35 {
 				surfaces[sIdx] = SurfRock
 				continue
@@ -293,21 +470,64 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 			case 'm':
 				surfaces[sIdx] = SurfMud
 				continue
+			case 'M':
+				surfaces[sIdx] = SurfMarsh
+				continue
 			case 's':
 				surfaces[sIdx] = SurfSand
 				continue
 			case 'n':
 				surfaces[sIdx] = SurfSnow
 				continue
+			case 'c':
+				surfaces[sIdx] = SurfConcrete
+				continue
+			case 'x':
+				surfaces[sIdx] = SurfScorched
+				continue
 			}
 
-			// Biome rules: sandy shores near water, snow caps at high elevations.
-			if waterDist != nil && waterDist[pIdx] > 0 && waterDist[pIdx] <= 5 && hVal < cfg.WaterLevel+3.0 && slope <= cfg.GentleMaxSlope {
-				if exp.Biome == "temperate" || exp.Biome == "zstyle" || exp.Biome == "desert" {
-					surfaces[sIdx] = SurfSand
+			// Volcanic / lava margin: charred scorched-earth rim around lava fissures and pools.
+			if lavaDist != nil && lavaDist[pIdx] > 0 && lavaDist[pIdx] <= 8 {
+				sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
+				ashN := FBM2D(sx*ashNoiseFreq+5.7, sy*ashNoiseFreq-11.3, cfg.Seed+641, 2) * 2.4
+				if float64(lavaDist[pIdx]) <= 5.2+ashN {
+					surfaces[sIdx] = SurfScorched
 					continue
 				}
 			}
+
+			// Organic shoreline fringes: natural sand beaches alternating with boggy marsh/mud wetlands.
+			if waterDist != nil && waterDist[pIdx] > 0 && waterDist[pIdx] <= 7 && hVal < cfg.WaterLevel+3.2 && slope <= cfg.GentleMaxSlope {
+				if exp.Biome == "temperate" || exp.Biome == "zstyle" {
+					sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
+					shN := FBM2D(sx*shoreNoiseFreq-9.3, sy*shoreNoiseFreq+14.7, cfg.Seed+613, 2)
+					if shN > 0.14 && hVal < cfg.WaterLevel+2.6 {
+						surfaces[sIdx] = SurfMarsh
+						continue
+					}
+					if shN > 0.02 && waterDist[pIdx] <= 3 && hVal < cfg.WaterLevel+2.4 {
+						surfaces[sIdx] = SurfMud
+						continue
+					}
+					if waterDist[pIdx] <= 5 {
+						surfaces[sIdx] = SurfSand
+						continue
+					}
+				} else if exp.Biome == "desert" {
+					sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
+					shN := FBM2D(sx*shoreNoiseFreq-9.3, sy*shoreNoiseFreq+14.7, cfg.Seed+613, 2)
+					if shN > 0.24 && waterDist[pIdx] <= 4 && hVal < cfg.WaterLevel+2.5 {
+						surfaces[sIdx] = SurfMarsh
+						continue
+					}
+					if waterDist[pIdx] <= 5 {
+						surfaces[sIdx] = SurfSand
+						continue
+					}
+				}
+			}
+
 			if (exp.Biome == "temperate" || exp.Biome == "zstyle") && hVal >= snowLine-1.5 {
 				sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
 				sn := FBM2D(sx*snowNoiseFreq, sy*snowNoiseFreq, cfg.Seed+419, 2) * 1.4
@@ -320,6 +540,9 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 			surfaces[sIdx] = baseSurf
 		}
 	}
+
+	// Step 6b: Paint clean poured concrete aprons under every HQ (radius ~12u) and Factory (radius ~9u).
+	paintBaseConcretePads(exp, heightsF32, surfaces, w, h, sw, sh, cfg)
 
 	// Step 7: Generate bridges (if 'B'/'D' cells exist), obstacles (rocks, boulders, ruins, walls/fences, tank traps), and forest trees.
 	bridges := generateBridges(exp)
@@ -340,9 +563,19 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 		}
 	}
 
-	// Step 8: Build HQs, factories, flags, abandoned vehicles, and Voronoi sectors nudged toward cliffs and water.
+	// Step 8: Build HQs, factories, flags, abandoned vehicles, and Planar Seam Graph sector borders.
 	hqs, factories, sectors, abandoned, spots := buildMarkersAndSectors(exp, cfg)
-	sectorGrid := buildNudgedVoronoi(sectors, heightsF32, surfaces, w, h, cfg)
+	var centerSurfBox [4]int
+	if hasHybridBox {
+		sScale := exp.CellSize / mapfmt.SurfaceCellSize
+		centerSurfBox = [4]int{
+			exp.CenterBox[0] * sScale,
+			exp.CenterBox[1] * sScale,
+			exp.CenterBox[2] * sScale,
+			exp.CenterBox[3] * sScale,
+		}
+	}
+	sectorGrid := buildSectorBordersWithCenterBox(sectors, factories, heightsF32, surfaces, w, h, exp.Symmetry, centerSurfBox, cfg)
 
 	// Attach factories to their containing sector.
 	for i := range factories {
@@ -352,6 +585,7 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 		factories[i].SectorID = sid
 		if sid >= 0 && sid < len(sectors) {
 			sectors[sid].HasFactory = true
+			sectors[sid].FactoryKind = factories[i].Kind
 			sectors[sid].FactoryPos = factories[i].Pos
 		}
 	}
@@ -433,8 +667,8 @@ func buildRampCells(exp *mapfmt.Sketch) []bool {
 				mask[r*exp.Cols+c] = true
 				continue
 			}
-			// Road '=' crossing between different height levels acts as a paved ramp.
-			if f == '=' {
+			// Road '=' or dirt track 'd' crossing between different height levels acts as a graded ramp.
+			if f == '=' || f == 'd' {
 				h0 := exp.HeightAt(c, r)
 				dirs := [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}
 				for _, d := range dirs {
@@ -644,13 +878,10 @@ func applyRamps(exp *mapfmt.Sketch, anchors []rampAnchor, heights []float64, cfg
 	}
 }
 
-func applyWater(isWater []bool, heights []float64, w, h int, waterLevel float64) []int {
-	// Distance transform (Manhattan up to 6 units) from water/lava pixels for smooth shoreline banks and sand shores.
-	const maxDist = 6
-	const bankDist = 4
+func computeMaskManhattan(mask []bool, w, h, maxDist int) []int {
 	dist := make([]int, w*h)
-	for i := range dist {
-		if isWater[i] {
+	for i, m := range mask {
+		if m {
 			dist[i] = 0
 		} else {
 			dist[i] = maxDist + 1
@@ -678,15 +909,33 @@ func applyWater(isWater []bool, heights []float64, w, h int, waterLevel float64)
 			}
 		}
 	}
+	return dist
+}
+
+func applyWater(isWater []bool, heights []float64, w, h int, waterLevel float64) []int {
+	// Distance transform (Manhattan) from water/lava pixels for smooth shoreline banks,
+	// plus interior depth transform so deeper lake/river centers slope organically downward.
+	const maxDist = 6
+	const bankDist = 4
+	dist := computeMaskManhattan(isWater, w, h, maxDist)
+
+	// Interior distance from dry land for organic basin bathymetry.
+	isDry := make([]bool, len(isWater))
+	for i, iw := range isWater {
+		isDry[i] = !iw
+	}
+	inDist := computeMaskManhattan(isDry, w, h, 8)
 
 	for i, d := range dist {
 		if d == 0 {
-			if heights[i] > waterLevel-1.2 {
-				heights[i] = waterLevel - 1.2
+			depthT := vec.Clamp(float64(inDist[i])/6.0, 0, 1)
+			target := waterLevel - vec.Lerp(0.85, 1.75, depthT)
+			if heights[i] > target {
+				heights[i] = target
 			}
 		} else if d <= bankDist {
 			t := float64(d) / float64(bankDist)
-			bankCap := vec.Lerp(waterLevel-0.6, heights[i], vec.Smoothstep(0, 1, t))
+			bankCap := vec.Lerp(waterLevel-0.55, heights[i], vec.Smoothstep(0, 1, t))
 			if heights[i] > bankCap {
 				heights[i] = bankCap
 			}
@@ -699,76 +948,221 @@ type roadSegment struct {
 	a, b vec.Vec2
 }
 
-// collectRoadSegments connects adjacent '=' cells into smooth road centerline segments.
-func collectRoadSegments(exp *mapfmt.Sketch) []roadSegment {
-	var segs []roadSegment
-	isRoad := func(c, r int) bool {
-		if c < 0 || c >= exp.Cols || r < 0 || r >= exp.Rows {
-			return false
+// collectSmoothRoadSegments traces connected polylines through cells of targetChar
+// (optionally linking into orthogonally adjacent connectToChar junctions) and applies
+// symmetric Chaikin corner-cutting subdivision so highways and dirt tracks sweep gracefully
+// instead of stair-stepping on grid L-bends.
+func collectSmoothRoadSegments(exp *mapfmt.Sketch, targetChar byte, connectToChar byte) []roadSegment {
+	cols, rows := exp.Cols, exp.Rows
+	n := cols * rows
+	isTarget := make([]bool, n)
+	hasAny := false
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			if exp.FeatureAt(c, r) == targetChar {
+				isTarget[r*cols+c] = true
+				hasAny = true
+			}
 		}
-		f := exp.FeatureAt(c, r)
-		return f == '='
+	}
+	if !hasAny {
+		return nil
 	}
 
-	// Build smooth rounded corner connections: if a road cell has 2+ neighbors, connect each neighbor's
-	// edge midpoint to the cell center (and add subtle corner chamfering via quadratic midpoint smoothing).
-	for r := 0; r < exp.Rows; r++ {
-		for c := 0; c < exp.Cols; c++ {
-			if !isRoad(c, r) {
+	// Build undirected graph over road cells (+ adjacent connectToChar junction anchors).
+	adj := make([][]int, n)
+	addEdge := func(u, v int) {
+		for _, prev := range adj[u] {
+			if prev == v {
+				return
+			}
+		}
+		adj[u] = append(adj[u], v)
+		adj[v] = append(adj[v], u)
+	}
+
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			u := r*cols + c
+			if !isTarget[u] {
 				continue
 			}
-			p0 := cellCenter(c, r, exp.CellSize)
-			var cardNeighbors []vec.Vec2
-			for _, d := range [4][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}} {
-				if isRoad(c+d[0], r+d[1]) {
-					cardNeighbors = append(cardNeighbors, cellCenter(c+d[0], r+d[1], exp.CellSize))
+			// Cardinal neighbors (targetChar or connectToChar junction).
+			for _, d := range [4][2]int{{1, 0}, {0, 1}, {-1, 0}, {0, -1}} {
+				nc, nr := c+d[0], r+d[1]
+				if nc < 0 || nc >= cols || nr < 0 || nr >= rows {
+					continue
 				}
-			}
-			if len(cardNeighbors) == 2 {
-				// Check if it's a 90-degree bend; if so, smooth the corner with a 3-segment arc!
-				m0 := p0.Add(cardNeighbors[0]).Scale(0.5)
-				m1 := p0.Add(cardNeighbors[1]).Scale(0.5)
-				d0 := cardNeighbors[0].Sub(p0)
-				d1 := cardNeighbors[1].Sub(p0)
-				if math.Abs(d0.Cross(d1)) > 1.0 {
-					q1 := quadBezier(m0, p0, m1, 0.33)
-					q2 := quadBezier(m0, p0, m1, 0.67)
-					segs = append(segs,
-						roadSegment{a: m0, b: q1},
-						roadSegment{a: q1, b: q2},
-						roadSegment{a: q2, b: m1},
-					)
-				} else {
-					segs = append(segs, roadSegment{a: m0, b: m1})
-				}
-			} else if len(cardNeighbors) > 0 {
-				for _, pn := range cardNeighbors {
-					mid := p0.Add(pn).Scale(0.5)
-					segs = append(segs, roadSegment{a: p0, b: mid})
-				}
-			} else {
-				// Isolated road cell or diagonal-only connection
-				foundDiag := false
-				for _, d := range [4][2]int{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}} {
-					if isRoad(c+d[0], r+d[1]) {
-						pn := cellCenter(c+d[0], r+d[1], exp.CellSize)
-						mid := p0.Add(pn).Scale(0.5)
-						segs = append(segs, roadSegment{a: p0, b: mid})
-						foundDiag = true
+				v := nr*cols + nc
+				if isTarget[v] {
+					if u < v {
+						addEdge(u, v)
+					}
+				} else if nf := exp.FeatureAt(nc, nr); nf == 'B' || nf == 'D' {
+					addEdge(u, v)
+				} else if connectToChar != 0 && exp.FeatureAt(nc, nr) == connectToChar {
+					// Skip interior ladder rungs when a dirt track runs parallel beside a paved highway.
+					p1c, p1r := c-d[1], r+d[0]
+					p2c, p2r := c+d[1], r-d[0]
+					p1Par := p1c >= 0 && p1c < cols && p1r >= 0 && p1r < rows && isTarget[p1r*cols+p1c] && exp.FeatureAt(nc-d[1], nr+d[0]) == connectToChar
+					p2Par := p2c >= 0 && p2c < cols && p2r >= 0 && p2r < rows && isTarget[p2r*cols+p2c] && exp.FeatureAt(nc+d[1], nr-d[0]) == connectToChar
+					if !(p1Par && p2Par) {
+						addEdge(u, v)
 					}
 				}
-				if !foundDiag {
-					segs = append(segs, roadSegment{a: p0, b: p0})
+			}
+			// Diagonal neighbors only when neither shared cardinal neighbor is a target road cell.
+			for _, d := range [2][2]int{{1, 1}, {-1, 1}} {
+				nc, nr := c+d[0], r+d[1]
+				if nc < 0 || nc >= cols || nr < 0 || nr >= rows {
+					continue
 				}
+				v := nr*cols + nc
+				if !isTarget[v] {
+					continue
+				}
+				if isTarget[r*cols+nc] || isTarget[nr*cols+c] {
+					continue
+				}
+				addEdge(u, v)
 			}
 		}
 	}
+
+	type edgeID struct{ u, v int }
+	makeEdgeID := func(u, v int) edgeID {
+		if u > v {
+			u, v = v, u
+		}
+		return edgeID{u: u, v: v}
+	}
+	visitedEdge := make(map[edgeID]bool)
+	var segs []roadSegment
+
+	nodePos := func(idx int) vec.Vec2 {
+		return cellCenter(idx%cols, idx/cols, exp.CellSize)
+	}
+
+	// Emit isolated single-cell road pads.
+	for idx := 0; idx < n; idx++ {
+		if isTarget[idx] && len(adj[idx]) == 0 {
+			p := nodePos(idx)
+			segs = append(segs, roadSegment{a: p, b: p})
+		}
+	}
+
+	// 1. Trace every maximal open chain starting at a node with degree != 2.
+	for start := 0; start < n; start++ {
+		deg := len(adj[start])
+		if deg == 0 || deg == 2 {
+			continue
+		}
+		for _, nxt := range adj[start] {
+			eid := makeEdgeID(start, nxt)
+			if visitedEdge[eid] {
+				continue
+			}
+			pts := []vec.Vec2{nodePos(start)}
+			prev, cur := start, nxt
+			for {
+				visitedEdge[makeEdgeID(prev, cur)] = true
+				pts = append(pts, nodePos(cur))
+				if len(adj[cur]) != 2 || cur == start {
+					break
+				}
+				nextNode := adj[cur][0]
+				if nextNode == prev {
+					nextNode = adj[cur][1]
+				}
+				if visitedEdge[makeEdgeID(cur, nextNode)] {
+					break
+				}
+				prev, cur = cur, nextNode
+			}
+			smooth := chaikinOpen(pts, 2)
+			for i := 0; i+1 < len(smooth); i++ {
+				segs = append(segs, roadSegment{a: smooth[i], b: smooth[i+1]})
+			}
+		}
+	}
+
+	// 2. Trace any remaining pure degree-2 closed cycles.
+	for start := 0; start < n; start++ {
+		if len(adj[start]) != 2 {
+			continue
+		}
+		for _, nxt := range adj[start] {
+			eid := makeEdgeID(start, nxt)
+			if visitedEdge[eid] {
+				continue
+			}
+			var pts []vec.Vec2
+			prev, cur := start, nxt
+			pts = append(pts, nodePos(start))
+			for {
+				visitedEdge[makeEdgeID(prev, cur)] = true
+				if cur == start {
+					break
+				}
+				pts = append(pts, nodePos(cur))
+				nextNode := adj[cur][0]
+				if nextNode == prev {
+					nextNode = adj[cur][1]
+				}
+				prev, cur = cur, nextNode
+			}
+			smooth := chaikinClosed(pts, 2)
+			for i := 0; i < len(smooth); i++ {
+				segs = append(segs, roadSegment{a: smooth[i], b: smooth[(i+1)%len(smooth)]})
+			}
+		}
+	}
+
 	return segs
 }
 
-func quadBezier(p0, p1, p2 vec.Vec2, t float64) vec.Vec2 {
-	u := 1.0 - t
-	return p0.Scale(u * u).Add(p1.Scale(2 * u * t)).Add(p2.Scale(t * t))
+// chaikinOpen performs reflection- and reversal-invariant Chaikin corner-cutting on an open polyline,
+// keeping endpoints pinned so road junctions and dead ends meet cleanly.
+func chaikinOpen(pts []vec.Vec2, passes int) []vec.Vec2 {
+	if len(pts) < 3 {
+		return pts
+	}
+	cur := pts
+	for p := 0; p < passes; p++ {
+		m := len(cur)
+		next := make([]vec.Vec2, 0, m*2)
+		next = append(next, cur[0])
+		for i := 0; i < m-1; i++ {
+			a, b := cur[i], cur[i+1]
+			if i > 0 {
+				next = append(next, a.Lerp(b, 0.25))
+			}
+			if i < m-2 {
+				next = append(next, a.Lerp(b, 0.75))
+			}
+		}
+		next = append(next, cur[m-1])
+		cur = next
+	}
+	return cur
+}
+
+// chaikinClosed performs periodic Chaikin corner-cutting on a closed polyline loop.
+func chaikinClosed(pts []vec.Vec2, passes int) []vec.Vec2 {
+	if len(pts) < 3 {
+		return pts
+	}
+	cur := pts
+	for p := 0; p < passes; p++ {
+		m := len(cur)
+		next := make([]vec.Vec2, 0, m*2)
+		for i := 0; i < m; i++ {
+			a, b := cur[i], cur[(i+1)%m]
+			next = append(next, a.Lerp(b, 0.25), a.Lerp(b, 0.75))
+		}
+		cur = next
+	}
+	return cur
 }
 
 func distToSegment(p, a, b vec.Vec2) float64 {
@@ -784,9 +1178,7 @@ func distToSegment(p, a, b vec.Vec2) float64 {
 
 // applyRoadBedAndMask paints roadSurfMask along road segments and applies gentle bed flattening
 // along the road corridor so roads feel graded without disturbing nearby cliffs or ramps.
-func applyRoadBedAndMask(segs []roadSegment, heights []float64, isHazard []bool, roadSurfMask []bool, w, h, sw, sh int, cfg RefineConfig) {
-	const roadHalfW = 3.6
-	const bedHalfW = 5.5
+func applyRoadBedAndMask(segs []roadSegment, heights []float64, isHazard []bool, roadSurfMask []bool, w, h, sw, sh int, roadHalfW, bedHalfW float64, cfg RefineConfig) {
 
 	// 1. Mark 2-unit surface cells along road segments.
 	for _, seg := range segs {
@@ -894,6 +1286,62 @@ func flattenPad(heights []float64, w, h int, cx, cy, innerR, outerR float64) {
 	}
 }
 
+// paintBaseConcretePads pours clean slightly chamfered/rounded concrete aprons under every HQ
+// (~13u radius) and Factory (~10u radius) so military bases feel engineered and distinct.
+func paintBaseConcretePads(exp *mapfmt.Sketch, heights []float32, surfaces []uint8, w, h, sw, sh int, cfg RefineConfig) {
+	for _, m := range exp.Markers {
+		pos := cellCenter(m.Col, m.Row, exp.CellSize)
+		switch m.Kind {
+		case mapfmt.MarkerHQ:
+			paintRoundedRectSurface(surfaces, heights, w, h, sw, sh, pos, 13.5, 13.5, 3.5, 0, SurfConcrete, cfg, false)
+		case mapfmt.MarkerFactory:
+			paintRoundedRectSurface(surfaces, heights, w, h, sw, sh, pos, 10.0, 10.0, 2.6, 0, SurfConcrete, cfg, false)
+		}
+	}
+}
+
+// paintRoundedRectSurface paints an oriented rounded-rectangle pad onto the 2-unit surface grid,
+// skipping water/lava hazards, cliffs, and optionally preserving existing roads.
+func paintRoundedRectSurface(surfaces []uint8, heights []float32, w, h, sw, sh int, center vec.Vec2, halfW, halfH, cornerR, angle float64, surfID uint8, cfg RefineConfig, preserveRoads bool) {
+	rBound := math.Hypot(halfW, halfH) + 2.0
+	cx0 := clampInt(int(math.Floor(center.X-rBound))/mapfmt.SurfaceCellSize, 0, sw-1)
+	cx1 := clampInt(int(math.Ceil(center.X+rBound))/mapfmt.SurfaceCellSize, 0, sw-1)
+	cy0 := clampInt(int(math.Floor(center.Y-rBound))/mapfmt.SurfaceCellSize, 0, sh-1)
+	cy1 := clampInt(int(math.Ceil(center.Y+rBound))/mapfmt.SurfaceCellSize, 0, sh-1)
+	cosA, sinA := math.Cos(-angle), math.Sin(-angle)
+	innerW := math.Max(0, halfW-cornerR)
+	innerH := math.Max(0, halfH-cornerR)
+	for cy := cy0; cy <= cy1; cy++ {
+		wy := float64(cy*mapfmt.SurfaceCellSize) + 1.0
+		dy := wy - center.Y
+		for cx := cx0; cx <= cx1; cx++ {
+			sIdx := cy*sw + cx
+			sf := surfaces[sIdx]
+			if sf == SurfWater || sf == SurfLava || sf == SurfRock {
+				continue
+			}
+			if preserveRoads && (sf == SurfRoad || sf == SurfDirtRoad) {
+				continue
+			}
+			wx := float64(cx*mapfmt.SurfaceCellSize) + 1.0
+			dx := wx - center.X
+			lx := dx*cosA - dy*sinA
+			ly := dx*sinA + dy*cosA
+			qx := math.Max(math.Abs(lx)-innerW, 0)
+			qy := math.Max(math.Abs(ly)-innerH, 0)
+			if math.Hypot(qx, qy) > cornerR {
+				continue
+			}
+			ix := clampInt(int(wx), 0, w-1)
+			iy := clampInt(int(wy), 0, h-1)
+			if localMaxSlope(heights, w, h, ix, iy) > cfg.MaxSlope*0.85 {
+				continue
+			}
+			surfaces[sIdx] = surfID
+		}
+	}
+}
+
 // generateBridges turns connected 'B' (narrow) and 'D' (wide) sketch cells into destructible BridgeSpecs.
 func generateBridges(exp *mapfmt.Sketch) []mapfmt.BridgeSpec {
 	visited := make([]bool, exp.Cols*exp.Rows)
@@ -945,13 +1393,13 @@ func generateBridges(exp *mapfmt.Sketch) []mapfmt.BridgeSpec {
 			var angle float64
 			if horizontal {
 				midY := (float64(minR+maxR)*0.5 + 0.5) * cs
-				pStart = vec.V2(float64(minC)*cs-2.0, midY)
-				pEnd = vec.V2(float64(maxC+1)*cs+2.0, midY)
+				pStart = vec.V2(float64(minC)*cs-5.0, midY)
+				pEnd = vec.V2(float64(maxC+1)*cs+5.0, midY)
 				angle = 0
 			} else {
 				midX := (float64(minC+maxC)*0.5 + 0.5) * cs
-				pStart = vec.V2(midX, float64(minR)*cs-2.0)
-				pEnd = vec.V2(midX, float64(maxR+1)*cs+2.0)
+				pStart = vec.V2(midX, float64(minR)*cs-5.0)
+				pEnd = vec.V2(midX, float64(maxR+1)*cs+5.0)
 				angle = math.Pi * 0.5
 			}
 			span := pStart.Dist(pEnd)
@@ -1028,7 +1476,8 @@ func isNearRoadSurface(surfaces []uint8, sw, sh int, pt vec.Vec2, radius float64
 	cy1 := clampInt(int(math.Ceil(pt.Y+radius))/mapfmt.SurfaceCellSize, 0, sh-1)
 	for cy := cy0; cy <= cy1; cy++ {
 		for cx := cx0; cx <= cx1; cx++ {
-			if surfaces[cy*sw+cx] == SurfRoad {
+			sf := surfaces[cy*sw+cx]
+			if sf == SurfRoad || sf == SurfDirtRoad {
 				return true
 			}
 		}
@@ -1445,11 +1894,40 @@ func generateRuins(exp *mapfmt.Sketch, heights []float32, surfaces []uint8, cfg 
 			for cx := cx0; cx <= cx1; cx++ {
 				sIdx := cy*sw + cx
 				sf := surfaces[sIdx]
-				if sf == SurfWater || sf == SurfLava || sf == SurfRoad || sf == SurfRock {
+				if sf == SurfWater || sf == SurfLava || sf == SurfRoad || sf == SurfDirtRoad || sf == SurfRock {
 					continue
 				}
 				if pointInConvexPoly(vec.V2(float64(cx*mapfmt.SurfaceCellSize)+1.0, wy), poly) {
 					surfaces[sIdx] = SurfRubble
+				}
+			}
+		}
+	}
+
+	paintTownPlaza := func(comp [][2]int, zoneAngle float64) {
+		padHalf := cs * 0.44
+		padCorner := cs * 0.14
+		compSet := make(map[[2]int]bool, len(comp))
+		for _, cell := range comp {
+			compSet[cell] = true
+		}
+		paintOne := func(center vec.Vec2, ang float64) {
+			paintRoundedRectSurface(surfaces, heights, w, h, sw, sh, center, padHalf, padHalf, padCorner, ang, SurfConcrete, cfg, true)
+			if exp.Symmetry != mapfmt.SymmetryNone {
+				mPos := mirrorPoint(center, w, h, exp.Symmetry)
+				mAng := mirrorAngle(ang, exp.Symmetry)
+				paintRoundedRectSurface(surfaces, heights, w, h, sw, sh, mPos, padHalf, padHalf, padCorner, mAng, SurfConcrete, cfg, true)
+			}
+		}
+		for _, cell := range comp {
+			cc := cellCenter(cell[0], cell[1], exp.CellSize)
+			paintOne(cc, zoneAngle)
+			// Bridge adjacent ruin cells seamlessly into a continuous town plaza.
+			for _, d := range [2][2]int{{1, 0}, {0, 1}} {
+				nb := [2]int{cell[0] + d[0], cell[1] + d[1]}
+				if compSet[nb] {
+					mid := cc.Lerp(cellCenter(nb[0], nb[1], exp.CellSize), 0.5)
+					paintOne(mid, zoneAngle)
 				}
 			}
 		}
@@ -1464,6 +1942,7 @@ func generateRuins(exp *mapfmt.Sketch, heights []float32, surfaces []uint8, cfg 
 			anchor := comp[0]
 			// Town street orientation shared by the whole ruin cluster
 			zoneAngle := hashFloat(int64(anchor[0]*7), int64(anchor[1]*11), cfg.Seed+1103) * math.Pi * 0.5
+			paintTownPlaza(comp, zoneAngle)
 			targetCount := clampInt(len(comp)*2+1, 2, 10)
 			if len(comp) == 1 {
 				targetCount = 2 + (int(hash2D(int64(anchor[0]), int64(anchor[1]), cfg.Seed+1109)) % 2) // 2..3
@@ -1971,6 +2450,7 @@ func buildMarkersAndSectors(exp *mapfmt.Sketch, cfg RefineConfig) ([]mapfmt.HQSp
 		pos := cellCenter(m.Col, m.Row, exp.CellSize)
 		factories = append(factories, mapfmt.FactorySpec{
 			ID:         i + 1,
+			Kind:       m.Subtype,
 			SectorID:   -1, // filled after Voronoi
 			Pos:        pos,
 			SketchCell: [2]int{m.Col, m.Row},
@@ -2059,89 +2539,6 @@ func (h *typedMinHeap) pop() dijkNode {
 		i = smallest
 	}
 	return top
-}
-
-// buildNudgedVoronoi computes sector ownership on the 2-unit grid using multi-source Dijkstra
-// with high traversal cost across cliffs and water so borders naturally align to terrain breaks.
-func buildNudgedVoronoi(sectors []mapfmt.SectorSpec, heights []float32, surfaces []uint8, w, h int, cfg RefineConfig) []int16 {
-	sw, sh := w/mapfmt.SurfaceCellSize, h/mapfmt.SurfaceCellSize
-	grid := make([]int16, sw*sh)
-	if len(sectors) == 0 {
-		return grid
-	}
-	dist := make([]float64, sw*sh)
-	for i := range dist {
-		dist[i] = math.Inf(1)
-		grid[i] = -1
-	}
-
-	// Precompute cell traversal penalty: cliffs and water strongly resist border crossing.
-	cellCost := make([]float64, sw*sh)
-	for cy := 0; cy < sh; cy++ {
-		wy := cy*mapfmt.SurfaceCellSize + 1
-		for cx := 0; cx < sw; cx++ {
-			wx := cx*mapfmt.SurfaceCellSize + 1
-			idx := cy*sw + cx
-			if surfaces[idx] == SurfWater || surfaces[idx] == SurfLava {
-				cellCost[idx] = 6.0
-				continue
-			}
-			slope := localMaxSlope(heights, w, h, wx, wy)
-			if slope > cfg.MaxSlope {
-				cellCost[idx] = 8.0
-			} else if slope > cfg.GentleMaxSlope {
-				cellCost[idx] = 1.8
-			} else {
-				cellCost[idx] = 1.0
-			}
-		}
-	}
-
-	pq := make(typedMinHeap, 0, sw*sh/4)
-	for _, s := range sectors {
-		cx := clampInt(int(s.CenterPos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
-		cy := clampInt(int(s.CenterPos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
-		idx := cy*sw + cx
-		dist[idx] = 0
-		grid[idx] = int16(s.ID)
-		pq.push(dijkNode{idx: idx, sectorID: int16(s.ID), dist: 0})
-	}
-
-	dirs := [8][2]int{
-		{-1, 0}, {1, 0}, {0, -1}, {0, 1},
-		{-1, -1}, {1, -1}, {-1, 1}, {1, 1},
-	}
-	dirLen := [8]float64{1, 1, 1, 1, math.Sqrt2, math.Sqrt2, math.Sqrt2, math.Sqrt2}
-
-	for len(pq) > 0 {
-		cur := pq.pop()
-		if cur.dist > dist[cur.idx] {
-			continue
-		}
-		cx, cy := cur.idx%sw, cur.idx/sw
-		curCost := cellCost[cur.idx]
-		for k, d := range dirs {
-			nx, ny := cx+d[0], cy+d[1]
-			if nx < 0 || nx >= sw || ny < 0 || ny >= sh {
-				continue
-			}
-			nidx := ny*sw + nx
-			step := dirLen[k] * 0.5 * (curCost + cellCost[nidx])
-			nd := cur.dist + step
-			if nd < dist[nidx] || (nd == dist[nidx] && cur.sectorID < grid[nidx]) {
-				dist[nidx] = nd
-				grid[nidx] = cur.sectorID
-				pq.push(dijkNode{idx: nidx, sectorID: cur.sectorID, dist: nd})
-			}
-		}
-	}
-
-	for i := range grid {
-		if grid[i] < 0 {
-			grid[i] = 0
-		}
-	}
-	return grid
 }
 
 func boxBlurSeparable(src, tmp, dst []float64, w, h, radius int) {

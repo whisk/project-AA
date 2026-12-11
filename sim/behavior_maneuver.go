@@ -4,7 +4,6 @@ import (
 	"math"
 
 	"github.com/whisk/project-aa/sim/nav"
-	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
@@ -43,7 +42,7 @@ func (w *World) stepKiteAway(u *Unit, threatPos, anchor vec.Vec2, leash float64)
 	}
 	// Fallback direct safe retreat if no ring candidate fit
 	uDef := w.gd.Units.Units[u.TypeKey]
-	ci := terrain.ClassIndex(w.unitClass(u))
+	ci := w.unitNavClass(u)
 	away := u.Pos.Sub(threatPos)
 	if away.LenSq() < 1e-4 {
 		away = vec.FromAngle(u.Angle + math.Pi)
@@ -75,7 +74,7 @@ func (w *World) findKitePosition(u *Unit, threatPos, anchor vec.Vec2, maxLeash f
 		return vec.Vec2{}, false
 	}
 	u.kiteProbeCD = 22
-	ci := terrain.ClassIndex(w.unitClass(u))
+	ci := w.unitNavClass(u)
 	ux, uy, okU := w.nav.NearestPassable(ci, u.Pos, 8)
 	if !okU {
 		return vec.Vec2{}, false
@@ -251,7 +250,7 @@ func (w *World) stepOutrangeBackoff(u, enemy *Unit, anchor vec.Vec2, leash, myEf
 		return false
 	}
 	uDef := w.gd.Units.Units[u.TypeKey]
-	ci := terrain.ClassIndex(w.unitClass(u))
+	ci := w.unitNavClass(u)
 	toEnemy := enemy.Pos.Sub(u.Pos)
 	if toEnemy.LenSq() < 1.0 {
 		return false
@@ -305,7 +304,7 @@ func (w *World) preferredFrontFacingAngle(u *Unit, primaryTargetPos vec.Vec2) fl
 		if d > eR+16.0 || d < 1.0 {
 			continue
 		}
-		if !w.isSpottedByTeam(u.Team, e.Pos) {
+		if !w.isUnitSpottedByTeam(u.Team, e) {
 			continue
 		}
 		relAng := math.Abs(nav.WrapAngle(e.Pos.Sub(u.Pos).Angle() - primaryAng))
@@ -324,141 +323,138 @@ func (w *World) preferredFrontFacingAngle(u *Unit, primaryTargetPos vec.Vec2) fl
 }
 
 // stepCombatManeuver runs periodic tactical repositioning for engaged mobile combat units
-// (all armed non-StationaryFire units that are not in MoveHold and are actively attacking):
-//   - Scans every ~1.5-2.2s (45..66 ticks).
-//   - Units with DirectionalArmor (tanks) restrict moves to angled forward & reverse cones that keep
-//     the attacked enemy strictly inside the 150° (±75°) frontal arc, and pivot front armor while holding.
-//   - Units without DirectionalArmor (e.g. buggies, future skirmishers) maneuver freely across the full 360°
-//     (including lateral broadside strafing; forward or reverse as convenient) and do not hull-pivot in place.
-//   - Rejects any worse position (relative quality ratio < 0.95).
-//   - Scales both move probability and maneuver speed smoothly with position quality improvement:
-//   - Equal spot (ratio 0.95..1.03): ~22-32% probability, speed 25-50% of max speed.
-//   - Better spot (ratio > 1.03 -> 1.28+): probability ramps 35-100%, speed ramps 25-100% of max speed
-//     (always capped by MaxSpeed forward and MaxReverseSpeed in reverse).
+// (armed, non-StationaryFire, non-MoveHold, actively attacking):
+//   - Scans every ~1.5-2.2s across a 12-direction ring (360° for free-moving units; forward/reverse
+//     cones keeping the attacked enemy inside the 150° front arc for DirectionalArmor tanks).
+//   - Rejects worse positions (candQuality / curQuality < 0.95).
+//   - Scales probability and speed linearly from 25% (equal/not-worse 0.95..1.05) to 100%
+//     (good spot >= 1.50), always capped by MaxSpeed forward and EffectiveReverseSpeed in reverse.
 func (w *World) stepCombatManeuver(u, enemy *Unit, dist, myEffRange float64, anchor vec.Vec2, leash float64) {
-	uDef := w.gd.Units.Units[u.TypeKey]
-	holdPost := func() {
-		if uDef.DirectionalArmor && enemy != nil {
-			w.pivotFrontTowardThreat(u, enemy.Pos, true)
-		} else {
-			w.phys.ClearDrive(u.BodyID)
+	if !w.canCombatManeuver(u, enemy) || u.salvoLeft > 0 {
+		if u.salvoLeft == 0 {
+			u.hasCombatMove = false
 		}
+		w.holdCombatPost(u, enemy)
+		return
 	}
 
-	if enemy == nil || u.moveStance == MoveHold || u.Airborne || u.Sinking {
-		u.hasCombatMove = false
-		holdPost()
+	if u.hasCombatMove {
+		w.driveCombatMove(u, enemy, anchor, leash)
 		return
+	}
+	if u.combatManeuverTimer > 0 {
+		u.combatManeuverTimer--
+		w.holdCombatPost(u, enemy)
+		return
+	}
+
+	if !w.pickCombatMove(u, enemy, myEffRange, anchor, leash) {
+		w.holdCombatPost(u, enemy)
+	}
+}
+
+func (w *World) holdCombatPost(u, enemy *Unit) {
+	if enemy != nil && w.gd.Units.Units[u.TypeKey].DirectionalArmor {
+		w.pivotFrontTowardThreat(u, enemy.Pos, true)
+		return
+	}
+	w.phys.ClearDrive(u.BodyID)
+}
+
+func (w *World) nextCombatScanDelay(u *Unit) int {
+	return 45 + int((u.ID*19+uint32(w.tick/15))%22) // 1.50s .. 2.23s at 30 Hz
+}
+
+func (w *World) maxFrontArcOffset() float64 {
+	frontHalfRad := 0.5 * w.gd.Weapons.FacingArmor.EffectiveFrontDeg() * math.Pi / 180.0
+	return math.Max(0.45, frontHalfRad-0.45) // ~49° keeps a generous safety margin inside ±75° front arc
+}
+
+func (w *World) canCombatManeuver(u, enemy *Unit) bool {
+	if enemy == nil || u.moveStance == MoveHold || u.Airborne || u.Sinking || w.nav == nil || w.ter == nil {
+		return false
+	}
+	if enemy.Pos.DistSq(u.Pos) < 1.0 {
+		return false
 	}
 	traits := w.unitTacticalTraits(u)
 	_, _, armed := w.unitWeaponDef(u)
-	// Must be actively engaged: FireAtWill (!ManualFireOnly), or explicit OrderAttackUnit on this enemy
 	explicitAttack := u.order.Kind == OrderAttackUnit && u.order.TargetUnitID == enemy.ID
 	canEngage := armed && ((u.fireStance == FireAtWill && !traits.ManualFireOnly) || explicitAttack)
-	enemyR := w.effectiveWeaponRange(enemy, u)
-	if !canEngage || traits.StationaryFire || enemyR <= 0 || !w.enemyDealsMeaningfulDamage(u, enemy) {
-		u.hasCombatMove = false
-		holdPost()
-		return
+	if !canEngage || traits.StationaryFire {
+		return false
 	}
-	if w.nav == nil || w.ter == nil {
-		u.hasCombatMove = false
-		holdPost()
-		return
-	}
+	return w.effectiveWeaponRange(enemy, u) > 0 && w.enemyDealsMeaningfulDamage(u, enemy)
+}
 
-	ci := terrain.ClassIndex(w.unitClass(u))
-	toEnemy := enemy.Pos.Sub(u.Pos)
-	if toEnemy.LenSq() < 1.0 {
-		u.hasCombatMove = false
-		holdPost()
-		return
-	}
-	primaryAng := toEnemy.Angle()
-	frontHalfRad := 0.5 * w.gd.Weapons.FacingArmor.EffectiveFrontDeg() * math.Pi / 180.0
-	maxFrontOff := math.Max(0.45, frontHalfRad-0.12) // ~68° keeps enemy safely inside ±75° front arc
-
-	// Pause briefly mid-salvo so multi-barrel bursts land accurately
-	if u.salvoLeft > 0 {
-		holdPost()
-		return
-	}
-
-	nextScanDelay := func() int {
-		return 45 + int((u.ID*19+uint32(w.tick/15))%22) // 1.50s .. 2.23s at 30 Hz
-	}
-
-	// 1. Execute an active tactical reposition
-	if u.hasCombatMove {
-		if u.combatManeuverTimer > 0 {
-			u.combatManeuverTimer--
+// resolveCombatMoveHeading determines hull heading and gear (forward vs reverse) for driving along
+// travelAng. DirectionalArmor units require keeping primaryAng inside maxFrontOff (returning ok=false
+// for broadside moves); other units move freely in 360° and reverse when the spot is behind their nose.
+func (w *World) resolveCombatMoveHeading(u *Unit, travelAng, primaryAng, maxFrontOff float64) (hullAng float64, reversing, ok bool) {
+	revAng := nav.WrapAngle(travelAng + math.Pi)
+	if w.gd.Units.Units[u.TypeKey].DirectionalArmor {
+		if math.Abs(nav.WrapAngle(primaryAng-travelAng)) <= maxFrontOff {
+			return travelAng, false, true
 		}
-		toTarget := u.combatMoveTarget.Sub(u.Pos)
-		rem := toTarget.Len()
-		if rem <= 1.8 || u.combatManeuverTimer <= 0 || (leash > 0 && u.combatMoveTarget.Dist(anchor) > leash+1.0) {
-			u.hasCombatMove = false
-			u.combatManeuverTimer = nextScanDelay()
-			holdPost()
-			return
+		if math.Abs(nav.WrapAngle(primaryAng-revAng)) <= maxFrontOff {
+			return revAng, true, true
 		}
-		moveDir := toTarget.Scale(1.0 / rem)
-		fwdAng := moveDir.Angle()
-		revHullAng := moveDir.Neg().Angle()
-
-		reversing := false
-		hullAng := fwdAng
-		if uDef.DirectionalArmor {
-			// Directional-armor tanks choose forward vs reverse whichever keeps the attacked enemy
-			// inside the 150° front arc; abort if drift ever pushes the move broadside (> maxFrontOff).
-			fwdOff := math.Abs(nav.WrapAngle(primaryAng - fwdAng))
-			revOff := math.Abs(nav.WrapAngle(primaryAng - revHullAng))
-			if fwdOff <= maxFrontOff {
-				reversing = false
-				hullAng = fwdAng
-			} else if revOff <= maxFrontOff {
-				reversing = true
-				hullAng = revHullAng
-			} else {
-				u.hasCombatMove = false
-				u.combatManeuverTimer = nextScanDelay()
-				holdPost()
-				return
-			}
-		} else {
-			// Non-directional-armor units move freely in 360°, reversing when the short step is behind their current nose.
-			if math.Abs(nav.WrapAngle(fwdAng-u.Angle)) > 2.25 && w.isRearReverseSafe(u, ci, u.Radius+1.8) {
-				reversing = true
-				hullAng = revHullAng
-			}
-		}
-
-		probeDist := math.Min(rem, u.Radius+3.5)
-		probe := u.Pos.Add(moveDir.Scale(probeDist))
-		if !w.isCombatStepSafe(u, ci, probe, reversing) {
-			u.hasCombatMove = false
-			u.combatManeuverTimer = nextScanDelay()
-			holdPost()
-			return
-		}
-		speedFrac := vec.Clamp(u.combatMoveSpeedFrac, 0.25, 1.0)
-		pace := uDef.Speed * speedFrac
-		if reversing {
-			w.phys.SetDrive(u.BodyID, -pace, hullAng) // SetDrive caps at -EffectiveReverseSpeed()
-		} else {
-			w.phys.SetDrive(u.BodyID, pace, hullAng)
-		}
-		return
+		return 0, false, false
 	}
+	if math.Abs(nav.WrapAngle(travelAng-u.Angle)) > 2.25 {
+		return revAng, true, true
+	}
+	return travelAng, false, true
+}
 
-	// 2. Between scans, hold steady (directional-armor tanks pivot front armor; others simply hold)
+func (w *World) driveCombatMove(u, enemy *Unit, anchor vec.Vec2, leash float64) {
 	if u.combatManeuverTimer > 0 {
 		u.combatManeuverTimer--
-		holdPost()
+	}
+	toTarget := u.combatMoveTarget.Sub(u.Pos)
+	rem := toTarget.Len()
+	abort := func() {
+		u.hasCombatMove = false
+		u.combatManeuverTimer = w.nextCombatScanDelay(u)
+		w.holdCombatPost(u, enemy)
+	}
+	if rem <= 1.8 || u.combatManeuverTimer <= 0 || (leash > 0 && u.combatMoveTarget.Dist(anchor) > leash+1.0) {
+		abort()
 		return
 	}
 
-	// 3. Periodic scan (every ~1.5-2.2s): evaluate clear-LOF positions
-	u.combatManeuverTimer = nextScanDelay()
+	moveDir := toTarget.Scale(1.0 / rem)
+	primaryAng := enemy.Pos.Sub(u.Pos).Angle()
+	hullAng, reversing, ok := w.resolveCombatMoveHeading(u, moveDir.Angle(), primaryAng, w.maxFrontArcOffset())
+	if !ok {
+		abort()
+		return
+	}
+
+	ci := w.unitNavClass(u)
+	probe := u.Pos.Add(moveDir.Scale(math.Min(rem, u.Radius+3.5)))
+	if !w.isCombatStepSafe(u, ci, probe, reversing) {
+		abort()
+		return
+	}
+
+	uDef := w.gd.Units.Units[u.TypeKey]
+	pace := uDef.Speed * vec.Clamp(u.combatMoveSpeedFrac, 0.25, 1.0)
+	if reversing {
+		w.phys.SetDrive(u.BodyID, -pace, hullAng) // SetDrive caps at -EffectiveReverseSpeed()
+	} else {
+		w.phys.SetDrive(u.BodyID, pace, hullAng)
+	}
+}
+
+func (w *World) pickCombatMove(u, enemy *Unit, myEffRange float64, anchor vec.Vec2, leash float64) bool {
+	u.combatManeuverTimer = w.nextCombatScanDelay(u)
+	ci := w.unitNavClass(u)
+	uDef := w.gd.Units.Units[u.TypeKey]
+	enemyR := w.effectiveWeaponRange(enemy, u)
+	primaryAng := enemy.Pos.Sub(u.Pos).Angle()
+	maxFrontOff := w.maxFrontArcOffset()
+
 	standoff := w.preferredStandoffRange(u, enemy, myEffRange)
 	minSafeDist := math.Max(18.0, math.Max(u.Radius+enemy.Radius+10.0, myEffRange*0.70))
 	if myEffRange > enemyR+2.0 {
@@ -466,143 +462,89 @@ func (w *World) stepCombatManeuver(u, enemy *Unit, dist, myEffRange float64, anc
 	}
 	maxSafeDist := math.Max(myEffRange*0.93, math.Min(myEffRange-1.0, enemyR+4.5))
 
-	frontAng := primaryAng
+	refAng := primaryAng
 	if uDef.DirectionalArmor {
-		frontAng = w.preferredFrontFacingAngle(u, enemy.Pos)
+		refAng = w.preferredFrontFacingAngle(u, enemy.Pos)
 	}
-	curQ := w.combatPositionQuality(u, enemy, u.Pos, frontAng, standoff, maxFrontOff)
-	if curQ <= 1e-9 {
-		curQ = 1e-9
-	}
-
-	radii := [2]float64{5.2, 8.6}
-	var angOffsets [12]float64
-	if uDef.DirectionalArmor {
-		// Directional-armor tanks sample strictly inside forward & reverse cones (no 70°..110° broadside moves!)
-		angOffsets = [12]float64{
-			math.Pi,                        // Straight reverse
-			0,                              // Straight forward
-			math.Pi + 0.32, math.Pi - 0.32, // Reverse ±18°
-			0.32, -0.32, // Forward ±18°
-			math.Pi + 0.62, math.Pi - 0.62, // Reverse ±35°
-			0.62, -0.62, // Forward ±35°
-			math.Pi + 0.96, math.Pi - 0.96, // Reverse ±55° (still well inside ±75° front arc!)
-		}
-	} else {
-		// Non-directional-armor units sample the full 360° freely (including pure ±90° lateral strafing!)
-		angOffsets = [12]float64{
-			math.Pi * 0.5, -math.Pi * 0.5, // Pure ±90° lateral strafe
-			math.Pi / 3, -math.Pi / 3, // ±60° forward flank
-			2 * math.Pi / 3, -2 * math.Pi / 3, // ±120° rear flank
-			math.Pi / 6, -math.Pi / 6, // ±30° forward
-			5 * math.Pi / 6, -5 * math.Pi / 6, // ±150° back
-			0, math.Pi, // Straight forward / back
-		}
-	}
-
-	bestRatio := 0.0
-	var bestPt vec.Vec2
-	foundBetter := false
-
-	var equalPts [24]vec.Vec2
-	var equalRatios [24]float64
-	equalCount := 0
-
-	for _, rad := range radii {
-		for _, off := range angOffsets {
-			travelAng := nav.WrapAngle(frontAng + off)
-			cand := u.Pos.Add(vec.FromAngle(travelAng).Scale(rad))
-			if leash > 0 && cand.Dist(anchor) > leash {
-				continue
-			}
-			candDist := cand.Dist(enemy.Pos)
-			if candDist < minSafeDist || candDist > maxSafeDist {
-				continue
-			}
-
-			reversing := false
-			moveHullAng := travelAng
-			if uDef.DirectionalArmor {
-				candPrimaryAng := enemy.Pos.Sub(cand).Angle()
-				reversing = math.Cos(off) < 0
-				if reversing {
-					moveHullAng = nav.WrapAngle(travelAng + math.Pi)
-				}
-				if math.Abs(nav.WrapAngle(primaryAng-moveHullAng)) > maxFrontOff ||
-					math.Abs(nav.WrapAngle(candPrimaryAng-moveHullAng)) > maxFrontOff {
-					continue
-				}
-			} else if math.Abs(nav.WrapAngle(travelAng-u.Angle)) > 2.25 {
-				reversing = true
-				moveHullAng = nav.WrapAngle(travelAng + math.Pi)
-			}
-
-			if !w.isCombatStepSafe(u, ci, cand, reversing) {
-				continue
-			}
-			if !w.hasClearLineOfFireFromPos(u, cand, enemy) {
-				continue
-			}
-			candQ := w.combatPositionQuality(u, enemy, cand, moveHullAng, standoff, maxFrontOff)
-			ratio := candQ / curQ
-			// Never choose a worse position (< 0.95)!
-			if ratio < 0.95 {
-				continue
-			}
-			if ratio > 1.03 {
-				if !foundBetter || ratio > bestRatio {
-					bestRatio = ratio
-					bestPt = cand
-					foundBetter = true
-				}
-			} else if equalCount < len(equalPts) {
-				equalPts[equalCount] = cand
-				equalRatios[equalCount] = ratio
-				equalCount++
-			}
-		}
-	}
+	curQ := math.Max(1e-9, w.combatPositionQuality(u, enemy, u.Pos, refAng, standoff, maxFrontOff))
 
 	h := w.rng*6364136223846793005 ^ uint64(u.ID)*2654435761 ^ uint64(w.tick)*2246822519
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
 	roll01 := float64(h%10000) / 10000.0
-	jitter01 := float64((h/10000)%10000) / 10000.0
 
-	if foundBetter {
-		// Better position (ratio > 1.03 -> 1.28+): probability ramps 35% -> 100%, speed ramps 25% -> 100%
-		gainT := vec.Clamp((bestRatio-1.03)/0.25, 0.0, 1.0)
-		prob := 0.35 + 0.65*gainT
-		if roll01 < prob {
-			u.combatMoveTarget = bestPt
-			u.hasCombatMove = true
-			u.combatMoveSpeedFrac = 0.25 + 0.75*vec.Clamp(0.18+0.82*gainT, 0.0, 1.0)
-			u.combatManeuverTimer = 95
-			return
-		}
-	} else if equalCount > 0 {
-		// Equal / not-worse spot (ratio 0.95..1.03): ~22-32% probability, speed 25-50% of max speed
-		idx := int((h/100000000)+uint64(u.combatManeuverPhase)) % equalCount
-		eqRatio := equalRatios[idx]
-		eqT := vec.Clamp((eqRatio-0.95)/0.08, 0.0, 1.0)
-		prob := 0.22 + 0.10*eqT
-		if roll01 < prob {
-			u.combatManeuverPhase = (u.combatManeuverPhase + 1) % 4
-			u.combatMoveTarget = equalPts[idx]
-			u.hasCombatMove = true
-			u.combatMoveSpeedFrac = 0.25 + 0.25*(0.5*eqT+0.5*jitter01)
-			u.combatManeuverTimer = 95
-			return
+	var bestPt, equalPt vec.Vec2
+	bestRatio, equalRatio := 0.0, 0.0
+	equalCount := 0
+
+	// Single 16-direction ring (22.5° increments); resolveCombatMoveHeading automatically filters out
+	// broadside directions for DirectionalArmor units while keeping the full 360° for others.
+	for _, rad := range [2]float64{5.2, 8.6} {
+		for k := 0; k < 16; k++ {
+			travelAng := nav.WrapAngle(refAng + float64(k)*(math.Pi/8.0))
+			cand := u.Pos.Add(vec.FromAngle(travelAng).Scale(rad))
+			if leash > 0 && cand.Dist(anchor) > leash {
+				continue
+			}
+			if d := cand.Dist(enemy.Pos); d < minSafeDist || d > maxSafeDist {
+				continue
+			}
+			hullAng, reversing, ok := w.resolveCombatMoveHeading(u, travelAng, primaryAng, maxFrontOff)
+			if !ok {
+				continue
+			}
+			if uDef.DirectionalArmor && math.Abs(nav.WrapAngle(enemy.Pos.Sub(cand).Angle()-hullAng)) > maxFrontOff {
+				continue
+			}
+			if !w.isCombatStepSafe(u, ci, cand, reversing) || !w.hasClearLineOfFireFromPos(u, cand, enemy) {
+				continue
+			}
+			ratio := w.combatPositionQuality(u, enemy, cand, hullAng, standoff, maxFrontOff) / curQ
+			if ratio < 0.95 {
+				continue
+			}
+			if ratio > 1.05 {
+				if ratio > bestRatio {
+					bestRatio = ratio
+					bestPt = cand
+				}
+			} else {
+				// Deterministic reservoir pick among equal/not-worse spots (0.95..1.05)
+				equalCount++
+				if equalCount == 1 || (h+uint64(k*31)+uint64(u.combatManeuverPhase*7))%uint64(equalCount) == 0 {
+					equalPt = cand
+					equalRatio = ratio
+				}
+			}
 		}
 	}
 
-	holdPost()
+	chosenPt, chosenRatio := bestPt, bestRatio
+	if chosenRatio <= 0 {
+		if equalCount == 0 {
+			return false
+		}
+		chosenPt, chosenRatio = equalPt, equalRatio
+	}
+
+	// Equal/not-worse (0.95..1.05): 25% prob, 25% speed; good (>= 1.50): 100% prob, 100% speed; linear in between.
+	t := vec.Clamp((chosenRatio-1.05)/0.45, 0.0, 1.0)
+	frac := 0.25 + 0.75*t
+	if roll01 >= frac {
+		return false
+	}
+
+	u.combatManeuverPhase = (u.combatManeuverPhase + 1) % 4
+	u.combatMoveTarget = chosenPt
+	u.hasCombatMove = true
+	u.combatMoveSpeedFrac = frac
+	u.combatManeuverTimer = 95
+	return true
 }
 
 // combatPositionQuality returns a strictly positive (> 0) tactical quality score for standing at pt
-// with hull oriented at hullAng while engaging enemy, so candidateQuality / currentQuality cleanly
-// measures relative position quality (>= 0.95 = not worse; > 1.03 = meaningfully better).
+// with hull oriented at hullAng while engaging enemy (candQuality / curQuality >= 0.95 = not worse).
 func (w *World) combatPositionQuality(u, enemy *Unit, pt vec.Vec2, hullAng, standoff, maxFrontOff float64) float64 {
 	toEnemy := enemy.Pos.Sub(pt)
 	if toEnemy.LenSq() < 1.0 {
@@ -612,37 +554,44 @@ func (w *World) combatPositionQuality(u, enemy *Unit, pt vec.Vec2, hullAng, stan
 	if hasDirArmor && math.Abs(nav.WrapAngle(toEnemy.Angle()-hullAng)) > maxFrontOff+0.08 {
 		return 0
 	}
-	z := w.ter.HeightAt(pt.X, pt.Y)
-	util := 0.22 * z
-	util -= 0.012 * math.Abs(toEnemy.Len()-standoff)
+	util := 0.22*w.ter.HeightAt(pt.X, pt.Y) - 0.012*math.Abs(toEnemy.Len()-standoff)
+	if w.gd.Units.Units[u.TypeKey].Robot {
+		covMult := w.robotCoverMultAt(pt, u.Radius, enemy.Pos)
+		if covMult < 0.99 {
+			util += (1.0 - covMult) * 1.15
+		}
+		if w.ter.InCanopyAt(pt.X, pt.Y) {
+			util += 0.22
+		}
+	}
 
-	for _, oid := range w.order {
-		if oid == u.ID {
-			continue
-		}
-		o := w.units[oid]
-		if !o.Kind.IsAlive() || o.HP <= 0 {
-			continue
-		}
-		if o.Kind.IsVehicle() && o.Team == u.Team {
-			crowdR := u.Radius + o.Radius + 2.8
-			if pt.DistSq(o.Pos) < crowdR*crowdR {
-				util -= 0.28
-			}
-			continue
-		}
-		if hasDirArmor && o.Team != u.Team && o.ID != enemy.ID && (u.Team == 0 || u.Team == 1) {
-			eR := w.effectiveWeaponRange(o, u)
-			if eR <= 0 || pt.Dist(o.Pos) > eR+12.0 || !w.isSpottedByTeam(u.Team, o.Pos) {
+	if u.Team == 0 || u.Team == 1 {
+		for _, ally := range w.aliveTeam[u.Team] {
+			if ally == nil || ally.ID == u.ID || !ally.Kind.IsVehicle() {
 				continue
 			}
-			rel := math.Abs(nav.WrapAngle(o.Pos.Sub(pt).Angle() - hullAng))
+			crowdR := u.Radius + ally.Radius + 2.8
+			if pt.DistSq(ally.Pos) < crowdR*crowdR {
+				util -= 0.28
+			}
+		}
+		if hasDirArmor {
 			frontHalf := 0.5 * w.gd.Weapons.FacingArmor.EffectiveFrontDeg() * math.Pi / 180.0
 			rearHalf := 0.5 * w.gd.Weapons.FacingArmor.EffectiveRearDeg() * math.Pi / 180.0
-			if rel <= frontHalf {
-				util += 0.10
-			} else if rel >= math.Pi-rearHalf {
-				util -= 0.14
+			for _, foe := range w.aliveTeam[1-u.Team] {
+				if foe == nil || foe.ID == enemy.ID || foe.HP <= 0 {
+					continue
+				}
+				eR := w.effectiveWeaponRange(foe, u)
+				if eR <= 0 || pt.Dist(foe.Pos) > eR+12.0 || !w.isUnitSpottedByTeam(u.Team, foe) {
+					continue
+				}
+				rel := math.Abs(nav.WrapAngle(foe.Pos.Sub(pt).Angle() - hullAng))
+				if rel <= frontHalf {
+					util += 0.10
+				} else if rel >= math.Pi-rearHalf {
+					util -= 0.14
+				}
 			}
 		}
 	}
@@ -654,25 +603,19 @@ func (w *World) isCombatStepSafe(u *Unit, ci int, probe vec.Vec2, reversing bool
 		return false
 	}
 	cx, cy := w.nav.WorldToCell(probe)
-	if !w.nav.Passable(ci, cx, cy) {
-		return false
-	}
-	if w.ter.SlopeAt(probe.X, probe.Y) > w.gd.Physics.MaxSlope*0.78 {
+	if !w.nav.Passable(ci, cx, cy) || w.ter.SlopeAt(probe.X, probe.Y) > w.gd.Physics.MaxSlope*0.78 {
 		return false
 	}
 	if !w.nav.HasLineOfSight(ci, u.Pos, probe) {
 		return false
 	}
-	for _, oid := range w.order {
-		if oid == u.ID {
+	for i := range w.trafficActors {
+		a := &w.trafficActors[i]
+		if a.ID == u.ID {
 			continue
 		}
-		o := w.units[oid]
-		if o.Kind.IsScrap() {
-			continue
-		}
-		minSep := u.Radius + o.Radius + 1.4
-		if probe.DistSq(o.Pos) < minSep*minSep {
+		minSep := u.Radius + a.Radius + 1.4
+		if probe.DistSq(a.Pos) < minSep*minSep {
 			return false
 		}
 	}
@@ -712,7 +655,7 @@ func (w *World) computeLeashedPursuitGoal(u *Unit, threatPos, anchor vec.Vec2, i
 		return vec.Vec2{}, false
 	}
 	if w.nav != nil {
-		ci := terrain.ClassIndex(w.unitClass(u))
+		ci := w.unitNavClass(u)
 		ux, uy, okU := w.nav.NearestPassable(ci, u.Pos, 8)
 		if !okU {
 			return vec.Vec2{}, false
@@ -781,7 +724,7 @@ func (w *World) findClearLOFPosition(u, target *Unit, anchor vec.Vec2, maxLeash 
 		return vec.Vec2{}, false
 	}
 	u.lofProbeCD = 20
-	ci := terrain.ClassIndex(w.unitClass(u))
+	ci := w.unitNavClass(u)
 	ux, uy, okU := w.nav.NearestPassable(ci, u.Pos, 8)
 	if !okU {
 		return vec.Vec2{}, false

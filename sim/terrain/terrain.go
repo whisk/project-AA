@@ -42,10 +42,18 @@ type Terrain struct {
 	// Occluder raster at 2-unit cells: solid height kept separate from tree canopy height.
 	SolidOccluder  []float32
 	CanopyOccluder []float32
-	SurfaceVersion uint64 // incremented when dynamic events paint surfaces (e.g. ruins collapsing to rubble)
+	SurfaceVersion uint64 // incremented when dynamic events paint surfaces (e.g. ruins -> rubble, blasts -> scorched)
+
+	// Accumulated dirty world-unit bounding box for fast partial GPU albedo sub-texture updates.
+	dirtySurfaceValid bool
+	dirtyMinX         int
+	dirtyMinY         int
+	dirtyMaxX         int
+	dirtyMaxY         int
 
 	// Traced cliff segments with downhill normals (used for physics and cliff-readability checks).
-	CliffSegments []CliffSegment
+	CliffSegments     []CliffSegment
+	FootCliffSegments []CliffSegment // steeper slope contour for bipedal foot robots (EffectiveRobotMaxSlope)
 
 	Meta     mapfmt.MapMeta
 	GameData *data.GameData
@@ -73,8 +81,20 @@ func New(pkg *mapfmt.MapPackage, gd *data.GameData) *Terrain {
 		GameData:       gd,
 	}
 	t.rebuildOccluderAll()
-	t.CliffSegments = t.traceCliffs()
+	t.CliffSegments = t.traceCliffsAt(gd.Physics.MaxSlope)
+	t.FootCliffSegments = t.traceCliffsAt(gd.Physics.EffectiveRobotMaxSlope())
 	return t
+}
+
+// InCanopyAt reports whether world position (x, y) lies underneath a living tree canopy
+// (used for robot forest concealment).
+func (t *Terrain) InCanopyAt(x, y float64) bool {
+	if t == nil || len(t.CanopyOccluder) == 0 {
+		return false
+	}
+	cx := clampInt(int(math.Floor(x/float64(mapfmt.SurfaceCellSize))), 0, t.SurfCols-1)
+	cy := clampInt(int(math.Floor(y/float64(mapfmt.SurfaceCellSize))), 0, t.SurfRows-1)
+	return t.CanopyOccluder[cy*t.SurfCols+cx] > 0
 }
 
 // HeightAt returns the bilinearly interpolated terrain height at world (x, y).
@@ -445,7 +465,40 @@ func (t *Terrain) PaintSurfaceFootprint(poly []vec.Vec2, pos vec.Vec2, radius fl
 	}
 	if changed {
 		t.SurfaceVersion++
+		pad := mapfmt.SurfaceCellSize * 2
+		wx0 := clampInt(c0*mapfmt.SurfaceCellSize-pad, 0, t.Width-1)
+		wy0 := clampInt(r0*mapfmt.SurfaceCellSize-pad, 0, t.Height-1)
+		wx1 := clampInt((c1+1)*mapfmt.SurfaceCellSize+pad, 0, t.Width-1)
+		wy1 := clampInt((r1+1)*mapfmt.SurfaceCellSize+pad, 0, t.Height-1)
+		if !t.dirtySurfaceValid {
+			t.dirtySurfaceValid = true
+			t.dirtyMinX, t.dirtyMinY, t.dirtyMaxX, t.dirtyMaxY = wx0, wy0, wx1, wy1
+		} else {
+			if wx0 < t.dirtyMinX {
+				t.dirtyMinX = wx0
+			}
+			if wy0 < t.dirtyMinY {
+				t.dirtyMinY = wy0
+			}
+			if wx1 > t.dirtyMaxX {
+				t.dirtyMaxX = wx1
+			}
+			if wy1 > t.dirtyMaxY {
+				t.dirtyMaxY = wy1
+			}
+		}
 	}
+}
+
+// ConsumeDirtySurfaceRect returns the accumulated world-unit bounding box [minX..maxX] x [minY..maxY]
+// modified since the last consume call (for fast GPU sub-texture uploads), and clears the dirty flag.
+func (t *Terrain) ConsumeDirtySurfaceRect() (minX, minY, maxX, maxY int, ok bool) {
+	if !t.dirtySurfaceValid {
+		return 0, 0, 0, 0, false
+	}
+	minX, minY, maxX, maxY = t.dirtyMinX, t.dirtyMinY, t.dirtyMaxX, t.dirtyMaxY
+	t.dirtySurfaceValid = false
+	return minX, minY, maxX, maxY, true
 }
 
 func distSqToPoly(pt vec.Vec2, poly []vec.Vec2) float64 {

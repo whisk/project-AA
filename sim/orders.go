@@ -21,7 +21,9 @@ const (
 )
 
 type pendingGroupPath struct {
+	navClass  int
 	class     data.SizeClass
+	wheeled   bool
 	unitIDs   []uint32
 	offsets   []vec.Vec2
 	goal      vec.Vec2
@@ -51,10 +53,10 @@ func (w *World) collectStaticObstacleFootprints() []terrain.ObstacleFootprint {
 		if !u.Static || (!u.Kind.IsObstacle() && u.Kind != EntityStructure) {
 			continue
 		}
-		var mask uint8 = 0x0F
+		mask := terrain.AllClassMask
 		if u.Kind.IsObstacle() {
 			if oDef, ok := w.gd.Obstacles.Obstacles[u.TypeKey]; ok {
-				mask = terrain.ClassMaskForCrushClasses(oDef.CrushClasses)
+				mask = terrain.ClassMaskForObstacle(oDef.CrushClasses, oDef.PassClasses)
 			}
 		}
 		out = append(out, terrain.ObstacleFootprint{
@@ -375,7 +377,7 @@ func (w *World) issueGroupPatrolOrder(targets []*Unit, dest vec.Vec2, queue, ful
 	spdCap := w.groupSpeedCap(targets, fullSpeed)
 
 	for i, u := range targets {
-		ci := terrain.ClassIndex(w.unitClass(u))
+		ci := w.unitNavClass(u)
 		slot := dest
 		if len(targets) > 1 {
 			slot = nav.SnapFormationSlot(w.nav, ci, u.Pos, dest.Add(allOffsets[i]))
@@ -449,7 +451,7 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 	var offsets []vec.Vec2
 	for i, u := range targets {
 		if queue && u.order.Kind != OrderNone {
-			ci := terrain.ClassIndex(w.unitClass(u))
+			ci := w.unitNavClass(u)
 			slot := dest
 			if len(targets) > 1 {
 				slot = nav.SnapFormationSlot(w.nav, ci, u.Pos, dest.Add(allOffsets[i]))
@@ -472,13 +474,13 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 		return
 	}
 
-	var byClass [4][]int
+	var byClass [terrain.NumNavClasses][]int
 	for i, u := range immediate {
-		ci := terrain.ClassIndex(w.unitClass(u))
+		ci := w.unitNavClass(u)
 		byClass[ci] = append(byClass[ci], i)
 	}
 
-	for ci := 0; ci < 4; ci++ {
+	for ci := 0; ci < terrain.NumNavClasses; ci++ {
 		idxs := byClass[ci]
 		if len(idxs) == 0 {
 			continue
@@ -518,9 +520,12 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 			w.nextGroupReqID = groupPathBaseID + 1
 		}
 
-		cls := data.AllSizeClasses[ci]
+		cls := terrain.NavBaseSizeClass(ci)
+		wheeled := terrain.IsWheeledNavClass(ci)
 		gp := &pendingGroupPath{
+			navClass:  ci,
 			class:     cls,
+			wheeled:   wheeled,
 			unitIDs:   make([]uint32, len(idxs)),
 			offsets:   make([]vec.Vec2, len(idxs)),
 			goal:      dest,
@@ -557,10 +562,11 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 		}
 		w.pendingGroups[reqID] = gp
 		w.pathfinder.Enqueue(path.Request{
-			ID:    reqID,
-			Class: cls,
-			Start: subCentroid,
-			Goal:  dest,
+			ID:      reqID,
+			Class:   cls,
+			Wheeled: wheeled,
+			Start:   subCentroid,
+			Goal:    dest,
 		})
 	}
 }
@@ -590,10 +596,11 @@ func (w *World) startUnitOrder(u *Unit, ord Order, dest vec.Vec2, inFormation bo
 	u.pathGoal = dest
 	u.hasPathGoal = true
 	w.pathfinder.Enqueue(path.Request{
-		ID:    u.ID,
-		Class: w.unitClass(u),
-		Start: u.Pos,
-		Goal:  dest,
+		ID:      u.ID,
+		Class:   w.unitClass(u),
+		Wheeled: w.unitWheeled(u),
+		Start:   u.Pos,
+		Goal:    dest,
 	})
 }
 

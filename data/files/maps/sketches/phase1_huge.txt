@@ -76,7 +76,7 @@ features
 markers
   hq 3,15
   flag 7,2
-  factory 9,3
+  robot_factory 9,3
   flag 13,9
   flag 10,20
   flag 6,26

@@ -83,6 +83,13 @@ type Unit struct {
 	PrevRecoil      float64
 	Recoil2         float64
 	PrevRecoil2     float64
+	WalkPhase       float64 // continuous deterministic gait phase (radians) for bipedal walkers
+	PrevWalkPhase   float64
+	WalkBlend       float64 // 0..1 smooth leg-swing amplitude blend
+	PrevWalkBlend   float64
+	lastFiredTick   int64 // tick of last weapon discharge (breaks forest canopy concealment briefly)
+	inCover         bool  // cached per-tick: robot is hugging a nearby cover obstacle
+	concealed       bool  // cached per-tick: robot is concealed under tree canopy
 	Vel             vec.Vec2
 	VZ              float64
 	Airborne        bool
@@ -207,10 +214,11 @@ type World struct {
 
 	// Per-tick deterministic pointer caches (ascending UnitID order, rebuilt from w.order)
 	// eliminating O(N^2) map lookups across static rocks/scrap in steering, LOF, and projectiles.
-	trafficActors []nav.TrafficActor // living vehicles + dynamic pushable boulders
-	lofBlockers   []*Unit            // non-scrap, non-alive entities (rocks, buildings, Tier-1/2 wrecks)
-	hittableUnits []*Unit // all non-scrap entities (living + wrecks + obstacles)
-	aliveTeam     [2][]*Unit
+	trafficActors  []nav.TrafficActor // living vehicles + dynamic pushable boulders
+	lofBlockers    []*Unit            // non-scrap, non-alive entities (rocks, buildings, Tier-1/2 wrecks)
+	coverObstacles []*Unit            // living static cover obstacles (trees, walls, ruins, buildings)
+	hittableUnits  []*Unit            // all non-scrap entities (living + wrecks + obstacles)
+	aliveTeam      [2][]*Unit
 
 	pendingGroups  map[uint32]*pendingGroupPath
 	nextGroupReqID uint32
@@ -436,6 +444,12 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			PrevRecoil:        u.PrevRecoil,
 			Recoil2:           u.Recoil2,
 			PrevRecoil2:       u.PrevRecoil2,
+			WalkPhase:         u.WalkPhase,
+			PrevWalkPhase:     u.PrevWalkPhase,
+			WalkBlend:         u.WalkBlend,
+			PrevWalkBlend:     u.PrevWalkBlend,
+			InCover:           u.inCover,
+			Concealed:         u.concealed,
 			VZ:                u.VZ,
 			Airborne:          u.Airborne,
 			Sinking:           u.Sinking,
@@ -590,23 +604,37 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 	if turnRate <= 0 {
 		turnRate = 2.6
 	}
+	bodyShape := phys.ShapeBox
+	bodyHeight := 0.0
+	bodyMaxSlope := w.gd.Physics.MaxSlope
+	if uDef.Robot {
+		bodyShape = phys.ShapeCircle
+		bodyHeight = 1.95
+		if typeKey == "rocket_robot" {
+			bodyHeight = 2.15
+		}
+		bodyMaxSlope = w.gd.Physics.EffectiveRobotMaxSlope()
+	}
 	bodyID := w.phys.AddBody(phys.BodySpec{
-		Static:      uDef.Static && !wreck,
-		Shape:       phys.ShapeBox,
-		Radius:      uDef.Radius,
-		Mass:        mass,
-		Friction:    fric,
-		Restitution: 0.06,
-		SizeClass:   uDef.Class,
+		Static:          uDef.Static && !wreck,
+		Shape:           bodyShape,
+		Radius:          uDef.Radius,
+		BodyHeight:      bodyHeight,
+		Mass:            mass,
+		Friction:        fric,
+		Restitution:     0.06,
+		SizeClass:       uDef.Class,
 		Pos:             pos,
 		Angle:           angle,
 		MaxSpeed:        uDef.Speed,
 		MaxReverseSpeed: uDef.EffectiveReverseSpeed(),
 		MaxAccel:        maxAccel,
-		MaxBrake:    maxBrake,
-		TurnRate:    turnRate,
-		Wheeled:     uDef.Wheeled,
-		WadeDepth:   wadeDepth,
+		MaxBrake:        maxBrake,
+		TurnRate:        turnRate,
+		Wheeled:         uDef.Wheeled,
+		Foot:            uDef.Robot && !wreck,
+		MaxSlope:        bodyMaxSlope,
+		WadeDepth:       wadeDepth,
 	})
 	st, _ := w.phys.Body(bodyID)
 
@@ -649,6 +677,7 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		combatManeuverPhase: uint8(id % 4),
 		combatManeuverTimer: 24 + int((id*17)%30),
 		lastAttackedTick:    -10000,
+		lastFiredTick:       -10000,
 		rolloutProgress:     1.0,
 		prevRolloutProgress: 1.0,
 	}
@@ -755,6 +784,8 @@ func (w *World) Step() {
 		u.PrevScale = u.Scale
 		u.PrevRecoil = u.Recoil
 		u.PrevRecoil2 = u.Recoil2
+		u.PrevWalkPhase = u.WalkPhase
+		u.PrevWalkBlend = u.WalkBlend
 		u.prevDoorOpen = u.doorOpen
 		u.prevRolloutProgress = u.rolloutProgress
 		u.prevFallProgress = u.fallProgress
@@ -838,6 +869,15 @@ func (w *World) Step() {
 
 		stepDebrisTumble(u, wasAirborne, dt)
 		w.stepUnitSuspension(u, prevVel, dt)
+		if u.Kind.IsVehicle() && w.gd.Units.Units[u.TypeKey].Robot {
+			spd := u.Vel.Len()
+			if !u.Airborne && !u.Sinking && spd > 0.35 {
+				u.WalkPhase += spd * dt * 2.15
+				u.WalkBlend = math.Min(1.0, u.WalkBlend+dt*6.5)
+			} else {
+				u.WalkBlend = math.Max(0.0, u.WalkBlend-dt*7.5)
+			}
+		}
 
 		if st.Sunk && u.Kind.IsVehicle() {
 			// Over-depth flooded vehicle stalls into a submerged dead wreck resting on the riverbed
@@ -1006,6 +1046,7 @@ func (w *World) rebuildTrafficCache() {
 		stationary := (u.order.Kind == OrderNone && !u.hasTacticalGoal) || u.Vel.LenSq() < 0.64
 		w.trafficActors = append(w.trafficActors, nav.TrafficActor{
 			ID:         u.ID,
+			Team:       u.Team,
 			Pos:        u.Pos,
 			Vel:        u.Vel,
 			NextWP:     nextWP,
@@ -1024,6 +1065,7 @@ func (w *World) rebuildTrafficCache() {
 // and swept projectile collision tests without scanning unrelated rocks/scrap via map lookups.
 func (w *World) rebuildCombatCaches() {
 	w.lofBlockers = w.lofBlockers[:0]
+	w.coverObstacles = w.coverObstacles[:0]
 	w.hittableUnits = w.hittableUnits[:0]
 	w.aliveTeam[0] = w.aliveTeam[0][:0]
 	w.aliveTeam[1] = w.aliveTeam[1][:0]
@@ -1039,6 +1081,21 @@ func (w *World) rebuildCombatCaches() {
 			}
 		} else {
 			w.lofBlockers = append(w.lofBlockers, u)
+			if u.Static && (u.PartKind == PartTree || u.PartKind == PartWall || u.PartKind == PartRuin || u.PartKind == PartBuilding) {
+				w.coverObstacles = append(w.coverObstacles, u)
+			}
+		}
+	}
+	// Refresh cached per-tick cover & forest concealment flags for living robots
+	for _, teamSlice := range w.aliveTeam {
+		for _, u := range teamSlice {
+			if u.Kind.IsVehicle() && w.gd.Units.Units[u.TypeKey].Robot {
+				u.inCover = w.robotHasAnyCover(u)
+				u.concealed = w.isRobotConcealed(u)
+			} else {
+				u.inCover = false
+				u.concealed = false
+			}
 		}
 	}
 }
@@ -1445,6 +1502,7 @@ func (w *World) StateHash() string {
 		writeF64(u.deployTimer)
 		writeU64(uint64(u.salvoLeft))
 		writeU64(uint64(u.zeroShots))
+		writeU64(uint64(u.lastFiredTick))
 		writeF64(u.buildSpent)
 		writeF64(u.buildStallTimer)
 		writeU64(uint64(len(u.buildQueue)))

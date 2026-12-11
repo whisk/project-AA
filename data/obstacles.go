@@ -11,6 +11,7 @@ type ObstacleDef struct {
 	BlocksShells bool        `json:"blocksShells"`
 	CrushClasses []SizeClass `json:"crushClasses"`
 	PushClasses  []SizeClass `json:"pushClasses"`
+	PassClasses  []SizeClass `json:"passClasses,omitempty"` // size classes that navigate through/past without crushing (e.g. XS robots in forests & tank traps)
 }
 
 // ObstaclesConfig holds obstacle definitions by type name.

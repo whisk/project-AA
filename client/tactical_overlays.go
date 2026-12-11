@@ -122,8 +122,9 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 			groupLbl = unitGroups[u.ID]
 		}
 		hasGroup := groupLbl != ""
+		showCoverPip := isSel && (u.Concealed || u.InCover)
 		drawHP := !u.Indestructible && u.MaxHP > 0 && (damaged || isSel || showAll || u.UnderConstruction || showBuildTimer)
-		if !drawHP && !u.UnderConstruction && !u.Sinking && !showRecharge && !showDeploy && !showBuildTimer && !hasGroup {
+		if !drawHP && !u.UnderConstruction && !u.Sinking && !showRecharge && !showDeploy && !showBuildTimer && !hasGroup && !showCoverPip {
 			continue
 		}
 		rect := unitScreenRect(u, alpha, rlCam, cam, 9.0)
@@ -172,6 +173,15 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 
 		if showRecharge {
 			drawSecondaryProgress(float64(rechargeBarFraction(u.ReloadRemaining, u.ReloadTotal)))
+		}
+		if showCoverPip {
+			pipTxt := "COV"
+			pipCol := rl.NewColor(112, 226, 146, 235)
+			if u.Concealed {
+				pipTxt = "STL"
+				pipCol = rl.NewColor(102, 224, 248, 240)
+			}
+			ui.DrawTextBold(pipTxt, float32(bx+barW+4), float32(by-2), 10, pipCol)
 		}
 
 		if u.UnderConstruction {

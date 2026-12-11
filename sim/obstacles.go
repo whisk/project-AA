@@ -185,6 +185,7 @@ func (w *World) spawnMapObstacles() {
 				BodyHeight:  h,
 				Friction:    0.90,
 				Restitution: 0.05,
+				PassByFoot:  true,
 			})
 			st, _ := w.phys.Body(bodyID)
 			id := w.nextUnitID
@@ -474,6 +475,7 @@ func (w *World) SpawnStaticObstacle(obsType string, pos vec.Vec2, angle, halfW, 
 			BodyHeight:  height,
 			Friction:    0.90,
 			Restitution: 0.05,
+			PassByFoot:  true,
 		})
 		st, _ := w.phys.Body(bodyID)
 		u := &Unit{
@@ -660,8 +662,8 @@ func (w *World) stepObstacleCrushing() {
 			continue
 		}
 		uDef := w.gd.Units.Units[veh.TypeKey]
-		// Only L and XL can crush static obstacles (skip S/M fast)
-		if uDef.Class != "L" && uDef.Class != "XL" {
+		// Only tracked L and XL heavy armor can crush static obstacles (wheeled trucks route around them).
+		if uDef.Wheeled || (uDef.Class != "L" && uDef.Class != "XL") {
 			continue
 		}
 		// Require forward/active motion or drive command so a parked unit doesn't crush things behind it

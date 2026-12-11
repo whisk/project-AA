@@ -9,6 +9,7 @@ type PhysicsConfig struct {
 	Gravity              float64    `json:"gravity"`
 	GentleMaxSlope       float64    `json:"gentleMaxSlope"`
 	MaxSlope             float64    `json:"maxSlope"`
+	RobotMaxSlopeMult    float64    `json:"robotMaxSlopeMult,omitempty"` // steeper walkable slope multiplier for bipedal robots (default 1.35)
 	StepHeight           float64    `json:"stepHeight"`
 	HeightLevelUnits     float64    `json:"heightLevelUnits"`
 	WaterLevel           float64    `json:"waterLevel"`
@@ -20,6 +21,15 @@ type PhysicsConfig struct {
 	ContourInterval      float64    `json:"contourInterval"`
 	HeightBandInterval   float64    `json:"heightBandInterval"`
 	SunDir               [3]float64 `json:"sunDir"`
+}
+
+// EffectiveRobotMaxSlope returns the maximum walkable terrain slope for bipedal foot robots.
+func (p PhysicsConfig) EffectiveRobotMaxSlope() float64 {
+	mult := p.RobotMaxSlopeMult
+	if mult < 1.0 {
+		mult = 1.35
+	}
+	return p.MaxSlope * mult
 }
 
 func (gd *GameData) validatePhysics() error {

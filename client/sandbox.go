@@ -112,6 +112,33 @@ func (sb *sandboxState) handleInput(
 			Value:  heading,
 		})
 	}
+	if rl.IsKeyPressed(rl.KeySix) {
+		world.Enqueue(sim.Command{
+			Kind:   sim.CmdSandboxSpawn,
+			Player: team,
+			Target: target,
+			Arg:    "grunt_robot",
+			Value:  heading,
+		})
+	}
+	if rl.IsKeyPressed(rl.KeySeven) {
+		world.Enqueue(sim.Command{
+			Kind:   sim.CmdSandboxSpawn,
+			Player: team,
+			Target: target,
+			Arg:    "rocket_robot",
+			Value:  heading,
+		})
+	}
+	if rl.IsKeyPressed(rl.KeyEight) {
+		world.Enqueue(sim.Command{
+			Kind:   sim.CmdSandboxSpawn,
+			Player: team,
+			Target: target,
+			Arg:    "sniper_robot",
+			Value:  heading,
+		})
+	}
 	if rl.IsKeyPressed(rl.KeyX) {
 		world.Enqueue(sim.Command{
 			Kind:   sim.CmdSandboxBlast,

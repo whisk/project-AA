@@ -17,6 +17,7 @@ const (
 	SymmetryMirrorX Symmetry = "mirror-x"
 	SymmetryMirrorY Symmetry = "mirror-y"
 	SymmetryRot180  Symmetry = "rot180"
+	SymmetryHybrid  Symmetry = "hybrid" // rot180 outer ring + balanced asymmetric central prize zone
 )
 
 // MarkerKind identifies a sketch marker type.
@@ -45,6 +46,7 @@ type Sketch struct {
 	CellSize    int // world units per sketch cell (8..64)
 	Biome       string
 	Symmetry    Symmetry
+	CenterBox   [4]int  // optional [c0, r0, c1, r1] full-map sketch bounds of central asymmetric region for SymmetryHybrid
 	LevelHeight float64 // optional override; 0 means default from physics.json
 	Cols        int     // authored columns (Width/CellSize, or half if mirrored)
 	Rows        int     // authored rows (Height/CellSize, or half if mirror-y)
@@ -54,7 +56,7 @@ type Sketch struct {
 	Rules       *MapRules
 }
 
-const validFeatureChars = "./~L^h=msnfrbuwtBD"
+const validFeatureChars = "./~L^h=dmsnMfrbuwtBDcx"
 
 // ParseSketch reads and validates a coarse sketch text file.
 func ParseSketch(r io.Reader) (*Sketch, error) {
@@ -127,11 +129,32 @@ func ParseSketch(r io.Reader) (*Sketch, error) {
 				}
 				sym := Symmetry(strings.ToLower(fields[1]))
 				switch sym {
-				case SymmetryNone, SymmetryMirrorX, SymmetryMirrorY, SymmetryRot180:
+				case SymmetryNone, SymmetryMirrorX, SymmetryMirrorY, SymmetryRot180, SymmetryHybrid:
 					s.Symmetry = sym
+				case "rot180-center", "combined":
+					s.Symmetry = SymmetryHybrid
 				default:
 					return nil, fmt.Errorf("line %d: unknown symmetry %q", lineNum, fields[1])
 				}
+				continue
+			case "center_box":
+				section = ""
+				if len(fields) != 2 {
+					return nil, fmt.Errorf("line %d: expected 'center_box c0,r0,c1,r1'", lineNum)
+				}
+				parts := strings.Split(fields[1], ",")
+				if len(parts) != 4 {
+					return nil, fmt.Errorf("line %d: invalid center_box %q", lineNum, fields[1])
+				}
+				var cb [4]int
+				for i := 0; i < 4; i++ {
+					v, err := strconv.Atoi(strings.TrimSpace(parts[i]))
+					if err != nil {
+						return nil, fmt.Errorf("line %d: invalid center_box %q", lineNum, fields[1])
+					}
+					cb[i] = v
+				}
+				s.CenterBox = cb
 				continue
 			case "level_height":
 				section = ""
@@ -208,6 +231,19 @@ func parseMarkerLine(trimmed string, lineNum int) (SketchMarker, error) {
 		if len(fields) != 2 {
 			return SketchMarker{}, fmt.Errorf("line %d: expected '%s col,row'", lineNum, kind)
 		}
+		coordStr = fields[1]
+	case "robot_factory":
+		if len(fields) != 2 {
+			return SketchMarker{}, fmt.Errorf("line %d: expected 'robot_factory col,row'", lineNum)
+		}
+		kind = MarkerFactory
+		subtype = "robot"
+		coordStr = fields[1]
+	case "vehicle_factory":
+		if len(fields) != 2 {
+			return SketchMarker{}, fmt.Errorf("line %d: expected 'vehicle_factory col,row'", lineNum)
+		}
+		kind = MarkerFactory
 		coordStr = fields[1]
 	case MarkerVehicle, MarkerSpot:
 		if len(fields) != 3 {
@@ -316,6 +352,7 @@ func (s *Sketch) Expand() (*Sketch, error) {
 		CellSize:    s.CellSize,
 		Biome:       s.Biome,
 		Symmetry:    s.Symmetry,
+		CenterBox:   s.CenterBox,
 		LevelHeight: s.LevelHeight,
 		Cols:        fullCols,
 		Rows:        fullRows,
@@ -413,6 +450,9 @@ func (s *Sketch) Write(w io.Writer) error {
 	if s.Symmetry != "" && s.Symmetry != SymmetryNone {
 		fmt.Fprintf(&b, "symmetry %s\n", s.Symmetry)
 	}
+	if s.Symmetry == SymmetryHybrid && s.CenterBox[2] > s.CenterBox[0] && s.CenterBox[3] > s.CenterBox[1] {
+		fmt.Fprintf(&b, "center_box %d,%d,%d,%d\n", s.CenterBox[0], s.CenterBox[1], s.CenterBox[2], s.CenterBox[3])
+	}
 	if s.LevelHeight > 0 {
 		fmt.Fprintf(&b, "level_height %g\n", s.LevelHeight)
 	}
@@ -435,7 +475,9 @@ func (s *Sketch) Write(w io.Writer) error {
 	if len(s.Markers) > 0 {
 		b.WriteString("markers\n")
 		for _, m := range s.Markers {
-			if m.Subtype != "" {
+			if m.Kind == MarkerFactory && m.Subtype == "robot" {
+				fmt.Fprintf(&b, "  robot_factory %d,%d\n", m.Col, m.Row)
+			} else if m.Subtype != "" {
 				fmt.Fprintf(&b, "  %s %s %d,%d\n", m.Kind, m.Subtype, m.Col, m.Row)
 			} else {
 				fmt.Fprintf(&b, "  %s %d,%d\n", m.Kind, m.Col, m.Row)

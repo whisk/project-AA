@@ -16,7 +16,7 @@ func resetUnitSuspension(u *Unit) {
 // kickBlastSuspension compresses a living vehicle's hull down into its tracks and rocks
 // the hull+turret away from an explosion shockwave (scaled by suspension compliance).
 func (w *World) kickBlastSuspension(u *Unit, strength float64) {
-	if !u.Kind.IsVehicle() {
+	if !u.Kind.IsVehicle() || w.gd.Units.Units[u.TypeKey].Robot {
 		return
 	}
 	_, _, _, comp := w.unitSuspension(u)
@@ -29,7 +29,7 @@ func (w *World) kickBlastSuspension(u *Unit, strength float64) {
 
 // kickLandingSuspension compresses a living vehicle's suspension on ground touchdown.
 func (w *World) kickLandingSuspension(u *Unit, impactSpeed float64) {
-	if !u.Kind.IsVehicle() || impactSpeed <= 2.0 {
+	if !u.Kind.IsVehicle() || impactSpeed <= 2.0 || w.gd.Units.Units[u.TypeKey].Robot {
 		return
 	}
 	_, _, _, comp := w.unitSuspension(u)
@@ -40,7 +40,7 @@ func (w *World) kickLandingSuspension(u *Unit, impactSpeed float64) {
 
 // kickRecoilSuspension rocks a vehicle's sprung hull backward opposite the fired gun barrel.
 func (w *World) kickRecoilSuspension(u *Unit, aimAngle, blastImpulse float64) {
-	if !u.Kind.IsVehicle() {
+	if !u.Kind.IsVehicle() || w.gd.Units.Units[u.TypeKey].Robot {
 		return
 	}
 	_, _, _, comp := w.unitSuspension(u)
@@ -57,7 +57,7 @@ func (w *World) kickRecoilSuspension(u *Unit, aimAngle, blastImpulse float64) {
 // (hull + turret bounce & rock over grounded tracks), responding to terrain roughness,
 // hill/ramp crests, braking/acceleration, and obstacle bumps.
 func (w *World) stepUnitSuspension(u *Unit, prevVel vec.Vec2, dt float64) {
-	if !u.Kind.IsVehicle() {
+	if !u.Kind.IsVehicle() || w.gd.Units.Units[u.TypeKey].Robot {
 		resetUnitSuspension(u)
 		return
 	}

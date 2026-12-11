@@ -59,7 +59,8 @@
       "blocksVision": false,
       "blocksShells": false,
       "crushClasses": [],
-      "pushClasses": []
+      "pushClasses": [],
+      "passClasses": ["XS"]
     },
     "tree": {
       "height": 10.0,
@@ -69,7 +70,8 @@
       "blocksVision": true,
       "blocksShells": true,
       "crushClasses": ["L", "XL"],
-      "pushClasses": []
+      "pushClasses": [],
+      "passClasses": ["XS"]
     }
   }
 }

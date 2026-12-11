@@ -745,7 +745,7 @@ func CoarsenMap(pkg *mapfmt.MapPackage, cellSize int) (*mapfmt.Sketch, error) {
 	}
 	for _, fac := range pkg.Meta.Factories {
 		c, r := posToCell(fac.Pos)
-		markers = append(markers, mapfmt.SketchMarker{Kind: mapfmt.MarkerFactory, Col: c, Row: r})
+		markers = append(markers, mapfmt.SketchMarker{Kind: mapfmt.MarkerFactory, Subtype: fac.Kind, Col: c, Row: r})
 	}
 	for _, veh := range pkg.Meta.AbandonedVehicles {
 		c, r := posToCell(veh.Pos)

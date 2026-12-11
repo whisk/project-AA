@@ -50,6 +50,8 @@ type UnitRenderItem struct {
 	Scale             float64 // visual scale (<=0 treated as 1.0; fades 1.0 -> 0.0 for Tier-3 scrap)
 	Recoil            float64 // 0..1 primary/left gun barrel recoil kickback after firing
 	Recoil2           float64 // 0..1 secondary/right gun barrel recoil kickback (twin cannons)
+	WalkPhase         float64 // continuous deterministic gait phase (radians) for bipedal walkers
+	WalkBlend         float64 // 0..1 smooth leg-swing amplitude blend (0 = standing, 1 = walking)
 	Radius            float64
 	VZ                float64
 	Airborne          bool
@@ -439,7 +441,22 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 
 		origin, fwd, up, right := computeChassisPose(ter, it, pm)
 
-		if !pm.NoTracks && pm.Track.VertexCount > 0 {
+		walkBlend := vec.Clamp(it.WalkBlend, 0, 1)
+		if pm.Bipedal && partKind == sim.PartAssembled {
+			stride := math.Sin(it.WalkPhase) * pm.StrideRad * walkBlend
+			bob := math.Abs(math.Sin(it.WalkPhase)) * pm.BobAmp * walkBlend
+			hipCenter := origin.Add(up.Scale(pm.HipOffY + bob*0.35))
+			if pm.LegLeft.VertexCount > 0 {
+				lf, lu, lr := tiltBasis(fwd, up, right, stride, 0)
+				lOrig := hipCenter.Sub(right.Scale(pm.HipOffZ))
+				rl.DrawMesh(pm.LegLeft, mat, BasisMatrix(lOrig, lf, lu, lr))
+			}
+			if pm.LegRight.VertexCount > 0 {
+				rf, ru, rr := tiltBasis(fwd, up, right, -stride, 0)
+				rOrig := hipCenter.Add(right.Scale(pm.HipOffZ))
+				rl.DrawMesh(pm.LegRight, mat, BasisMatrix(rOrig, rf, ru, rr))
+			}
+		} else if !pm.NoTracks && pm.Track.VertexCount > 0 {
 			if parts.Has(sim.MaskTrackLeft) {
 				lOrig := origin.Sub(right.Scale(pm.TrackOffZ))
 				rl.DrawMesh(pm.Track, mat, BasisMatrix(lOrig, fwd, up, right))
@@ -459,6 +476,11 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 				hScale := 0.24 + 0.76*vec.Clamp(it.BuildProgress, 0, 1)
 				sUp = sUp.Scale(hScale)
 			}
+		} else if pm.Bipedal && partKind == sim.PartAssembled {
+			bob := math.Abs(math.Sin(it.WalkPhase)) * pm.BobAmp * walkBlend
+			sway := math.Cos(it.WalkPhase) * 0.06 * walkBlend
+			sOrig = origin.Add(up.Scale(bob))
+			sFwd, sUp, sRight = tiltBasis(fwd, up, right, 0.04*walkBlend, sway)
 		} else if partKind == sim.PartAssembled && (it.SuspZ != 0 || it.SuspPitch != 0 || it.SuspRoll != 0) {
 			sOrig = origin.Add(up.Scale(it.SuspZ))
 			sFwd, sUp, sRight = tiltBasis(fwd, up, right, it.SuspPitch, it.SuspRoll)

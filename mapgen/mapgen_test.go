@@ -704,4 +704,601 @@ func TestFlagshipMapValid(t *testing.T) {
 	if !hasHQDestroy || !hasDom {
 		t.Errorf("expected hq_destroy and domination(holdSec=60), got %+v", pkg.Meta.Rules.WinConditions)
 	}
+
+	// Verify rich surface palette including the new organic surfaces on the refreshed flagship map.
+	surfCounts := make(map[uint8]int)
+	for _, sf := range pkg.Surfaces {
+		surfCounts[sf]++
+	}
+	for _, req := range []struct {
+		id   uint8
+		name string
+	}{
+		{SurfRoad, "road"},
+		{SurfDirtRoad, "dirt_road"},
+		{SurfMarsh, "marsh"},
+		{SurfConcrete, "concrete"},
+		{SurfSand, "sand"},
+		{SurfWater, "water"},
+		{SurfRubble, "rubble"},
+	} {
+		if surfCounts[req.id] == 0 {
+			t.Errorf("flagship missing surface %s (id=%d)", req.name, req.id)
+		}
+	}
+}
+
+func TestDefaultPhase2MainMapValid(t *testing.T) {
+	skPath := filepath.Join("..", "data", "files", "maps", "sketches", "phase2_main.txt")
+	f, err := os.Open(skPath)
+	if err != nil {
+		t.Fatalf("open phase2_main sketch: %v", err)
+	}
+	sk, err := mapfmt.ParseSketch(f)
+	f.Close()
+	if err != nil {
+		t.Fatalf("parse phase2_main sketch: %v", err)
+	}
+	exp, err := sk.Expand()
+	if err != nil {
+		t.Fatalf("expand phase2_main sketch: %v", err)
+	}
+
+	pkgDir := filepath.Join("..", "data", "files", "maps", "phase2_main")
+	pkg, err := mapfmt.ReadPackage(pkgDir)
+	if err != nil {
+		t.Fatalf("ReadPackage(phase2_main): %v", err)
+	}
+	cfg := DefaultRefineConfig("phase2_main", pkg.Meta.Seed)
+	issues := Validate(pkg, exp, cfg)
+	for _, iss := range issues {
+		t.Errorf("phase2_main validation issue: %s", iss)
+	}
+
+	if pkg.Meta.Width != 1024 || pkg.Meta.Height != 1024 {
+		t.Errorf("expected 1024x1024, got %dx%d", pkg.Meta.Width, pkg.Meta.Height)
+	}
+	if pkg.Meta.Biome != "temperate" {
+		t.Errorf("expected biome temperate, got %q", pkg.Meta.Biome)
+	}
+	if len(pkg.Meta.HQs) != 2 {
+		t.Errorf("expected 2 HQs, got %d", len(pkg.Meta.HQs))
+	}
+	if len(pkg.Meta.Sectors) != 12 {
+		t.Errorf("expected 12 sectors, got %d", len(pkg.Meta.Sectors))
+	}
+	if len(pkg.Meta.Factories) != 4 {
+		t.Errorf("expected 4 factories, got %d", len(pkg.Meta.Factories))
+	}
+	if len(pkg.Meta.AbandonedVehicles) != 6 {
+		t.Errorf("expected 6 abandoned vehicles, got %d", len(pkg.Meta.AbandonedVehicles))
+	}
+	if len(pkg.Meta.Trees) < 120 {
+		t.Errorf("expected >= 120 trees on phase2_main, got %d", len(pkg.Meta.Trees))
+	}
+
+	obsByType := make(map[string]int)
+	for _, o := range pkg.Meta.Obstacles {
+		obsByType[o.Type]++
+	}
+	for _, typ := range []string{"rock", "ruin", "wall", "tank_trap"} {
+		if obsByType[typ] == 0 {
+			t.Errorf("phase2_main missing obstacle type %q (counts=%v)", typ, obsByType)
+		}
+	}
+
+	surfCounts := make(map[uint8]int)
+	for _, sf := range pkg.Surfaces {
+		surfCounts[sf]++
+	}
+	for _, req := range []struct {
+		id   uint8
+		name string
+	}{
+		{SurfRoad, "road"},
+		{SurfDirtRoad, "dirt_road"},
+		{SurfMarsh, "marsh"},
+		{SurfConcrete, "concrete"},
+		{SurfSand, "sand"},
+		{SurfWater, "water"},
+		{SurfRubble, "rubble"},
+	} {
+		if surfCounts[req.id] == 0 {
+			t.Errorf("phase2_main missing surface %s (id=%d)", req.name, req.id)
+		}
+	}
+
+	// Verify concrete aprons exist directly under every HQ and Factory.
+	sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
+	for _, hq := range pkg.Meta.HQs {
+		cx := clampInt(int(hq.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+		cy := clampInt(int(hq.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+		if pkg.Surfaces[cy*sw+cx] != SurfConcrete {
+			t.Errorf("HQ %d center not on concrete apron (got surface %d)", hq.Player, pkg.Surfaces[cy*sw+cx])
+		}
+	}
+	for _, fac := range pkg.Meta.Factories {
+		cx := clampInt(int(fac.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+		cy := clampInt(int(fac.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+		if pkg.Surfaces[cy*sw+cx] != SurfConcrete {
+			t.Errorf("Factory %d center not on concrete apron (got surface %d)", fac.ID, pkg.Surfaces[cy*sw+cx])
+		}
+	}
+
+	if pkg.Meta.Rules == nil || len(pkg.Meta.Rules.WinConditions) < 2 {
+		t.Fatalf("expected hq_destroy + domination winConditions in rules, got %+v", pkg.Meta.Rules)
+	}
+}
+
+func TestOrganicNewSurfacesAndPads(t *testing.T) {
+	// 1. Direct sketch test covering all 4 new surface feature chars (d, M, c, x) + auto base concrete pads.
+	src := `
+size 512x512
+cell 32
+biome temperate
+symmetry mirror-x
+heights
+  22211111
+  22211111
+  22211111
+  22211111
+  22211111
+  22211111
+  22211100
+  22211100
+  22211100
+  22211100
+  22211111
+  22211111
+  22211111
+  22211111
+  22211111
+  22211111
+features
+  ........
+  ....dd..
+  ....d.d.
+  ...=..d.
+  ...=..d.
+  ...====.
+  ...=...~
+  ...=..M~
+  ...=..M~
+  ...=...~
+  ...====.
+  ...=.cc.
+  ...=.xx.
+  ........
+  ........
+  ........
+markers
+  hq 1,7
+  flag 6,3
+  factory 5,4
+  flag 6,12
+`
+	sk, err := mapfmt.ParseSketch(strings.NewReader(src))
+	if err != nil {
+		t.Fatalf("ParseSketch: %v", err)
+	}
+	cfg := DefaultRefineConfig("new-surfaces", 19)
+	pkg, issues, err := Refine(sk, cfg)
+	if err != nil {
+		t.Fatalf("Refine: %v", err)
+	}
+	for _, iss := range issues {
+		if iss.Severity == "error" {
+			t.Fatalf("unexpected validation error: %s", iss)
+		}
+	}
+	counts := make(map[uint8]int)
+	for _, sf := range pkg.Surfaces {
+		counts[sf]++
+	}
+	for _, req := range []struct {
+		id   uint8
+		name string
+	}{
+		{SurfRoad, "road"},
+		{SurfDirtRoad, "dirt_road"},
+		{SurfMarsh, "marsh"},
+		{SurfConcrete, "concrete"},
+		{SurfScorched, "scorched"},
+	} {
+		if counts[req.id] == 0 {
+			t.Errorf("expected surface %s (id=%d), got 0 cells", req.name, req.id)
+		}
+	}
+
+	// 2. Procedural generator produces concrete pads, paved highways, dirt flank tracks, and organic shores/lava margins.
+	t.Run("procedural_temperate", func(t *testing.T) {
+		params := DefaultGenerateParams("medium", "temperate", 7)
+		_, pkg, issues, err := GenerateMap(params, DefaultRefineConfig(params.Name, 7))
+		if err != nil {
+			t.Fatalf("GenerateMap: %v", err)
+		}
+		for _, iss := range issues {
+			if iss.Severity == "error" {
+				t.Fatalf("validation error: %s", iss)
+			}
+		}
+		c := make(map[uint8]int)
+		for _, sf := range pkg.Surfaces {
+			c[sf]++
+		}
+		if c[SurfRoad] == 0 || c[SurfDirtRoad] == 0 || c[SurfConcrete] == 0 {
+			t.Errorf("expected road, dirt_road, and concrete on generated temperate map (got road=%d dirt=%d concrete=%d)",
+				c[SurfRoad], c[SurfDirtRoad], c[SurfConcrete])
+		}
+		if c[SurfMarsh]+c[SurfSand] == 0 {
+			t.Errorf("expected organic marsh/sand shoreline on generated temperate map")
+		}
+	})
+
+	t.Run("procedural_volcanic", func(t *testing.T) {
+		params := DefaultGenerateParams("medium", "volcanic", 11)
+		_, pkg, issues, err := GenerateMap(params, DefaultRefineConfig(params.Name, 11))
+		if err != nil {
+			t.Fatalf("GenerateMap: %v", err)
+		}
+		for _, iss := range issues {
+			if iss.Severity == "error" {
+				t.Fatalf("validation error: %s", iss)
+			}
+		}
+		c := make(map[uint8]int)
+		for _, sf := range pkg.Surfaces {
+			c[sf]++
+		}
+		if c[SurfLava] == 0 || c[SurfScorched] == 0 || c[SurfConcrete] == 0 {
+			t.Errorf("expected lava, scorched, and concrete on generated volcanic map (got lava=%d scorched=%d concrete=%d)",
+				c[SurfLava], c[SurfScorched], c[SurfConcrete])
+		}
+	})
+}
+
+func TestGeneratorHQEdgeSpreadAndDefaultRot180(t *testing.T) {
+	def := DefaultGenerateParams("medium", "temperate", 1)
+	if def.Symmetry != mapfmt.SymmetryRot180 {
+		t.Fatalf("expected default symmetry to be rot180, got %s", def.Symmetry)
+	}
+
+	// 1. mirror-x: HQ 0 spans top, middle, and bottom along the west edge; HQ 1 mirrors across X.
+	minY, maxY := 1e9, -1e9
+	for seed := int64(1); seed <= 30; seed++ {
+		p := DefaultGenerateParams("medium", "temperate", seed)
+		p.Symmetry = mapfmt.SymmetryMirrorX
+		sk, err := GenerateSketch(p)
+		if err != nil {
+			t.Fatalf("mirror-x seed %d: %v", seed, err)
+		}
+		exp, err := sk.Expand()
+		if err != nil {
+			t.Fatalf("Expand: %v", err)
+		}
+		var hqs []mapfmt.SketchMarker
+		for _, m := range exp.Markers {
+			if m.Kind == mapfmt.MarkerHQ {
+				hqs = append(hqs, m)
+			}
+		}
+		if len(hqs) != 2 {
+			t.Fatalf("expected 2 HQs, got %d", len(hqs))
+		}
+		fullCols := exp.Width / exp.CellSize
+		fullRows := exp.Height / exp.CellSize
+		if hqs[0].Col > 4 {
+			t.Fatalf("mirror-x HQ0 not near west edge: col=%d", hqs[0].Col)
+		}
+		if hqs[1].Col != fullCols-1-hqs[0].Col || hqs[1].Row != hqs[0].Row {
+			t.Fatalf("mirror-x HQ1 not mirrored: hq0=%+v hq1=%+v", hqs[0], hqs[1])
+		}
+		fracY := float64(hqs[0].Row) / float64(fullRows-1)
+		if fracY < minY {
+			minY = fracY
+		}
+		if fracY > maxY {
+			maxY = fracY
+		}
+	}
+	if minY > 0.22 || maxY < 0.78 {
+		t.Fatalf("expected mirror-x HQ0 to span top-to-bottom west edge, got fracY [%.2f..%.2f]", minY, maxY)
+	}
+
+	// 2. rot180 (default): HQs spawn around the full perimeter (west, north, south) and rotate 180 deg.
+	sawWest, sawNorth, sawSouth := false, false, false
+	for seed := int64(1); seed <= 40; seed++ {
+		p := DefaultGenerateParams("medium", "temperate", seed)
+		sk, err := GenerateSketch(p)
+		if err != nil {
+			t.Fatalf("rot180 seed %d: %v", seed, err)
+		}
+		exp, err := sk.Expand()
+		if err != nil {
+			t.Fatalf("Expand: %v", err)
+		}
+		var hqs []mapfmt.SketchMarker
+		for _, m := range exp.Markers {
+			if m.Kind == mapfmt.MarkerHQ {
+				hqs = append(hqs, m)
+			}
+		}
+		if len(hqs) != 2 {
+			t.Fatalf("expected 2 HQs, got %d", len(hqs))
+		}
+		fullCols := exp.Width / exp.CellSize
+		fullRows := exp.Height / exp.CellSize
+		if hqs[1].Col != fullCols-1-hqs[0].Col || hqs[1].Row != fullRows-1-hqs[0].Row {
+			t.Fatalf("rot180 HQ1 not 180-deg opposite: hq0=%+v hq1=%+v", hqs[0], hqs[1])
+		}
+		if hqs[0].Col <= 4 {
+			sawWest = true
+		}
+		if hqs[0].Row <= 4 {
+			sawNorth = true
+		}
+		if hqs[0].Row >= fullRows-5 {
+			sawSouth = true
+		}
+	}
+	if !sawWest || !sawNorth || !sawSouth {
+		t.Fatalf("expected rot180 HQ0 to cover west/north/south edges (sawWest=%v sawNorth=%v sawSouth=%v)", sawWest, sawNorth, sawSouth)
+	}
+
+	// 3. mirror-y: HQ 0 spans west-to-east along the north edge; HQ 1 mirrors across Y.
+	minX, maxX := 1e9, -1e9
+	for seed := int64(1); seed <= 25; seed++ {
+		p := DefaultGenerateParams("medium", "temperate", seed)
+		p.Symmetry = mapfmt.SymmetryMirrorY
+		sk, err := GenerateSketch(p)
+		if err != nil {
+			t.Fatalf("mirror-y seed %d: %v", seed, err)
+		}
+		exp, err := sk.Expand()
+		if err != nil {
+			t.Fatalf("Expand: %v", err)
+		}
+		var hqs []mapfmt.SketchMarker
+		for _, m := range exp.Markers {
+			if m.Kind == mapfmt.MarkerHQ {
+				hqs = append(hqs, m)
+			}
+		}
+		fullCols := exp.Width / exp.CellSize
+		fullRows := exp.Height / exp.CellSize
+		if hqs[0].Row > 4 {
+			t.Fatalf("mirror-y HQ0 not near north edge: row=%d", hqs[0].Row)
+		}
+		if hqs[1].Row != fullRows-1-hqs[0].Row || hqs[1].Col != hqs[0].Col {
+			t.Fatalf("mirror-y HQ1 not mirrored: hq0=%+v hq1=%+v", hqs[0], hqs[1])
+		}
+		fracX := float64(hqs[0].Col) / float64(fullCols-1)
+		if fracX < minX {
+			minX = fracX
+		}
+		if fracX > maxX {
+			maxX = fracX
+		}
+	}
+	if minX > 0.25 || maxX < 0.75 {
+		t.Fatalf("expected mirror-y HQ0 to span west-to-east north edge, got fracX [%.2f..%.2f]", minX, maxX)
+	}
+}
+
+
+func TestSectorBordersPlanarSeamQuality(t *testing.T) {
+	checkPkgBorders := func(t *testing.T, label string, pkg *mapfmt.MapPackage, sym mapfmt.Symmetry, cfg RefineConfig) {
+		t.Helper()
+		sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
+		grid := pkg.SectorGrid
+		if len(grid) != sw*sh {
+			t.Fatalf("%s: unexpected SectorGrid len %d (want %d)", label, len(grid), sw*sh)
+		}
+
+		env := newBorderEnv(pkg.Meta.Sectors, pkg.Heights, pkg.Surfaces, pkg.Meta.Width, pkg.Meta.Height, sym, cfg)
+
+		// 1. Every sector must be a single 4-connected component containing its seed and any attached factory.
+		var allSecs []int16
+		for _, s := range pkg.Meta.Sectors {
+			allSecs = append(allSecs, int16(s.ID))
+			if s.HasFactory {
+				fx := clampInt(int(s.FactoryPos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+				fy := clampInt(int(s.FactoryPos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+				if grid[fy*sw+fx] != int16(s.ID) {
+					t.Errorf("%s: sector %d factory at (%d,%d) lies in sector %d", label, s.ID, fx, fy, grid[fy*sw+fx])
+				}
+			}
+		}
+		if !env.sectorsRemainConnected(grid, allSecs) {
+			t.Errorf("%s: disconnected sector component detected", label)
+		}
+
+		// 2. Bit-exact global symmetry for rot180 / mirror-x.
+		if env.hasGlobalSym {
+			for idx := 0; idx < sw*sh; idx++ {
+				sIdx := env.symCellIdx(idx)
+				want := env.twinSec[grid[idx]]
+				if grid[sIdx] != want {
+					t.Fatalf("%s: SectorGrid symmetry mismatch at cell (%d,%d): got %d, want %d",
+						label, sIdx%sw, sIdx/sw, grid[sIdx], want)
+				}
+			}
+		}
+
+		// 3. Zero interior road 90-degree turns (no road boxes or diagonal road staircasing!).
+		_, _, seams := env.extractBoundaryGraph(grid)
+		vw := env.vw
+		for _, sm := range seams {
+			for i := 1; i+1 < len(sm.pts); i++ {
+				vPrev, vCur, vNext := sm.pts[i-1], sm.pts[i], sm.pts[i+1]
+				x0, y0 := vPrev%vw, vPrev/vw
+				x1, y1 := vCur%vw, vCur/vw
+				x2, y2 := vNext%vw, vNext/vw
+				if (x1-x0 == x2-x1) && (y1-y0 == y2-y1) {
+					continue // collinear straight step
+				}
+				cA1, cA2 := env.edgeAdjCells(vPrev, vCur)
+				cB1, cB2 := env.edgeAdjCells(vCur, vNext)
+				inRoadA := cA1 >= 0 && cA2 >= 0 && env.cellRoad[cA1] && env.cellRoad[cA2]
+				inRoadB := cB1 >= 0 && cB2 >= 0 && env.cellRoad[cB1] && env.cellRoad[cB2]
+				if inRoadA && inRoadB {
+					t.Errorf("%s: border makes a 90-degree turn inside a road at corner (%d,%d)", label, x1, y1)
+				}
+			}
+		}
+	}
+
+	for _, seed := range []int64{7, 19} {
+		p := DefaultGenerateParams("medium", "temperate", seed)
+		p.Symmetry = mapfmt.SymmetryRot180
+		cfg := DefaultRefineConfig(p.Name, seed)
+		_, pkg, issues, err := GenerateMap(p, cfg)
+		if err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		for _, iss := range issues {
+			if iss.Severity == "error" {
+				t.Fatalf("seed %d error: %s", seed, iss)
+			}
+		}
+		checkPkgBorders(t, "rot180", pkg, mapfmt.SymmetryRot180, cfg)
+	}
+
+	pkgMain, err := mapfmt.ReadPackage(filepath.Join("..", "data", "files", "maps", "phase2_main"))
+	if err != nil {
+		t.Fatalf("ReadPackage(phase2_main): %v", err)
+	}
+	checkPkgBorders(t, "phase2_main", pkgMain, mapfmt.SymmetryMirrorX, DefaultRefineConfig("phase2_main", pkgMain.Meta.Seed))
+}
+
+func TestGeneratorHybridSymmetryAndCentralZones(t *testing.T) {
+	// Test across the full 1 .. 50% central asymmetric zone range.
+	for idx, wantCenter := range []int{1, 3, 4, 6} {
+		seed := int64(11 + idx*6)
+		p := DefaultGenerateParams("medium", "temperate", seed)
+		p.Symmetry = mapfmt.SymmetryHybrid
+		p.CenterZones = wantCenter
+		cfg := DefaultRefineConfig(p.Name, seed)
+
+		sk, pkg, issues, err := GenerateMap(p, cfg)
+		if err != nil {
+			t.Fatalf("wantCenter=%d: GenerateMap: %v", wantCenter, err)
+		}
+		for _, iss := range issues {
+			if iss.Severity == "error" {
+				t.Fatalf("wantCenter=%d validation error: %s", wantCenter, iss)
+			}
+		}
+
+		// Verify center_box round-trips through Sketch.Write -> ParseSketch.
+		var buf bytes.Buffer
+		if err := sk.Write(&buf); err != nil {
+			t.Fatalf("Sketch.Write: %v", err)
+		}
+		reparsed, err := mapfmt.ParseSketch(&buf)
+		if err != nil {
+			t.Fatalf("ParseSketch(hybrid): %v", err)
+		}
+		if reparsed.Symmetry != mapfmt.SymmetryHybrid || reparsed.CenterBox != sk.CenterBox {
+			t.Fatalf("hybrid CenterBox round-trip mismatch: got %s %v, want %v", reparsed.Symmetry, reparsed.CenterBox, sk.CenterBox)
+		}
+
+		sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
+		sScale := sk.CellSize / mapfmt.SurfaceCellSize
+		hx0, hy0 := sk.CenterBox[0]*sScale, sk.CenterBox[1]*sScale
+		hx1, hy1 := sk.CenterBox[2]*sScale, sk.CenterBox[3]*sScale
+
+		isCenterSec := make(map[int16]bool)
+		isOuterSec := make(map[int16]bool)
+		for _, s := range pkg.Meta.Sectors {
+			cx := clampInt(int(s.CenterPos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+			cy := clampInt(int(s.CenterPos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+			if cx >= hx0 && cx < hx1 && cy >= hy0 && cy < hy1 {
+				isCenterSec[int16(s.ID)] = true
+			} else {
+				isOuterSec[int16(s.ID)] = true
+			}
+		}
+
+		// 1. Central asymmetric area must own its own distinct zones (1 to 50% of total zones).
+		if len(isCenterSec) != wantCenter {
+			t.Errorf("wantCenter=%d: got %d central zones, want %d", wantCenter, len(isCenterSec), wantCenter)
+		}
+		if len(isCenterSec) < 1 || len(isCenterSec)*2 > len(pkg.Meta.Sectors) {
+			t.Errorf("central zones %d outside [1 .. 50%%] of total zones %d", len(isCenterSec), len(pkg.Meta.Sectors))
+		}
+
+		// 2. Strict domain separation: every cell inside HBox belongs to a central zone; every cell outside belongs to an outer zone.
+		for cy := 0; cy < sh; cy++ {
+			for cx := 0; cx < sw; cx++ {
+				sid := pkg.SectorGrid[cy*sw+cx]
+				inBox := cx >= hx0 && cx < hx1 && cy >= hy0 && cy < hy1
+				if inBox && !isCenterSec[sid] {
+					t.Fatalf("wantCenter=%d: outer sector %d leaked inside CenterBox at (%d,%d)", wantCenter, sid, cx, cy)
+				}
+				if !inBox && !isOuterSec[sid] {
+					t.Fatalf("wantCenter=%d: central sector %d leaked outside CenterBox at (%d,%d)", wantCenter, sid, cx, cy)
+				}
+			}
+		}
+
+		// 3. Outer ring must be 100% bit-for-bit rot180-symmetric in zone layout!
+		twin := make(map[int16]int16)
+		for cy := 0; cy < sh; cy++ {
+			for cx := 0; cx < sw; cx++ {
+				if cx >= hx0 && cx < hx1 && cy >= hy0 && cy < hy1 {
+					continue
+				}
+				s0 := pkg.SectorGrid[cy*sw+cx]
+				s1 := pkg.SectorGrid[(sh-1-cy)*sw+(sw-1-cx)]
+				if prev, ok := twin[s0]; ok && prev != s1 {
+					t.Fatalf("wantCenter=%d: outer zone %d is not rot180-symmetric at (%d,%d) (mapped to both %d and %d)",
+						wantCenter, s0, cx, cy, prev, s1)
+				}
+				twin[s0] = s1
+			}
+		}
+
+		// 4. When >= 2 central zones exist, the central zone layout itself must be genuinely asymmetric (not rot180-symmetric).
+		if wantCenter >= 2 {
+			centerTwin := make(map[int16]int16)
+			isRotSym := true
+			for cy := hy0; cy < hy1 && isRotSym; cy++ {
+				for cx := hx0; cx < hx1; cx++ {
+					s0 := pkg.SectorGrid[cy*sw+cx]
+					s1 := pkg.SectorGrid[(sh-1-cy)*sw+(sw-1-cx)]
+					if prev, ok := centerTwin[s0]; ok && prev != s1 {
+						isRotSym = false
+						break
+					}
+					centerTwin[s0] = s1
+				}
+			}
+			if isRotSym {
+				t.Errorf("wantCenter=%d: expected asymmetric central zone subdivision, but central SectorGrid was rot180-symmetric", wantCenter)
+			}
+		}
+
+		// 5. Verify central prize presence (contested central factory and/or prize abandoned vehicle inside CenterBox).
+		hasPrize := false
+		for _, f := range pkg.Meta.Factories {
+			cx := int(f.Pos.X) / mapfmt.SurfaceCellSize
+			cy := int(f.Pos.Y) / mapfmt.SurfaceCellSize
+			if cx >= hx0 && cx < hx1 && cy >= hy0 && cy < hy1 {
+				hasPrize = true
+				break
+			}
+		}
+		for _, v := range pkg.Meta.AbandonedVehicles {
+			cx := int(v.Pos.X) / mapfmt.SurfaceCellSize
+			cy := int(v.Pos.Y) / mapfmt.SurfaceCellSize
+			if cx >= hx0 && cx < hx1 && cy >= hy0 && cy < hy1 {
+				hasPrize = true
+				break
+			}
+		}
+		if !hasPrize {
+			t.Errorf("wantCenter=%d: expected central prize factory or abandoned vehicle inside CenterBox", wantCenter)
+		}
+	}
 }

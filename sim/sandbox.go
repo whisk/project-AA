@@ -297,8 +297,11 @@ func BuildSandboxScene(sceneName string, seed int64, gd *data.GameData, factory 
 	case "artillery":
 		return buildArtilleryScene(seed+188, gd, factory)
 
+	case "robots":
+		return buildRobotsScene(seed+199, gd, factory)
+
 	default:
-		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, ballistics, factory, trees, ruins, traps, artillery, path, path_wild, path_city, path_maze, path_huge)", sceneName)
+		return nil, SandboxCamHint{}, fmt.Errorf("unknown sandbox scene %q (valid: push, blast, cliff, wrecks, water, suspension, orders, ballistics, factory, trees, ruins, traps, artillery, robots, path, path_wild, path_city, path_maze, path_huge)", sceneName)
 	}
 }
 
@@ -1158,7 +1161,7 @@ func BuildPathWildGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 			}
 		}
 		cx, cy := w.nav.WorldToCell(pos)
-		return w.nav.Passable(2, cx, cy) // safe flat open ground
+		return w.nav.Passable(terrain.ClassIndex(data.SizeL), cx, cy) // safe flat open ground
 	}
 
 	boulderCount := 0
@@ -1202,7 +1205,7 @@ func BuildPathWildGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 		vec.V2(394, 108),
 	}
 	for i, sp := range parkedSpots {
-		if cx, cy, ok := w.nav.NearestPassable(2, sp, 14); ok {
+		if cx, cy, ok := w.nav.NearestPassable(terrain.ClassIndex(data.SizeL), sp, 14); ok {
 			p := w.nav.CellCenter(cx, cy)
 			tk := "medium_tank"
 			if i%3 == 0 {
@@ -1228,7 +1231,7 @@ func BuildPathWildGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 
 	spawnPassable := func(typeKey string, team int, p vec.Vec2, ang float64) uint32 {
 		uDef := gd.Units.Units[typeKey]
-		ci := terrain.ClassIndex(uDef.Class)
+		ci := terrain.UnitNavClass(uDef)
 		if cx, cy, ok := w.nav.NearestPassable(ci, p, 14); ok {
 			p = w.nav.CellCenter(cx, cy)
 		}
@@ -1657,7 +1660,8 @@ func BuildPathCityGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 			}
 		}
 		cx, cy := w.nav.WorldToCell(pos)
-		return w.nav.Passable(2, cx, cy) && float64(w.nav.Clearance[2][cy*w.nav.Cols+cx]) >= 5.5
+		ciL := terrain.ClassIndex(data.SizeL)
+	return w.nav.Passable(ciL, cx, cy) && float64(w.nav.Clearance[ciL][cy*w.nav.Cols+cx]) >= 5.5
 	}
 
 	bouldersPlaced := 0
@@ -1697,7 +1701,7 @@ func BuildPathCityGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 		vec.V2(368, 152),
 	}
 	for i, sp := range parkedSpots {
-		if cx, cy, ok := w.nav.NearestPassable(2, sp, 16); ok {
+		if cx, cy, ok := w.nav.NearestPassable(terrain.ClassIndex(data.SizeL), sp, 16); ok {
 			p := w.nav.CellCenter(cx, cy)
 			tk := "medium_tank"
 			if i%3 == 0 {
@@ -1723,7 +1727,7 @@ func BuildPathCityGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 
 	spawnPassable := func(typeKey string, team int, p vec.Vec2, ang float64) uint32 {
 		uDef := gd.Units.Units[typeKey]
-		ci := terrain.ClassIndex(uDef.Class)
+		ci := terrain.UnitNavClass(uDef)
 		if cx, cy, ok := w.nav.NearestPassable(ci, p, 16); ok {
 			p = w.nav.CellCenter(cx, cy)
 		}

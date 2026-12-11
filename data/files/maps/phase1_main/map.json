@@ -1655,7 +1655,8 @@
       "sketchCell": [
         2,
         1
-      ]
+      ],
+      "factoryKind": "robot"
     },
     {
       "id": 3,
@@ -1799,7 +1800,8 @@
       "sketchCell": [
         13,
         1
-      ]
+      ],
+      "factoryKind": "robot"
     },
     {
       "id": 9,
@@ -3713,7 +3715,8 @@
       "sketchCell": [
         4,
         1
-      ]
+      ],
+      "kind": "robot"
     },
     {
       "id": 2,
@@ -3737,7 +3740,8 @@
       "sketchCell": [
         11,
         1
-      ]
+      ],
+      "kind": "robot"
     },
     {
       "id": 4,

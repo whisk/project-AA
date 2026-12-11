@@ -27,13 +27,14 @@ type minimapWidget struct {
 	mode     minimapMode
 	dragging bool
 
-	texW, texH   int
-	basePixels   []color.RGBA
-	sectorAt     []int16
-	compPixels   []color.RGBA
-	cachedOwners []int
-	tex          rl.Texture2D
-	texReady     bool
+	texW, texH         int
+	basePixels         []color.RGBA
+	sectorAt           []int16
+	compPixels         []color.RGBA
+	cachedOwners       []int
+	lastSurfaceVersion uint64
+	tex                rl.Texture2D
+	texReady           bool
 
 	mapW, mapH float64
 }
@@ -65,7 +66,6 @@ func (m *minimapWidget) Rebuild(view sim.View) {
 		return
 	}
 	ter := view.Terrain()
-	gd := view.GameData()
 	m.mapW = float64(ter.Width)
 	m.mapH = float64(ter.Height)
 
@@ -84,7 +84,63 @@ func (m *minimapWidget) Rebuild(view sim.View) {
 	m.sectorAt = make([]int16, n)
 	m.cachedOwners = nil
 
-	biome := gd.Surfaces.Biome(ter.Meta.Biome)
+	m.bakeBaseTerrain(view)
+	copy(m.compPixels, m.basePixels)
+	img := rl.GenImageColor(int(m.texW), int(m.texH), rl.Black)
+	m.tex = rl.LoadTextureFromImage(img)
+	rl.UnloadImage(img)
+	rl.SetTextureFilter(m.tex, rl.FilterBilinear)
+	rl.SetTextureWrap(m.tex, rl.WrapClamp)
+	m.texReady = true
+	m.syncSectors(view)
+}
+
+func minimapSurfaceColor(biome data.BiomeDef, surfName string, baseCol data.RGB) data.RGB {
+	if sc, ok := biome.Colors[surfName]; ok && sc != (data.RGB{}) {
+		return sc
+	}
+	switch surfName {
+	case "road":
+		return data.RGB{94, 96, 100}
+	case "dirt_road":
+		return data.RGB{146, 126, 96}
+	case "mud":
+		return data.RGB{92, 74, 52}
+	case "marsh":
+		return data.RGB{68, 92, 62}
+	case "sand":
+		return data.RGB{196, 180, 134}
+	case "snow":
+		return data.RGB{224, 232, 238}
+	case "rock":
+		return data.RGB{116, 118, 112}
+	case "rubble":
+		return data.RGB{126, 120, 112}
+	case "concrete":
+		return data.RGB{152, 152, 146}
+	case "scorched":
+		return data.RGB{62, 56, 50}
+	case "water":
+		return data.RGB{42, 98, 146}
+	case "lava":
+		return data.RGB{235, 84, 24}
+	default:
+		return baseCol
+	}
+}
+
+func (m *minimapWidget) bakeBaseTerrain(view sim.View) {
+	if view == nil || view.Terrain() == nil {
+		return
+	}
+	ter := view.Terrain()
+	gd := view.GameData()
+
+	biomeName := ter.Biome
+	if biomeName == "" {
+		biomeName = ter.Meta.Biome
+	}
+	biome := gd.Surfaces.Biome(biomeName)
 	baseCol := biome.Colors[biome.BaseSurface]
 	if baseCol == (data.RGB{}) {
 		baseCol = data.RGB{92, 118, 76}
@@ -121,22 +177,30 @@ func (m *minimapWidget) Rebuild(view sim.View) {
 
 			m.sectorAt[idx] = int16(ter.SectorAt(wx, wy))
 			h := ter.HeightAt(wx, wy)
+			surf := ter.SurfaceAt(wx, wy)
 
 			var r, g, b float64
-			if h < ter.WaterLevel {
+			if surf.Name == "lava" {
+				sc := minimapSurfaceColor(biome, surf.Name, baseCol)
+				r, g, b = float64(sc[0]), float64(sc[1]), float64(sc[2])
+			} else if h < ter.WaterLevel {
 				depth := vec.Clamp((ter.WaterLevel-h)/6.0, 0, 1)
 				r = vec.Lerp(62, float64(waterDeep[0]), depth)
 				g = vec.Lerp(126, float64(waterDeep[1]), depth)
 				b = vec.Lerp(166, float64(waterDeep[2]), depth)
 			} else {
-				surf := ter.SurfaceAt(wx, wy)
-				sc := biome.Colors[surf.Name]
-				if sc == (data.RGB{}) {
-					sc = baseCol
-				}
+				sc := minimapSurfaceColor(biome, surf.Name, baseCol)
 				relH := math.Max(0, h-ter.WaterLevel)
 				band := math.Floor(relH / bandStep)
 				tHigh := vec.Clamp(band*0.14, 0, 0.50)
+
+				// Preserve crisp color contrast for distinct tactical surfaces on elevated plateaus.
+				switch surf.Name {
+				case "road", "concrete", "scorched":
+					tHigh *= 0.22
+				case "dirt_road", "marsh", "mud", "rubble":
+					tHigh *= 0.42
+				}
 
 				r = vec.Lerp(float64(sc[0]), float64(highTint[0]), tHigh)
 				g = vec.Lerp(float64(sc[1]), float64(highTint[1]), tHigh)
@@ -166,23 +230,20 @@ func (m *minimapWidget) Rebuild(view sim.View) {
 			}
 		}
 	}
-
-	copy(m.compPixels, m.basePixels)
-	img := rl.GenImageColor(int(m.texW), int(m.texH), rl.Black)
-	m.tex = rl.LoadTextureFromImage(img)
-	rl.UnloadImage(img)
-	rl.SetTextureFilter(m.tex, rl.FilterBilinear)
-	rl.SetTextureWrap(m.tex, rl.WrapClamp)
-	m.texReady = true
-	m.syncSectors(view)
+	m.lastSurfaceVersion = ter.SurfaceVersion
 }
 
 func (m *minimapWidget) syncSectors(view sim.View) {
 	if !m.texReady || view == nil {
 		return
 	}
+	surfaceChanged := false
+	if ter := view.Terrain(); ter != nil && ter.SurfaceVersion != m.lastSurfaceVersion {
+		m.bakeBaseTerrain(view)
+		surfaceChanged = true
+	}
 	secs := view.SectorStates()
-	changed := len(m.cachedOwners) != len(secs)
+	changed := surfaceChanged || len(m.cachedOwners) != len(secs)
 	if !changed {
 		for i, s := range secs {
 			if m.cachedOwners[i] != s.Owner {
@@ -468,8 +529,13 @@ func (m *minimapWidget) Draw(
 				rl.DrawRectangle(int32(ux-4), int32(uy-4), 8, 8, rl.White)
 				rl.DrawRectangle(int32(ux-3), int32(uy-3), 6, 6, col)
 			} else if u.IsFactory {
-				rl.DrawRectangle(int32(ux-3), int32(uy-3), 6, 6, rl.NewColor(12, 16, 22, 240))
-				rl.DrawRectangle(int32(ux-2), int32(uy-2), 4, 4, col)
+				if u.TypeKey == "robot_factory" {
+					rl.DrawRectangle(int32(ux-3), int32(uy-3), 6, 6, rl.NewColor(96, 226, 248, 240))
+					rl.DrawRectangle(int32(ux-2), int32(uy-2), 4, 4, col)
+				} else {
+					rl.DrawRectangle(int32(ux-3), int32(uy-3), 6, 6, rl.NewColor(12, 16, 22, 240))
+					rl.DrawRectangle(int32(ux-2), int32(uy-2), 4, 4, col)
+				}
 			} else {
 				// Gun turret / defence
 				if u.UnderConstruction {
@@ -485,6 +551,8 @@ func (m *minimapWidget) Draw(
 			r := float32(2.0)
 			if uDef, ok := gd.Units.Units[u.TypeKey]; ok {
 				switch uDef.Class {
+				case data.SizeXS:
+					r = 1.65
 				case data.SizeM:
 					r = 2.5
 				case data.SizeL:

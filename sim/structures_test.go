@@ -465,8 +465,17 @@ func TestAssaultTankExitsHQCleanlyWithStarterAndCloseTurrets(t *testing.T) {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
 
-	// 1. Exact phase1_huge starter setup: Assault tank produced at Blue HQ with NE rally (264.6, 410.7)
+	// 1. Exact phase1_huge starter setup: Assault tank produced at Blue HQ (with test-only HQ produces override)
+	// with NE rally (264.6, 410.7)
 	t.Run("Phase1HugeStarterHQExit", func(t *testing.T) {
+		hqDef := gd.Units.Units["hq"]
+		origProduces := hqDef.Produces
+		hqDef.Produces = append(append([]string(nil), origProduces...), "heavy_tank")
+		gd.Units.Units["hq"] = hqDef
+		defer func() {
+			hqDef.Produces = origProduces
+			gd.Units.Units["hq"] = hqDef
+		}()
 		pkg, err := mapfmt.ReadPackageFS(data.EmbeddedFS(), "maps/phase1_huge")
 		if err != nil {
 			t.Fatalf("ReadPackageFS(phase1_huge): %v", err)

@@ -10,6 +10,7 @@ import (
 	"github.com/whisk/project-aa/sim"
 	"github.com/whisk/project-aa/sim/phys"
 	"github.com/whisk/project-aa/sim/phys/box2d"
+	"github.com/whisk/project-aa/sim/terrain"
 )
 
 // worldStateHash computes a deterministic 64-bit FNV-1a digest over the full observable state
@@ -114,14 +115,15 @@ func runGauntlet(t *testing.T, spec gauntletSpec) {
 
 	// Pre-flight nav connectivity check across all 3 tank size classes (S, M, L)
 	nav := w.NavGrid()
-	for ci := 0; ci < 3; ci++ {
+	for _, sc := range []data.SizeClass{data.SizeS, data.SizeM, data.SizeL} {
+		ci := terrain.ClassIndex(sc)
 		for k := 0; k < len(mainGroup.Waypoints)-1; k++ {
 			a, b := mainGroup.Waypoints[k], mainGroup.Waypoints[k+1]
 			ax, ay, okA := nav.NearestPassable(ci, a, spec.checkConnRadius)
 			bx, by, okB := nav.NearestPassable(ci, b, spec.checkConnRadius)
 			if !okA || !okB || !nav.SameComponent(ci, ax, ay, bx, by) {
-				t.Fatalf("nav disconnect for class %d between WP%d %v and WP%d %v (okA=%v okB=%v)",
-					ci, k+1, a, k+2, b, okA, okB)
+				t.Fatalf("nav disconnect for class %s between WP%d %v and WP%d %v (okA=%v okB=%v)",
+					sc, k+1, a, k+2, b, okA, okB)
 			}
 		}
 	}
@@ -219,11 +221,11 @@ func runGauntlet(t *testing.T, spec gauntletSpec) {
 
 			if p.nextWP < p.totalWPs {
 				cx, cy := nav.WorldToCell(u.Pos)
-				ci := 0
+				ci := terrain.ClassIndex(data.SizeS)
 				if u.TypeKey == "medium_tank" {
-					ci = 1
+					ci = terrain.ClassIndex(data.SizeM)
 				} else if u.TypeKey == "heavy_tank" {
-					ci = 2
+					ci = terrain.ClassIndex(data.SizeL)
 				}
 				t.Errorf("[%s] unit %d (%s) only reached %d/%d waypoints (pos=%.1f,%.1f, z=%.1f, slope=%.2f, clr=%.2f, pass=%v, order=%d, remainingQ=%d, wps=%v, prev=%.1f,%.1f, ang=%.2f)",
 					g.Name, id, p.typeKey, p.nextWP, p.totalWPs, u.Pos.X, u.Pos.Y, u.Z,

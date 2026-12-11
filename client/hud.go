@@ -233,7 +233,20 @@ func (h *hudState) drawFactoryPopup(
 	rlCam := cam.RaylibCamera()
 	anchorRect := unitScreenRect(primary, 1.0, rlCam, cam, 14.0)
 
-	buildable := view.BuildableUnits()
+	// Collect ordered union of producible units across all selected factories
+	seenBuild := make(map[string]bool, 12)
+	var buildable []string
+	for _, f := range facs {
+		for _, k := range view.BuildableUnitsForFactory(f.TypeKey) {
+			if !seenBuild[k] {
+				seenBuild[k] = true
+				buildable = append(buildable, k)
+			}
+		}
+	}
+	if len(buildable) == 0 {
+		buildable = view.BuildableUnits()
+	}
 	rows := factoryPopupRowCount(len(buildable))
 	cellW := ctx.S(124)
 	cellH := ctx.S(48)
@@ -275,11 +288,13 @@ func (h *hudState) drawFactoryPopup(
 	accent := ui.TeamAccent(playerTeam)
 
 	// Header: Title + flow draw + Repeat toggle
-	title := "FACTORY"
+	title := "VEHICLE FACTORY"
 	if len(facs) > 1 {
 		title = fmt.Sprintf("FACTORIES (%d)", len(facs))
 	} else if primary.IsHQ {
 		title = "HEADQUARTERS"
+	} else if primary.TypeKey == "robot_factory" {
+		title = "ROBOT FACTORY"
 	}
 	ctx.BoldLabel(panel.X+ctx.S(10), panel.Y+ctx.S(7), title, 14, accent)
 	flowStr := "IDLE"
@@ -573,6 +588,12 @@ func factoryPopupRowCount(numBuildable int) int {
 
 func shortUnitLabel(key, fallback string) string {
 	switch key {
+	case "grunt_robot":
+		return "Grunt"
+	case "rocket_robot":
+		return "Rocket"
+	case "sniper_robot":
+		return "Sniper"
 	case "scout_buggy":
 		return "Buggy"
 	case "light_tank":
@@ -596,6 +617,12 @@ func shortUnitLabel(key, fallback string) string {
 
 func queueAbbrev(key string) string {
 	switch key {
+	case "grunt_robot":
+		return "GR"
+	case "rocket_robot":
+		return "RK"
+	case "sniper_robot":
+		return "SN"
 	case "scout_buggy":
 		return "BG"
 	case "light_tank":

@@ -68,8 +68,9 @@ type SectorSpec struct {
 	HasFlag    bool      `json:"hasFlag"`
 	FlagPos    vec.Vec2  `json:"flagPos"`
 	CenterPos  vec.Vec2  `json:"centerPos"`
-	HasFactory bool      `json:"hasFactory"`
-	FactoryPos vec.Vec2  `json:"factoryPos,omitempty"`
+	HasFactory  bool      `json:"hasFactory"`
+	FactoryKind string    `json:"factoryKind,omitempty"` // "" / "vehicle" = vehicle factory, "robot" = robot factory
+	FactoryPos  vec.Vec2  `json:"factoryPos,omitempty"`
 	Income     float64   `json:"income"`
 	SketchCell [2]int    `json:"sketchCell"`
 }
@@ -85,6 +86,7 @@ type HQSpec struct {
 // FactorySpec describes a capturable sector factory placement.
 type FactorySpec struct {
 	ID         int      `json:"id"`
+	Kind       string   `json:"kind,omitempty"` // "" / "vehicle" = vehicle factory, "robot" = robot factory
 	SectorID   int      `json:"sectorId"`
 	Pos        vec.Vec2 `json:"pos"`
 	SketchCell [2]int   `json:"sketchCell"`

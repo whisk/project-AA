@@ -26,6 +26,8 @@ func (w *World) unitWeaponDef(u *Unit) (data.WeaponDef, string, bool) {
 
 func unitTurretTurnRate(uDef data.UnitDef) float64 {
 	switch uDef.Class {
+	case data.SizeXS:
+		return 9.5
 	case data.SizeS:
 		return 5.2
 	case data.SizeM:
@@ -42,6 +44,12 @@ func unitTurretTurnRate(uDef data.UnitDef) float64 {
 func (w *World) unitMuzzleDims(u *Unit) (tipDist, muzzleH float64) {
 	// Matches exact rendered barrel tip geometry in client/render/units.go
 	switch u.TypeKey {
+	case "grunt_robot":
+		return 1.15, 1.32
+	case "rocket_robot":
+		return 1.30, 1.62
+	case "sniper_robot":
+		return 1.55, 1.38
 	case "heavy_tank":
 		return 5.46, 2.12
 	case "super_heavy_tank":
@@ -94,6 +102,10 @@ func (w *World) entityHitHeight(u *Unit) float64 {
 		return math.Max(0.85, u.Radius*0.65)
 	}
 	switch u.TypeKey {
+	case "grunt_robot", "sniper_robot":
+		return 1.95
+	case "rocket_robot":
+		return 2.15
 	case "super_heavy_tank":
 		return 3.4
 	case "heavy_tank", "heavy_cannon", "long_range_artillery", "missile_launcher", "howitzer_turret":
@@ -278,8 +290,136 @@ func (w *World) hasClearLineOfFireFromPos(shooter *Unit, fromPos vec.Vec2, targe
 	return clear
 }
 
+// isRobotConcealed reports whether u is a living bipedal robot currently hidden under a
+// living tree canopy and not recently revealed by firing its weapon.
+func (w *World) isRobotConcealed(u *Unit) bool {
+	if u == nil || !u.Kind.IsVehicle() || u.HP <= 0 || u.Wreck {
+		return false
+	}
+	if !w.gd.Units.Units[u.TypeKey].Robot {
+		return false
+	}
+	if w.ter == nil || !w.ter.InCanopyAt(u.Pos.X, u.Pos.Y) {
+		return false
+	}
+	cov := w.gd.Weapons.EffectiveCover()
+	revealTicks := int64(math.Round(cov.FireRevealSec * float64(math.Max(1, float64(w.gd.Physics.TickRate)))))
+	if w.tick-u.lastFiredTick <= revealTicks {
+		return false
+	}
+	return true
+}
+
+// coverObstacleClosestPoint returns the nearest point on a cover obstacle's horizontal boundary
+// to pos, plus the gap distance (0 when touching/inside).
+func coverObstacleClosestPoint(obs *Unit, pos vec.Vec2) (vec.Vec2, float64) {
+	if obs.PartKind.IsBoxObstacle() && obs.HalfExtents.X > 0 && obs.HalfExtents.Y > 0 {
+		rel := pos.Sub(obs.Pos)
+		c, s := math.Cos(-obs.Angle), math.Sin(-obs.Angle)
+		lx := rel.X*c - rel.Y*s
+		ly := rel.X*s + rel.Y*c
+		cx := vec.Clamp(lx, -obs.HalfExtents.X, obs.HalfExtents.X)
+		cy := vec.Clamp(ly, -obs.HalfExtents.Y, obs.HalfExtents.Y)
+		dx, dy := lx-cx, ly-cy
+		// Rotate closest local point back to world space
+		wc, ws := math.Cos(obs.Angle), math.Sin(obs.Angle)
+		wp := obs.Pos.Add(vec.V2(cx*wc-cy*ws, cx*ws+cy*wc))
+		return wp, math.Hypot(dx, dy)
+	}
+	delta := pos.Sub(obs.Pos)
+	d := delta.Len()
+	if d <= obs.Radius || d < 1e-6 {
+		return obs.Pos, 0
+	}
+	return obs.Pos.Add(delta.Scale(obs.Radius / d)), d - obs.Radius
+}
+
+// robotCoverMultAt computes the directional cover damage multiplier (<= 1.0) for a robot standing
+// at pos (with radius) against an incoming threat or blast originating from threatOrigin.
+func (w *World) robotCoverMultAt(pos vec.Vec2, radius float64, threatOrigin vec.Vec2) float64 {
+	if len(w.coverObstacles) == 0 {
+		return 1.0
+	}
+	toThreat := threatOrigin.Sub(pos)
+	if toThreat.LenSq() < 1e-4 {
+		return 1.0
+	}
+	threatDir := toThreat.Norm()
+	cov := w.gd.Weapons.EffectiveCover()
+	maxGap := radius + cov.CoverRadiusPad
+	best := 1.0
+	for _, obs := range w.coverObstacles {
+		if obs == nil || obs.HP <= 0 {
+			continue
+		}
+		bound := obs.Radius + maxGap + 1.0
+		if obs.PartKind.IsBoxObstacle() {
+			bound = math.Hypot(obs.HalfExtents.X, obs.HalfExtents.Y) + maxGap + 1.0
+		}
+		if math.Abs(obs.Pos.X-pos.X) > bound || math.Abs(obs.Pos.Y-pos.Y) > bound {
+			continue
+		}
+		cp, gap := coverObstacleClosestPoint(obs, pos)
+		if gap > maxGap {
+			continue
+		}
+		toObs := cp.Sub(pos)
+		if toObs.LenSq() < 1e-6 {
+			toObs = obs.Pos.Sub(pos)
+		}
+		if toObs.LenSq() < 1e-6 {
+			continue
+		}
+		if toObs.Norm().Dot(threatDir) < cov.CoverConeCos {
+			continue
+		}
+		m := cov.TreeDamageMult
+		if obs.PartKind != PartTree {
+			m = cov.WallDamageMult
+		}
+		if m < best {
+			best = m
+		}
+	}
+	return best
+}
+
+// robotDirectionalCoverMult returns the directional cover multiplier for target against threatOrigin
+// (always 1.0 for non-robot vehicles and structures).
+func (w *World) robotDirectionalCoverMult(target *Unit, threatOrigin vec.Vec2) float64 {
+	if target == nil || !target.Kind.IsVehicle() || !w.gd.Units.Units[target.TypeKey].Robot {
+		return 1.0
+	}
+	return w.robotCoverMultAt(target.Pos, target.Radius, threatOrigin)
+}
+
+// robotHasAnyCover reports whether u is a living robot hugging a nearby standing cover obstacle.
+func (w *World) robotHasAnyCover(u *Unit) bool {
+	if u == nil || !u.Kind.IsVehicle() || u.HP <= 0 || !w.gd.Units.Units[u.TypeKey].Robot {
+		return false
+	}
+	cov := w.gd.Weapons.EffectiveCover()
+	maxGap := u.Radius + cov.CoverRadiusPad
+	for _, obs := range w.coverObstacles {
+		if obs == nil || obs.HP <= 0 {
+			continue
+		}
+		bound := obs.Radius + maxGap + 1.0
+		if obs.PartKind.IsBoxObstacle() {
+			bound = math.Hypot(obs.HalfExtents.X, obs.HalfExtents.Y) + maxGap + 1.0
+		}
+		if math.Abs(obs.Pos.X-u.Pos.X) > bound || math.Abs(obs.Pos.Y-u.Pos.Y) > bound {
+			continue
+		}
+		if _, gap := coverObstacleClosestPoint(obs, u.Pos); gap <= maxGap {
+			return true
+		}
+	}
+	return false
+}
+
 // expectedShotDamage estimates direct damage shooter's weapon deals to target, accounting for
-// anti-soft/armored multiplier and 50/50 hull+turret directional armor.
+// anti-soft/armored multiplier, 50/50 hull+turret directional armor, and robot directional cover.
 func (w *World) expectedShotDamage(shooter *Unit, wDef data.WeaponDef, target *Unit) float64 {
 	if target == nil || wDef.Damage <= 0 {
 		return 0
@@ -294,6 +434,9 @@ func (w *World) expectedShotDamage(shooter *Unit, wDef data.WeaponDef, target *U
 		if shotDir.LenSq() > 1e-4 {
 			dmg *= combat.FacingArmorMultiplier(target.Angle, target.TurretAngle, shotDir, w.gd.Weapons.FacingArmor)
 		}
+	}
+	if tDef.Robot {
+		dmg *= w.robotDirectionalCoverMult(target, shooter.Pos)
 	}
 	return dmg
 }
@@ -360,6 +503,7 @@ func (w *World) spawnProjectile(
 		MaxAge:       14.0,
 	}
 	w.projectiles = append(w.projectiles, p)
+	shooter.lastFiredTick = w.tick
 
 	aimAngle := vel.Angle()
 	switch barrelIdx {
@@ -527,7 +671,8 @@ func (w *World) stepCombat(dt float64) {
 			} else {
 				curDoomed := false
 				if u.targetID != 0 {
-					if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team >= 0 && tu.Team != u.Team {
+					if tu, ok := w.units[u.targetID]; ok && tu.Kind.IsAlive() && tu.HP > 0 && tu.Team >= 0 && tu.Team != u.Team &&
+						(!w.isRobotConcealed(tu) || w.isUnitSpottedByTeam(u.Team, tu)) {
 						dist := u.Pos.Dist(tu.Pos)
 						effR := combat.EffectiveRange(wDef, u.Z, tu.Z, w.gd.Weapons)
 						if dist <= effR && dist >= wDef.MinRange {
@@ -553,11 +698,14 @@ func (w *World) stepCombat(dt float64) {
 					var bestUnit *Unit
 					var bestSol combat.BallisticSolution
 					enemies := w.aliveTeam[1-u.Team]
-					isArt := wDef.Kind == "artillery" || wDef.Kind == "rocket"
+					isArt := wDef.HighArc || wDef.Kind == "artillery"
 					clusterR2 := (wDef.BlastRadius * 1.45) * (wDef.BlastRadius * 1.45)
 
 					for _, o := range enemies {
 						if o.ID == u.ID || o.HP <= 0 {
+							continue
+						}
+						if w.isRobotConcealed(o) && !w.isUnitSpottedByTeam(u.Team, o) {
 							continue
 						}
 						dSq := u.Pos.DistSq(o.Pos)
@@ -708,7 +856,17 @@ func (w *World) stepCombat(dt float64) {
 			if baseSpread <= 0 {
 				baseSpread = 0.045
 			}
-			effSpread := baseSpread * combat.ZeroInMultiplier(u.zeroShots, accCfg)
+			zeroMult := combat.ZeroInMultiplier(u.zeroShots, accCfg)
+			robotBallistic := target != nil && wDef.Kind == "ballistic" && w.gd.Units.Units[target.TypeKey].Robot
+			if robotBallistic {
+				if minM := accCfg.EffectiveRobotZeroInMinMult(); zeroMult < minM {
+					zeroMult = minM
+				}
+			}
+			effSpread := baseSpread * zeroMult
+			if robotBallistic {
+				effSpread *= accCfg.EffectiveRobotBallisticSpreadMult()
+			}
 			moveBonus := accCfg.MovingSpreadBonus
 			if moveBonus <= 0 {
 				moveBonus = 0.65
@@ -864,7 +1022,7 @@ func (w *World) stepCombat(dt float64) {
 				}
 				nearHit = append(nearHit, o)
 			}
-			isHighArcProj := p.Kind == "artillery" || p.Kind == "rocket"
+			isHighArcProj := p.Kind == "artillery" || (p.Kind == "rocket" && w.gd.Weapons.Weapons[p.WeaponKey].HighArc)
 			entityHitAt := func(pos vec.Vec2, z float64, shooterID uint32, age float64) uint32 {
 				for _, o := range nearHit {
 					if w.entityPointHitForShot(o, pos, z, isHighArcProj) {
@@ -919,9 +1077,13 @@ func (w *World) effectiveDirectDamage(p *combat.Projectile, target *Unit) float6
 		dmg *= wDef.ArmoredMult
 	}
 
-	// 2. Directional 50/50 hull + turret armor on vehicles with directionalArmor (tanks only; not buggies/artillery).
+	// 2. Directional 50/50 hull + turret armor on vehicles with directionalArmor (tanks only; not buggies/artillery/robots).
 	if target.Kind == EntityVehicle && uDef.DirectionalArmor && p.Vel.LenSq() > 1e-4 {
 		dmg *= combat.FacingArmorMultiplier(target.Angle, target.TurretAngle, p.Vel, w.gd.Weapons.FacingArmor)
+	}
+	// 3. Directional cover damage reduction for robots hugging trees, walls, ruins, or buildings.
+	if uDef.Robot {
+		dmg *= w.robotDirectionalCoverMult(target, p.StartPos)
 	}
 	return dmg
 }
@@ -987,6 +1149,9 @@ func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult
 	// 2. Radial blast knockback + splash damage (including friendly fire, water damping, terrain occlusion)
 	bedZ := w.ter.HeightAt(hit.Pos.X, hit.Pos.Y)
 	inWater := hit.Kind == combat.HitWater || bedZ < w.ter.WaterLevel-0.05
+	if !inWater && p.BlastRadius >= 4.2 {
+		w.ter.PaintSurfaceFootprint(nil, hit.Pos, math.Max(1.6, p.BlastRadius*0.42), "scorched")
+	}
 	blastZ := hit.Z + 0.35
 	radius := math.Max(1.0, p.BlastRadius)
 	impulse := p.BlastImpulse
@@ -1019,7 +1184,8 @@ func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult
 			continue
 		}
 		if uid != directID && !u.Indestructible {
-			w.applyStructureOrUnitDamage(u, h.Damage)
+			splashDmg := h.Damage * w.robotDirectionalCoverMult(u, hit.Pos)
+			w.applyStructureOrUnitDamage(u, splashDmg)
 			w.recordEnemyAttack(u, p)
 			u.lastBlastPos = hit.Pos
 			u.hasBlastPos = true

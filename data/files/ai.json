@@ -11,10 +11,13 @@
         "turretMinEfficiency": 0.95,
         "homeDefenseRadius": 150.0,
         "productionCycle": [
+          "grunt_robot",
           "light_tank",
-          "light_tank",
+          "rocket_robot",
           "medium_tank",
+          "grunt_robot",
           "light_tank",
+          "sniper_robot",
           "medium_tank",
           "heavy_tank"
         ]
@@ -29,9 +32,13 @@
         "turretMinEfficiency": 0.92,
         "homeDefenseRadius": 175.0,
         "productionCycle": [
+          "grunt_robot",
           "light_tank",
+          "rocket_robot",
           "medium_tank",
+          "sniper_robot",
           "medium_tank",
+          "rocket_robot",
           "heavy_tank",
           "medium_tank",
           "artillery"
@@ -47,15 +54,22 @@
         "turretMinEfficiency": 0.92,
         "homeDefenseRadius": 185.0,
         "productionCycle": [
+          "grunt_robot",
           "light_tank",
+          "rocket_robot",
           "medium_tank",
+          "sniper_robot",
           "medium_tank",
+          "rocket_robot",
           "heavy_tank",
+          "grunt_robot",
           "medium_tank",
           "heavy_tank",
           "artillery",
+          "rocket_robot",
           "heavy_tank",
           "long_range_artillery",
+          "sniper_robot",
           "medium_tank",
           "missile_launcher"
         ]

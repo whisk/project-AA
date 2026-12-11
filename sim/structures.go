@@ -12,8 +12,11 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-// Phase1BuildableUnits lists the playable mobile unit types shown in the factory popup.
-var Phase1BuildableUnits = []string{"scout_buggy", "light_tank", "medium_tank", "heavy_tank", "artillery", "long_range_artillery", "missile_launcher"}
+// Phase1BuildableUnits lists the playable mobile unit types in default display order.
+var Phase1BuildableUnits = []string{
+	"grunt_robot", "rocket_robot", "sniper_robot",
+	"scout_buggy", "light_tank", "medium_tank", "heavy_tank", "artillery", "long_range_artillery", "missile_launcher",
+}
 
 // spawnMapStructures spawns map HQs (destructible, also act as factories) and sector factories
 // (indestructible, flip ownership with their sector) from ter.Meta as real static EntityStructures.
@@ -35,12 +38,18 @@ func (w *World) spawnMapStructures() {
 	w.hasHQs = spawnedHQ[0] && spawnedHQ[1]
 	w.hqAlive = spawnedHQ
 	for _, fac := range w.ter.Meta.Factories {
-		uDef, ok := w.gd.Units.Units["factory"]
+		facKey := "factory"
+		if fac.Kind == "robot" {
+			if _, hasRF := w.gd.Units.Units["robot_factory"]; hasRF {
+				facKey = "robot_factory"
+			}
+		}
+		uDef, ok := w.gd.Units.Units[facKey]
 		if !ok {
 			continue
 		}
 		owner := w.SectorOwner(fac.SectorID)
-		w.spawnStaticStructure("factory", uDef, owner, fac.Pos, fac.SectorID, true)
+		w.spawnStaticStructure(facKey, uDef, owner, fac.Pos, fac.SectorID, true)
 	}
 }
 
@@ -289,6 +298,9 @@ func (w *World) applyStructureCommand(cmd Command) {
 			}
 			fDef := w.gd.Units.Units[u.TypeKey]
 			if !fDef.IsFactory {
+				continue
+			}
+			if !w.factoryCanProduce(u.TypeKey, cmd.Arg) {
 				continue
 			}
 			if ok, _, _ := w.CanBuildUnit(u.Team, cmd.Arg); !ok {
@@ -578,7 +590,7 @@ func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {
 
 	// Fan angles around the exit direction to find a clear, passable spawn spot connected
 	// to the factory's rally component (so large Assault tanks never spawn inside isolated pockets).
-	ci := terrain.ClassIndex(uDef.Class)
+	ci := terrain.UnitNavClass(uDef)
 	var rallyComp int32
 	if w.nav != nil {
 		if rx, ry, okR := w.nav.NearestPassable(ci, rally, 24); okR {

@@ -93,7 +93,14 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 			}
 		} else if !uDef.Static && uDef.Speed > 0 {
 			info.Line1 = fmt.Sprintf("%s  •  Speed %.1f", hpTxt, uDef.Speed)
-			if uDef.Wheeled {
+			if uDef.Robot {
+				info.Line1 += "  •  Robot"
+				if u.Concealed {
+					info.Line1 += "  •  STEALTH"
+				} else if u.InCover {
+					info.Line1 += "  •  COVER"
+				}
+			} else if uDef.Wheeled {
 				info.Line1 += "  •  Wheeled"
 			}
 		} else {
@@ -107,7 +114,13 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 			var parts []string
 			switch {
 			case wDef.Kind == "bullet":
-				parts = append(parts, fmt.Sprintf("MG %.0f / %.2fs", wDef.Damage, wDef.ReloadSec))
+				wLbl := "MG"
+				if uDef.Weapon == "grunt_rifle" {
+					wLbl = "Rifle"
+				} else if uDef.Weapon == "sniper_rifle" {
+					wLbl = "Sniper"
+				}
+				parts = append(parts, fmt.Sprintf("%s %.0f / %.2fs", wLbl, wDef.Damage, wDef.ReloadSec))
 				if wDef.ArmoredMult > 0 && wDef.ArmoredMult < 0.5 {
 					parts = append(parts, "anti-soft")
 				}
@@ -140,9 +153,13 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 			info.Line2 = strings.Join(parts, "  •  ")
 		}
 	} else if u.IsHQ {
-		info.Line2 = "Command HQ  •  Produces vehicles"
+		info.Line2 = "Command HQ  •  Grunt, Buggy, Light tank"
 	} else if u.IsFactory {
-		info.Line2 = "Sector Factory  •  Produces vehicles"
+		if u.TypeKey == "robot_factory" {
+			info.Line2 = "Robot Factory  •  Produces bipedal robots"
+		} else {
+			info.Line2 = "Vehicle Factory  •  Produces vehicles"
+		}
 	}
 	return info
 }

@@ -181,10 +181,16 @@ type UnitSnapshot struct {
 	PrevSuspRoll    float64
 	Scale           float64 // 1.0 normally; fades 1.0 -> 0.0 for Tier-3 scrap before removal
 	PrevScale       float64
-	Recoil          float64 // 0..1 primary/left gun barrel recoil kickback (decays after firing)
-	PrevRecoil      float64
-	Recoil2         float64 // 0..1 secondary/right gun barrel recoil kickback (twin cannons)
-	PrevRecoil2     float64
+	Recoil              float64 // 0..1 primary/left gun barrel recoil kickback (decays after firing)
+	PrevRecoil          float64
+	Recoil2             float64 // 0..1 secondary/right gun barrel recoil kickback (twin cannons)
+	PrevRecoil2         float64
+	WalkPhase           float64 // continuous deterministic gait phase (radians) for bipedal walkers
+	PrevWalkPhase       float64
+	WalkBlend           float64 // 0..1 smooth leg-swing amplitude blend (0 = standing, 1 = full stride)
+	PrevWalkBlend       float64
+	InCover             bool // true when a robot is adjacent to directional cover (tree/wall/ruin/building)
+	Concealed           bool // true when a robot is hidden under tree canopy and hasn't fired recently
 	VZ              float64
 	Airborne        bool
 	Sinking         bool
@@ -318,6 +324,7 @@ type View interface {
 	PlayerEconomy(player int) EconomySnapshot
 	Domination() DominationStatus
 	BuildableUnits() []string
+	BuildableUnitsForFactory(factoryTypeKey string) []string
 	CanBuildUnit(player int, typeKey string) (ok bool, unlockRemSec float64, reason string)
 	CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string)
 	HQAlive(player int) bool
@@ -387,6 +394,14 @@ func (v *StaticView) Domination() DominationStatus {
 func (v *StaticView) BuildableUnits() []string {
 	return Phase1BuildableUnits
 }
+func (v *StaticView) BuildableUnitsForFactory(factoryTypeKey string) []string {
+	if v.gd != nil {
+		if fDef, ok := v.gd.Units.Units[factoryTypeKey]; ok && len(fDef.Produces) > 0 {
+			return append([]string(nil), fDef.Produces...)
+		}
+	}
+	return Phase1BuildableUnits
+}
 func (v *StaticView) CanBuildUnit(player int, typeKey string) (bool, float64, string) {
 	return false, 0, "Static map viewer"
 }
@@ -433,16 +448,28 @@ func (v *StaticView) Units() []UnitSnapshot {
 	}
 	for _, fac := range v.terrain.Meta.Factories {
 		z := v.terrain.HeightAt(fac.Pos.X, fac.Pos.Y)
+		facKey := "factory"
 		r := 4.5
+		if fac.Kind == "robot" {
+			if v.gd != nil {
+				if _, hasRF := v.gd.Units.Units["robot_factory"]; hasRF {
+					facKey = "robot_factory"
+					r = 3.8
+				}
+			} else {
+				facKey = "robot_factory"
+				r = 3.8
+			}
+		}
 		if v.gd != nil {
-			if def, ok := v.gd.Units.Units["factory"]; ok && def.Radius > 0 {
+			if def, ok := v.gd.Units.Units[facKey]; ok && def.Radius > 0 {
 				r = def.Radius
 			}
 		}
 		out = append(out, UnitSnapshot{
 			ID:                  nextID,
 			Kind:                EntityStructure,
-			TypeKey:             "factory",
+			TypeKey:             facKey,
 			Team:                v.SectorOwner(fac.SectorID),
 			PartKind:            PartAssembled,
 			Parts:               MaskAllTankParts,

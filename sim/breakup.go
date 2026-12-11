@@ -24,6 +24,11 @@ func (w *World) drownUnit(unitID uint32) {
 	if !ok || u.Wreck {
 		return
 	}
+	if w.gd.Units.Units[u.TypeKey].Robot {
+		// Flooded robots short-circuit into small fading scrap instead of blocking riverbeds.
+		w.breakApart(unitID, BreakImpact)
+		return
+	}
 	u.Kind = EntityWreck
 	u.Wreck = true
 	u.Team = -1
@@ -303,6 +308,31 @@ func (w *World) breakApart(unitID uint32, cause BreakCause) {
 	fwd := vec.FromAngle(u.Angle)
 	right := fwd.Perp()
 	scaleR := uDef.Radius / 1.5 // 1.0 for light, 1.33 for med, 2.0 for heavy
+
+	if u.Kind.IsVehicle() && uDef.Robot {
+		// Bipedal robots burst directly into small non-blocking fading scrap/limb pieces (no blocking Tier-1 wreck).
+		pos := u.Pos
+		z := u.Z
+		ang := u.Angle
+		typeKey := u.TypeKey
+		w.removeUnit(unitID)
+
+		scrapKinds := [4]PartKind{PartScrapA, PartScrapB, PartScrapC, PartScrapA}
+		for i, sk := range scrapKinds {
+			dir := vec.FromAngle(ang + float64(i)*(math.Pi*0.5) + w.randSigned()*0.35)
+			pPos := pos.Add(dir.Scale(0.35 + 0.25*w.randUnit()))
+			pVel, pVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, pPos, baseVel, baseVZ, 1.5, 0.85)
+			w.spawnDebrisPart(
+				typeKey, sk, 0, 3,
+				pPos, z+0.45+0.35*w.randUnit(),
+				w.randUnit()*2*math.Pi,
+				pVel, baseAngVel+w.randSigned()*8.5, pVZ,
+				w.randSigned()*9.0, w.randSigned()*9.0,
+				0.32, vec.V2(0.32, 0.20), 1.4, 10,
+			)
+		}
+		return
+	}
 
 	if u.PartKind == PartTree {
 		w.fellTree(u, cause, parentPos, hasBlastPos, blastPos)

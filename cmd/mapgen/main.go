@@ -56,7 +56,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  mapgen generate -preset small|medium|large|huge [-biome temperate] [-symmetry mirror-x|rot180] [-seed 42] [-out-sketch s.txt] [-out data/files/maps/name/]
+  mapgen generate -preset small|medium|large|huge [-biome temperate] [-symmetry rot180|hybrid|mirror-x|mirror-y|none] [-center 0.30] [-seed 42] [-out-sketch s.txt] [-out data/files/maps/name/]
   mapgen refine   sketch.txt [-seed 7] [-name map] -out data/files/maps/name/
   mapgen import   height.png --to sketch|base [-cell 16] [-water 0.12] [-biome temperate] [-source ...] [-license ...] -out ...
   mapgen coarsen  data/files/maps/name/ [-cell 0] -out sketch.txt
@@ -109,7 +109,9 @@ func runGenerate(args []string) error {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
 	preset := fs.String("preset", "medium", "preset: small, medium, large, huge")
 	biome := fs.String("biome", "temperate", "biome: temperate, desert, arctic, volcanic, zstyle")
-	sym := fs.String("symmetry", "mirror-x", "symmetry: mirror-x, rot180, mirror-y, none")
+	sym := fs.String("symmetry", "rot180", "symmetry: rot180, hybrid, mirror-x, mirror-y, none")
+	centerFrac := fs.Float64("center", 0, "for -symmetry hybrid: central asymmetric prize size 0.10..0.50 (0 = random)")
+	centerZones := fs.Int("center-zones", 0, "for -symmetry hybrid: distinct central asymmetric zone count (0 = random 1..50%)")
 	seed := fs.Int64("seed", 42, "deterministic RNG seed")
 	name := fs.String("name", "", "map name (defaults to output directory name)")
 	terraces := fs.Int("terraces", 0, "height terrace count (0 = preset default)")
@@ -133,6 +135,8 @@ func runGenerate(args []string) error {
 	params := mapgen.DefaultGenerateParams(*preset, *biome, *seed)
 	params.Name = mapName
 	params.Symmetry = mapfmt.Symmetry(*sym)
+	params.CenterFraction = *centerFrac
+	params.CenterZones = *centerZones
 	if *terraces > 0 {
 		params.Terraces = *terraces
 	}

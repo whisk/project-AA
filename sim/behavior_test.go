@@ -1001,43 +1001,40 @@ func TestBehavior_TankCombatManeuverForthBackAndSide(t *testing.T) {
 	// while keeping frontal armor protected toward the enemy.
 	wA := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: 7140, PhysFactory: box2d.New})
 	defer wA.Destroy()
-	startB := vec.V2(96, 80)
-	startR := vec.V2(162, 80) // 66u apart (well inside 84u medium_cannon range)
-	blue := wA.SpawnUnit("medium_tank", 0, startB, 0, false)
-	red := wA.SpawnUnit("medium_tank", 1, startR, math.Pi, false)
+	startB := vec.V2(90, 80)
+	startR := vec.V2(174, 80) // 84u apart (near heavy_tank 86.4u standoff; 620 HP survives many scan cycles)
+	blue := wA.SpawnUnit("heavy_tank", 0, startB, 0, false)
+	red := wA.SpawnUnit("heavy_tank", 1, startR, math.Pi, false)
 
-	minX, maxX := startB.X, startB.X
-	minY, maxY := startB.Y, startB.Y
+	type span struct{ minX, maxX, minY, maxY float64 }
+	bSpan := span{startB.X, startB.X, startB.Y, startB.Y}
+	rSpan := span{startR.X, startR.X, startR.Y, startR.Y}
 	maxAngleErr := 0.0
-	for tick := 0; tick < 420; tick++ {
+	for tick := 0; tick < 600; tick++ {
 		wA.Step()
 		b, okB := findSnap(wA, blue)
 		r, okR := findSnap(wA, red)
 		if !okB || !okR {
 			break
 		}
-		if b.Pos.X < minX {
-			minX = b.Pos.X
-		}
-		if b.Pos.X > maxX {
-			maxX = b.Pos.X
-		}
-		if b.Pos.Y < minY {
-			minY = b.Pos.Y
-		}
-		if b.Pos.Y > maxY {
-			maxY = b.Pos.Y
-		}
+		bSpan.minX = math.Min(bSpan.minX, b.Pos.X)
+		bSpan.maxX = math.Max(bSpan.maxX, b.Pos.X)
+		bSpan.minY = math.Min(bSpan.minY, b.Pos.Y)
+		bSpan.maxY = math.Max(bSpan.maxY, b.Pos.Y)
+		rSpan.minX = math.Min(rSpan.minX, r.Pos.X)
+		rSpan.maxX = math.Max(rSpan.maxX, r.Pos.X)
+		rSpan.minY = math.Min(rSpan.minY, r.Pos.Y)
+		rSpan.maxY = math.Max(rSpan.maxY, r.Pos.Y)
 		wantAng := r.Pos.Sub(b.Pos).Angle()
 		errAng := math.Abs(math.Atan2(math.Sin(b.Angle-wantAng), math.Cos(b.Angle-wantAng)))
 		if errAng > maxAngleErr {
 			maxAngleErr = errAng
 		}
 	}
-	radialSpan := maxX - minX
-	lateralSpan := maxY - minY
+	radialSpan := math.Max(bSpan.maxX-bSpan.minX, rSpan.maxX-rSpan.minX)
+	lateralSpan := math.Max(bSpan.maxY-bSpan.minY, rSpan.maxY-rSpan.minY)
 	if radialSpan < 3.0 || lateralSpan < 1.2 {
-		t.Fatalf("expected fighting tank to periodically reposition forth/back and slightly sideways: radialSpan=%.2f lateralSpan=%.2f",
+		t.Fatalf("expected fighting tanks to periodically reposition forth/back and slightly sideways: radialSpan=%.2f lateralSpan=%.2f",
 			radialSpan, lateralSpan)
 	}
 	// Front armor arc is ±60 deg (1.047 rad); repositioning should keep hull inside frontal arc

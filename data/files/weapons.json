@@ -13,9 +13,53 @@
     "zeroInFactorPerShot": 0.62,
     "zeroInMinMult": 0.14,
     "movingSpreadBonus": 0.65,
-    "elevationSpreadRatio": 0.45
+    "elevationSpreadRatio": 0.45,
+    "robotBallisticSpreadMult": 1.45,
+    "robotZeroInMinMult": 0.65
+  },
+  "cover": {
+    "treeDamageMult": 0.65,
+    "wallDamageMult": 0.55,
+    "coverRadiusPad": 3.2,
+    "coverConeCos": 0.35,
+    "canopySightMult": 0.38,
+    "canopyMinSpotDist": 20.0,
+    "fireRevealSec": 2.0
   },
   "weapons": {
+    "grunt_rifle": {
+      "kind": "bullet",
+      "range": 50,
+      "damage": 8,
+      "armoredMult": 0.08,
+      "reloadSec": 0.24,
+      "shellSpeed": 270,
+      "spreadRad": 0.044,
+      "blastRadius": 0.2,
+      "blastImpulse": 1.5
+    },
+    "at_rocket": {
+      "kind": "rocket",
+      "range": 72,
+      "damage": 110,
+      "reloadSec": 3.8,
+      "shellSpeed": 115,
+      "highArc": false,
+      "spreadRad": 0.040,
+      "blastRadius": 1.8,
+      "blastImpulse": 75
+    },
+    "sniper_rifle": {
+      "kind": "bullet",
+      "range": 112,
+      "damage": 52,
+      "armoredMult": 0.06,
+      "reloadSec": 3.0,
+      "shellSpeed": 380,
+      "spreadRad": 0.008,
+      "blastRadius": 0.2,
+      "blastImpulse": 2.0
+    },
     "buggy_mg": {
       "kind": "bullet",
       "range": 52,

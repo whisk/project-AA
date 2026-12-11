@@ -310,6 +310,34 @@ func (c *Context) UnitIcon(r Rect, typeKey string, accent rl.Color) {
 	gunCol := rl.NewColor(215, 224, 232, 255)
 
 	ic := models.IconFor(typeKey)
+	if ic.Bipedal {
+		hullW := sz * ic.HullW
+		hullH := sz * ic.HullH
+		headR := sz * ic.TurretR
+		// Legs / boots peeking beneath shoulders
+		legW := hullW * 0.28
+		legH := sz * 0.24
+		rl.DrawRectangle(int32(cx-hullW*0.36), int32(cy+hullH*0.25), int32(legW), int32(legH), trackCol)
+		rl.DrawRectangle(int32(cx+hullW*0.36-legW), int32(cy+hullH*0.25), int32(legW), int32(legH), trackCol)
+		// Broad armored shoulders bar
+		rl.DrawRectangle(int32(cx-hullW*0.5), int32(cy-hullH*0.35), int32(hullW), int32(hullH), accent)
+		// Visor helmet head centered slightly forward
+		if headR > 0 {
+			headCol := rl.NewColor(
+				uint8(minInt32(255, int32(accent.R)+40)),
+				uint8(minInt32(255, int32(accent.G)+40)),
+				uint8(minInt32(255, int32(accent.B)+40)),
+				255,
+			)
+			rl.DrawCircle(int32(cx), int32(cy-hullH*0.28), headR, headCol)
+		}
+		// Weapon extending upward on right shoulder/arm
+		if ic.GunLen > 0 {
+			gunLen := sz * ic.GunLen
+			rl.DrawRectangle(int32(cx+hullW*0.34), int32(cy-gunLen*0.92), 3, int32(gunLen), gunCol)
+		}
+		return
+	}
 	hullW := sz * ic.HullW
 	hullH := sz * ic.HullH
 	trackW := sz * ic.TrackW

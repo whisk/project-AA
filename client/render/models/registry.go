@@ -46,6 +46,7 @@ type Icon2DSpec struct {
 	TurretR float32 // fraction of icon box (0 for unarmed/engineer)
 	GunLen  float32 // fraction of icon box (default 0.34)
 	TwinGun bool
+	Bipedal bool // renders humanoid/walker shoulders + head + weapon silhouette
 }
 
 // DefaultIcon2D returns a sensible fallback 2D silhouette descriptor.
@@ -55,10 +56,12 @@ func DefaultIcon2D() Icon2DSpec {
 
 // ModelMeshes holds the uploaded GPU meshes and kinematic mount/dimension metadata for one registered 3D asset.
 type ModelMeshes struct {
-	// Modular vehicle / turret parts
+	// Modular vehicle / turret / bipedal parts
 	HullIntact rl.Mesh
 	HullWreck  rl.Mesh
 	Track      rl.Mesh // left/right running gear (or wheeled pod)
+	LegLeft    rl.Mesh // left bipedal leg pivoted at hip (0, 0, 0)
+	LegRight   rl.Mesh // right bipedal leg pivoted at hip (0, 0, 0)
 	Turret     rl.Mesh
 	Gun        rl.Mesh // primary or left barrel
 	GunRight   rl.Mesh // optional right barrel for twin cannons
@@ -92,6 +95,11 @@ type ModelMeshes struct {
 	RecoilStroke   float64
 	StaticBuilding bool // uses ground-locked BuildingShearFactor instead of track slope fit
 	NoTracks       bool
+	Bipedal        bool    // uses procedural leg-swing walk cycle around HipOffY / ±HipOffZ
+	HipOffY        float64 // vertical hip pivot height above ground (world units)
+	HipOffZ        float64 // lateral half-stance spacing of left/right hip joints
+	StrideRad      float64 // max forward/back leg swing angle (radians) at WalkBlend == 1
+	BobAmp         float64 // vertical stride bob amplitude (world units)
 }
 
 // Unload releases all GPU VBOs owned by m, deduplicating any shared rl.Mesh slots so
@@ -117,6 +125,8 @@ func (m *ModelMeshes) Unload() {
 	unloadSlot(&m.HullIntact)
 	unloadSlot(&m.HullWreck)
 	unloadSlot(&m.Track)
+	unloadSlot(&m.LegLeft)
+	unloadSlot(&m.LegRight)
 	unloadSlot(&m.Turret)
 	unloadSlot(&m.Gun)
 	unloadSlot(&m.GunRight)

@@ -260,7 +260,7 @@ func BuildPathMazeGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 
 	spawnPassable := func(typeKey string, team int, p vec.Vec2, ang float64) uint32 {
 		uDef := gd.Units.Units[typeKey]
-		ci := terrain.ClassIndex(uDef.Class)
+		ci := terrain.UnitNavClass(uDef)
 		if cx, cy, ok := w.nav.NearestPassable(ci, p, 12); ok {
 			p = w.nav.CellCenter(cx, cy)
 		}
@@ -682,7 +682,7 @@ func BuildPathHugeGauntlet(seed int64, gd *data.GameData, factory phys.Factory) 
 
 	spawnPassable := func(typeKey string, team int, p vec.Vec2, ang float64) uint32 {
 		uDef := gd.Units.Units[typeKey]
-		ci := terrain.ClassIndex(uDef.Class)
+		ci := terrain.UnitNavClass(uDef)
 		if cx, cy, ok := w.nav.NearestPassable(ci, p, 16); ok {
 			p = w.nav.CellCenter(cx, cy)
 		}

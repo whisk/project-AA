@@ -73,7 +73,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 	if sandbox {
 		drawSection(y, "SANDBOX TOOLS", []helpRow{
 			{"1 / 2 / 3 / 4 / 5", "Light / Med / Heavy / Boulder / Artillery"},
-			{"6 / 7 / 8", "Long-Range Artillery / MLRS / Howitzer Turret"},
+			{"6 / 7 / 8", "Grunt / Rocket Bot / Sniper (bipedal robots)"},
 			{"T / X / B", "Toggle team (Blue/Red) / Detonate blast / Brake all"},
 			{"C / R", "Clear all units / Reset current scene"},
 		})

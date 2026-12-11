@@ -91,10 +91,16 @@ func TestPhase2TreesCrushingLaneOpeningAndShellRules(t *testing.T) {
 	ng := w.NavGrid()
 	sx, sy := ng.WorldToCell(vec.V2(96, 96))
 	gx, gy := ng.WorldToCell(vec.V2(160, 96))
-	if ng.SameComponent(0, sx, sy, gx, gy) {
+	ciXS := terrain.ClassIndex(data.SizeXS)
+	ciS := terrain.ClassIndex(data.SizeS)
+	ciL := terrain.ClassIndex(data.SizeL)
+	if !ng.SameComponent(ciXS, sx, sy, gx, gy) {
+		t.Fatalf("expected XS foot robots to remain connected through dense forest")
+	}
+	if ng.SameComponent(ciS, sx, sy, gx, gy) {
 		t.Fatalf("expected dense forest barrier to disconnect S-class vehicles before lane is crushed")
 	}
-	if !ng.SameComponent(2, sx, sy, gx, gy) {
+	if !ng.SameComponent(ciL, sx, sy, gx, gy) {
 		t.Fatalf("expected L-class heavy vehicle to remain connected through crushable forest")
 	}
 
@@ -136,7 +142,7 @@ func TestPhase2TreesCrushingLaneOpeningAndShellRules(t *testing.T) {
 	if !sawFalling {
 		t.Fatalf("expected crushed trees to transition into animated PartTreeFallen")
 	}
-	if !ng.SameComponent(0, sx, sy, gx, gy) {
+	if !ng.SameComponent(ciS, sx, sy, gx, gy) {
 		t.Fatalf("expected crushed lane through forest to connect S-class vehicles across the barrier")
 	}
 	if w.Terrain().CanopyOccluder[midIdx] != 0 {
@@ -191,7 +197,7 @@ func TestPhase2RuinsCollapseToRubbleAndOpenNavAndVision(t *testing.T) {
 	cx, cy := w.NavGrid().WorldToCell(ruinPos)
 	idx := cy*w.Terrain().SurfCols + cx
 	baseH := w.Terrain().HeightAt(ruinPos.X, ruinPos.Y)
-	if w.NavGrid().Passable(0, cx, cy) {
+	if w.NavGrid().Passable(terrain.ClassIndex(data.SizeS), cx, cy) {
 		t.Fatalf("expected standing ruin to block NavGrid cell")
 	}
 	if float64(w.Terrain().SolidOccluder[idx]) < baseH+5.0 {
@@ -211,7 +217,7 @@ func TestPhase2RuinsCollapseToRubbleAndOpenNavAndVision(t *testing.T) {
 	if surf := w.Terrain().SurfaceAt(ruinPos.X, ruinPos.Y); surf.Name != "rubble" {
 		t.Fatalf("expected terrain under collapsed ruin to become rubble, got %q", surf.Name)
 	}
-	if !w.NavGrid().Passable(0, cx, cy) {
+	if !w.NavGrid().Passable(terrain.ClassIndex(data.SizeS), cx, cy) {
 		t.Fatalf("expected collapsed ruin cell to become passable in NavGrid")
 	}
 	if float64(w.Terrain().SolidOccluder[idx]) > baseH+0.5 {
@@ -231,21 +237,25 @@ func TestPhase2FencesAndTankTrapsRules(t *testing.T) {
 	fencePos := vec.V2(120, 70)
 	w.SpawnStaticObstacle("fence", fencePos, math.Pi*0.5, 4.5, 0.5, 1.2)
 	fcx, fcy := w.NavGrid().WorldToCell(fencePos)
-	if w.NavGrid().Passable(0, fcx, fcy) {
+	if w.NavGrid().Passable(terrain.ClassIndex(data.SizeS), fcx, fcy) {
 		t.Fatalf("expected fence to block S-class in NavGrid")
 	}
-	if !w.NavGrid().Passable(2, fcx, fcy) {
+	if !w.NavGrid().Passable(terrain.ClassIndex(data.SizeL), fcx, fcy) {
 		t.Fatalf("expected fence to be passable/crushable for L-class in NavGrid")
 	}
 
-	// 2. Tank trap blocks ALL classes (S, M, L), yet direct-fire shells fly cleanly over it!
+	// 2. Tank trap blocks ALL vehicle classes (S, M, L), allows XS robots, yet direct-fire shells fly cleanly over it!
 	trapPos := vec.V2(120, 130)
 	w.SpawnStaticObstacle("tank_trap", trapPos, 0, 1.3, 1.3, 1.4)
 	tcx, tcy := w.NavGrid().WorldToCell(trapPos)
-	for ci := 0; ci < 3; ci++ {
+	for _, sc := range []data.SizeClass{data.SizeS, data.SizeM, data.SizeL} {
+		ci := terrain.ClassIndex(sc)
 		if w.NavGrid().Passable(ci, tcx, tcy) {
-			t.Fatalf("expected tank_trap to block size class %d in NavGrid", ci)
+			t.Fatalf("expected tank_trap to block vehicle size class %s in NavGrid", sc)
 		}
+	}
+	if !w.NavGrid().Passable(terrain.ClassIndex(data.SizeXS), tcx, tcy) {
+		t.Fatalf("expected tank_trap to remain passable for XS foot robots in NavGrid")
 	}
 
 	// Direct-fire tanks on opposite sides of the tank trap should have clear LOF and damage each other
