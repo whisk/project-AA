@@ -376,6 +376,14 @@ func (w *World) spawnMapObstacles() {
 		}
 		w.registerUnit(u)
 	}
+
+	// Spawn pre-existing destructible battle wrecks (charred tank/vehicle hulks from old engagements)
+	for _, bw := range w.ter.Meta.BattleWrecks {
+		if _, ok := w.gd.Units.Units[bw.Type]; !ok {
+			continue
+		}
+		w.SpawnUnit(bw.Type, -1, bw.Pos, bw.Angle, true)
+	}
 }
 
 // SpawnTree spawns a standing tree at pos (used by sandbox scenes & tests).

@@ -32,10 +32,10 @@ func main() {
 }
 
 func run() (exitCode int) {
-	mapFlag := flag.String("map", "phase2_main", "built-in map name (phase2_main, phase2_flagship, phase1_huge, phase1_main, phase1_tiny), 'random' (or 'random:preset[:biome[:symmetry]]'), or path to map package dir / sketch .txt")
+	mapFlag := flag.String("map", "phase2_main", "built-in map name (phase2_main, phase2_flagship, phase1_huge, phase1_main, phase1_tiny), 'random' (or 'random:preset[:biome]'), or path to map package dir / sketch .txt")
 	presetFlag := flag.String("preset", "medium", "preset for -map random: small (512x512) | medium (1024x1024) | large (1536x1536) | huge (2048x1536)")
-	biomeFlag := flag.String("biome", "temperate", "biome for -map random: temperate | desert | arctic | volcanic | zstyle | random")
-	symmetryFlag := flag.String("symmetry", "", "symmetry for -map random: rot180 | hybrid | mirror-x | mirror-y | none (default: rot180 or hybrid)")
+	biomeFlag := flag.String("biome", "abandoned_earth", "biome for -map random: abandoned_earth | temperate | desert | arctic | volcanic")
+	symmetryFlag := flag.String("symmetry", "", "deprecated (graph-balanced procedural generation is now always used)")
 	seedFlag := flag.Int64("seed", 42, "seed (used for simulation, raw sketches, and -map random; auto-randomized for -map random if omitted)")
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
@@ -526,12 +526,11 @@ func isRandomMapSpec(spec string) bool {
 	return low == "random" || strings.HasPrefix(low, "random:")
 }
 
-func generateRandomMap(spec string, seed int64, presetFlag, biomeFlag, symmetryFlag string, gd *data.GameData) (*mapfmt.MapPackage, error) {
+func generateRandomMap(spec string, seed int64, presetFlag, biomeFlag, _ string, gd *data.GameData) (*mapfmt.MapPackage, error) {
 	preset := strings.ToLower(strings.TrimSpace(presetFlag))
 	biome := strings.ToLower(strings.TrimSpace(biomeFlag))
-	sym := strings.ToLower(strings.TrimSpace(symmetryFlag))
 
-	// Allow compact spec syntax `random[:preset[:biome[:symmetry]]]` (also used by -replay).
+	// Allow compact spec syntax `random[:preset[:biome]]` (also used by -replay).
 	low := strings.ToLower(strings.TrimSpace(spec))
 	if strings.HasPrefix(low, "random:") {
 		parts := strings.Split(low[len("random:"):], ":")
@@ -541,36 +540,17 @@ func generateRandomMap(spec string, seed int64, presetFlag, biomeFlag, symmetryF
 		if len(parts) >= 2 && parts[1] != "" {
 			biome = parts[1]
 		}
-		if len(parts) >= 3 && parts[2] != "" {
-			sym = parts[2]
-		}
 	}
 	if preset == "" {
 		preset = "medium"
 	}
 	if biome == "" {
-		biome = "temperate"
-	}
-	if biome == "random" {
-		biomes := []string{"temperate", "desert", "arctic", "volcanic", "zstyle"}
-		idx := int(seed % int64(len(biomes)))
-		if idx < 0 {
-			idx += len(biomes)
-		}
-		biome = biomes[idx]
-	}
-	if sym == "" {
-		if seed&1 == 1 {
-			sym = string(mapfmt.SymmetryHybrid)
-		} else {
-			sym = string(mapfmt.SymmetryRot180)
-		}
+		biome = "abandoned_earth"
 	}
 
-	canonicalName := fmt.Sprintf("random:%s:%s:%s", preset, biome, sym)
+	canonicalName := fmt.Sprintf("random:%s:%s", preset, biome)
 	params := mapgen.DefaultGenerateParams(preset, biome, seed)
 	params.Name = canonicalName
-	params.Symmetry = mapfmt.Symmetry(sym)
 	cfg := mapgen.DefaultRefineConfig(canonicalName, seed)
 	cfg.LevelHeight = gd.Physics.HeightLevelUnits
 	cfg.WaterLevel = gd.Physics.WaterLevel
@@ -581,7 +561,7 @@ func generateRandomMap(spec string, seed int64, presetFlag, biomeFlag, symmetryF
 	if rock, ok := gd.Obstacles.Obstacles["rock"]; ok && rock.Height > 0 {
 		cfg.RockHeight = rock.Height
 	}
-	_, pkg, _, err := mapgen.GenerateMap(params, cfg)
+	pkg, _, err := mapgen.GenerateMap(params, cfg)
 	if err != nil {
 		return nil, err
 	}

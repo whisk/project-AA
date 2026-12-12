@@ -281,6 +281,7 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 	w.spawnMapObstacles()
 	w.spawnMapStructures()
 	w.initNavigation()
+	w.refreshDynamicNavCosts()
 	// Refine default factory rally points now that NavGrid is initialized
 	for _, id := range w.order {
 		u := w.units[id]

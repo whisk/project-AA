@@ -223,6 +223,27 @@
       "highTint": [174, 186, 124],
       "cliffEdge": [36, 34, 30],
       "waterDeep": [22, 68, 116]
+    },
+    "abandoned_earth": {
+      "baseSurface": "ground",
+      "colors": {
+        "ground": [98, 134, 72],
+        "road": [92, 95, 100],
+        "dirt_road": [150, 128, 94],
+        "mud": [90, 74, 54],
+        "marsh": [66, 94, 62],
+        "sand": [200, 182, 134],
+        "snow": [226, 234, 240],
+        "rock": [114, 116, 112],
+        "rubble": [128, 118, 108],
+        "concrete": [154, 152, 144],
+        "scorched": [58, 52, 46],
+        "water": [40, 96, 142],
+        "lava": [235, 84, 24]
+      },
+      "highTint": [162, 174, 134],
+      "cliffEdge": [38, 36, 34],
+      "waterDeep": [22, 60, 98]
     }
   }
 }

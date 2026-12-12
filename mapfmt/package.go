@@ -124,6 +124,7 @@ type MapMeta struct {
 	HQs               []HQSpec            `json:"hqs"`
 	Factories         []FactorySpec       `json:"factories"`
 	AbandonedVehicles []VehicleSpec       `json:"abandonedVehicles,omitempty"`
+	BattleWrecks      []VehicleSpec       `json:"battleWrecks,omitempty"`
 	Spots             map[string]vec.Vec2 `json:"spots,omitempty"`
 	Rules             *MapRules           `json:"rules,omitempty"`
 }

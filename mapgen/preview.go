@@ -164,6 +164,8 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 	for _, obs := range pkg.Meta.Obstacles {
 		var col color.RGBA
 		switch obs.Type {
+		case "building":
+			col = color.RGBA{R: 172, G: 146, B: 122, A: 255}
 		case "ruin":
 			col = color.RGBA{R: 148, G: 108, B: 88, A: 255}
 		case "wall":
@@ -180,6 +182,12 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 		drawFilledPoly(img, obs.Polygon, col)
 	}
 
+	// Draw burned-out battle wrecks (charred orange-brown hulls)
+	for _, bw := range pkg.Meta.BattleWrecks {
+		drawRect(img, bw.Pos.X, bw.Pos.Y, 3.0, color.RGBA{56, 36, 28, 255})
+		drawRect(img, bw.Pos.X, bw.Pos.Y, 1.8, color.RGBA{148, 78, 42, 255})
+	}
+
 	// Draw forest trees (shadowed dark-green canopy discs)
 	treeShadowCol := color.RGBA{R: 18, G: 46, B: 22, A: 255}
 	treeCanopyCol := color.RGBA{R: 34, G: 98, B: 42, A: 255}
@@ -187,6 +195,14 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 		rad := vec.Clamp(tr.TrunkRadius*4.2, 2.0, 3.8)
 		drawDisc(img, tr.Pos.X+1.2, tr.Pos.Y+1.2, rad, treeShadowCol)
 		drawDisc(img, tr.Pos.X, tr.Pos.Y, rad, treeCanopyCol)
+	}
+
+	// Draw artifact POI spots (purple diamonds)
+	for name, pt := range pkg.Meta.Spots {
+		if len(name) >= 8 && name[:8] == "artifact" {
+			drawDiamond(img, pt.X, pt.Y, 4.4, color.RGBA{42, 18, 58, 255})
+			drawDiamond(img, pt.X, pt.Y, 3.0, color.RGBA{196, 112, 255, 255})
+		}
 	}
 
 	// Draw abandoned vehicles (bright cyan diamonds with dark border)

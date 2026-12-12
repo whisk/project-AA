@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
@@ -56,9 +57,9 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  mapgen generate -preset small|medium|large|huge [-biome temperate] [-symmetry rot180|hybrid|mirror-x|mirror-y|none] [-center 0.30] [-seed 42] [-out-sketch s.txt] [-out data/files/maps/name/]
+  mapgen generate -preset small|medium|large|huge [-biome abandoned_earth] [-zones N] [-water 0.25] [-water-style auto|rivers|lakes|mixed] [-mountains 0.35] [-mountain-height 0.45] [-scale 0.50] [-trees 0.35] [-cities 0.45] [-roads 0.55] [-humidity 0.50] [-wrecks 0.45] [-richness 0.50] [-seed 42] -out data/files/maps/name/
   mapgen refine   sketch.txt [-seed 7] [-name map] -out data/files/maps/name/
-  mapgen import   height.png --to sketch|base [-cell 16] [-water 0.12] [-biome temperate] [-source ...] [-license ...] -out ...
+  mapgen import   height.png --to sketch|base [-cell 16] [-water 0.12] [-biome abandoned_earth] [-source ...] [-license ...] -out ...
   mapgen coarsen  data/files/maps/name/ [-cell 0] -out sketch.txt
   mapgen preview  mapdir/|sketch.txt [-seed 7] -out preview.png
 `)
@@ -108,80 +109,84 @@ func extractPositional(args []string, valueFlags map[string]bool) (string, []str
 func runGenerate(args []string) error {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
 	preset := fs.String("preset", "medium", "preset: small, medium, large, huge")
-	biome := fs.String("biome", "temperate", "biome: temperate, desert, arctic, volcanic, zstyle")
-	sym := fs.String("symmetry", "rot180", "symmetry: rot180, hybrid, mirror-x, mirror-y, none")
-	centerFrac := fs.Float64("center", 0, "for -symmetry hybrid: central asymmetric prize size 0.10..0.50 (0 = random)")
-	centerZones := fs.Int("center-zones", 0, "for -symmetry hybrid: distinct central asymmetric zone count (0 = random 1..50%)")
+	biome := fs.String("biome", "abandoned_earth", "biome: abandoned_earth (default), temperate, desert, arctic, volcanic")
 	seed := fs.Int64("seed", 42, "deterministic RNG seed")
 	name := fs.String("name", "", "map name (defaults to output directory name)")
-	terraces := fs.Int("terraces", 0, "height terrace count (0 = preset default)")
-	sectors := fs.Int("sectors", 0, "total sector count incl. 2 homes (0 = preset default)")
-	factories := fs.Int("factories", 0, "total factory count (0 = preset default)")
-	vehicles := fs.Int("vehicles", 0, "total abandoned vehicle count (0 = preset default)")
-	outSketch := fs.String("out-sketch", "", "optional path to write the generated coarse sketch")
-	outDir := fs.String("out", "", "optional output map package directory")
+	width := fs.Int("width", 0, "optional width override in world units (256..2048)")
+	height := fs.Int("height", 0, "optional height override in world units (256..2048)")
+	zones := fs.Int("zones", 0, "total zone count 3..25 incl. 2 flagless HQ homes (0 = preset default)")
+	water := fs.Float64("water", 0.25, "water coverage 0..1 (0 = dry land)")
+	waterStyle := fs.String("water-style", "auto", "water style: auto, rivers, lakes, mixed")
+	mountains := fs.Float64("mountains", 0.35, "mountain/hill coverage 0..1")
+	mtnHeight := fs.Float64("mountain-height", 0.45, "mountain vertical height & steepness 0..1 (>=0.55 yields impassable peaks)")
+	scale := fs.Float64("scale", 0.50, "feature patch scale 0..1 (0 = scattered, 1 = broad contiguous)")
+	trees := fs.Float64("trees", 0.35, "tree & overgrowth amount 0..1")
+	cities := fs.Float64("cities", 0.55, "ruined city & building compound amount 0..1")
+	roads := fs.Float64("roads", 0.55, "road network density & quality 0..1")
+	humidity := fs.Float64("humidity", 0.50, "humidity 0..1 (0 = sand, 0.5 = green grass, 1 = marshes)")
+	wrecks := fs.Float64("wrecks", 0.60, "historical battle scar & wreck amount 0..1")
+	richness := fs.Float64("richness", 0.50, "economy richness 0..1 (scales factories, claimable vehicles & artifact slots)")
+	factories := fs.Int("factories", 0, "explicit neutral factory count override (0 = auto)")
+	vehicles := fs.Int("vehicles", -1, "explicit capturable vehicle count override (-1 = auto)")
+	artifacts := fs.Int("artifacts", -1, "explicit artifact POI spot count override (-1 = auto)")
+	candidates := fs.Int("candidates", 0, "parallel candidate budget (0 = auto tournament, 1 = single fast)")
+	outDir := fs.String("out", "", "output map package directory")
+	outPreview := fs.String("preview", "", "optional path to also render a diagnostic PNG preview")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *outSketch == "" && *outDir == "" {
-		return fmt.Errorf("must specify at least one of -out or -out-sketch")
+	if *outDir == "" {
+		return fmt.Errorf("must specify -out directory")
 	}
 
 	mapName := *name
-	if mapName == "" && *outDir != "" {
+	if mapName == "" {
 		mapName = filepath.Base(filepath.Clean(*outDir))
 	}
 	params := mapgen.DefaultGenerateParams(*preset, *biome, *seed)
 	params.Name = mapName
-	params.Symmetry = mapfmt.Symmetry(*sym)
-	params.CenterFraction = *centerFrac
-	params.CenterZones = *centerZones
-	if *terraces > 0 {
-		params.Terraces = *terraces
-	}
-	if *sectors > 0 {
-		params.SectorCount = *sectors
-	}
-	if *factories > 0 {
-		params.FactoryCount = *factories
-	}
-	if *vehicles > 0 {
-		params.VehicleCount = *vehicles
-	}
-
-	if *outDir == "" {
-		sk, err := mapgen.GenerateSketch(params)
-		if err != nil {
-			return err
-		}
-		if err := writeSketchFile(*outSketch, sk); err != nil {
-			return err
-		}
-		fmt.Printf("generated sketch %s (%dx%d, cell=%d, biome=%s, symmetry=%s, %d markers)\n",
-			*outSketch, sk.Width, sk.Height, sk.CellSize, sk.Biome, sk.Symmetry, len(sk.Markers))
-		return nil
-	}
+	params.Width = *width
+	params.Height = *height
+	params.ZoneCount = *zones
+	params.WaterAmount = *water
+	params.WaterStyle = *waterStyle
+	params.MountainAmount = *mountains
+	params.MountainHeight = *mtnHeight
+	params.FeatureScale = *scale
+	params.TreeAmount = *trees
+	params.CityAmount = *cities
+	params.RoadAmount = *roads
+	params.Humidity = *humidity
+	params.WreckAmount = *wrecks
+	params.EconomyRichness = *richness
+	params.FactoryCount = *factories
+	params.CapturableVehicles = *vehicles
+	params.ArtifactCount = *artifacts
+	params.CandidateBudget = *candidates
 
 	cfg, err := loadBaseConfig(mapName, *seed)
 	if err != nil {
 		return err
 	}
-	sk, pkg, issues, err := mapgen.GenerateMap(params, cfg)
+	t0 := time.Now()
+	pkg, issues, err := mapgen.GenerateMap(params, cfg)
 	if err != nil {
 		return err
 	}
-	if *outSketch != "" {
-		if err := writeSketchFile(*outSketch, sk); err != nil {
-			return err
-		}
-	}
+	elapsed := time.Since(t0)
 	if err := mapfmt.WritePackage(*outDir, pkg); err != nil {
 		return err
 	}
-	fmt.Printf("generated %s (%dx%d, %d sectors, %d factories, %d obstacles, %d trees, %d vehicles, hash=%s)\n",
-		*outDir, pkg.Meta.Width, pkg.Meta.Height, len(pkg.Meta.Sectors), len(pkg.Meta.Factories),
-		len(pkg.Meta.Obstacles), len(pkg.Meta.Trees), len(pkg.Meta.AbandonedVehicles), pkg.HeightmapHash()[:12])
+	if *outPreview != "" {
+		if err := mapgen.SavePreviewPNG(*outPreview, pkg, issues, cfg); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("generated %s in %s (%dx%d, biome=%s, %d zones, %d factories, %d obstacles, %d trees, %d vehicles, %d wrecks, hash=%s)\n",
+		*outDir, elapsed.Round(time.Millisecond), pkg.Meta.Width, pkg.Meta.Height, pkg.Meta.Biome,
+		len(pkg.Meta.Sectors), len(pkg.Meta.Factories), len(pkg.Meta.Obstacles), len(pkg.Meta.Trees),
+		len(pkg.Meta.AbandonedVehicles), len(pkg.Meta.BattleWrecks), pkg.HeightmapHash()[:12])
 	for _, iss := range issues {
 		fmt.Println(" ", iss)
 	}
