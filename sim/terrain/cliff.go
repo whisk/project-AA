@@ -27,10 +27,41 @@ func (t *Terrain) traceCliffsAt(thresh float64) []CliffSegment {
 	gh := (h-1)/step + 1
 	field := make([]float64, gw*gh)
 	for gy := 0; gy < gh; gy++ {
-		wy := math.Min(float64(gy*step), float64(h-1))
+		py := gy * step
+		if py >= h {
+			py = h - 1
+		}
 		for gx := 0; gx < gw; gx++ {
-			wx := math.Min(float64(gx*step), float64(w-1))
-			field[gy*gw+gx] = t.SlopeAt(wx, wy) - thresh
+			px := gx * step
+			if px >= w {
+				px = w - 1
+			}
+			// Take max over local vertex + sub-pixel edge/quad steps so sharp 1-pixel ledges
+			// aren't smoothed below thresh by integer central-difference sampling.
+			sl := t.SlopeAt(float64(px), float64(py))
+			for dy := 0; dy < step && py+dy < h; dy++ {
+				wy := py + dy
+				for dx := 0; dx < step && px+dx < w; dx++ {
+					wx := px + dx
+					if wx+1 < w && wy+1 < h {
+						if qs := t.SlopeAt(float64(wx)+0.5, float64(wy)+0.5); qs > sl {
+							sl = qs
+						}
+					}
+					h0 := float64(t.Heights[wy*w+wx])
+					if wx+1 < w {
+						if dh := math.Abs(float64(t.Heights[wy*w+(wx+1)]) - h0); dh > sl {
+							sl = dh
+						}
+					}
+					if wy+1 < h {
+						if dh := math.Abs(float64(t.Heights[(wy+1)*w+wx]) - h0); dh > sl {
+							sl = dh
+						}
+					}
+				}
+			}
+			field[gy*gw+gx] = sl - thresh
 		}
 	}
 

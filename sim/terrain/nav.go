@@ -254,7 +254,9 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 
 	// 1. Precompute static terrain blockers (cliffs with conservative safety margin, lava),
 	// per-cell max slope, and water depth per 2-unit cell.
+	hardMaxSlope := gd.Physics.MaxSlope * 1.05
 	navMaxSlope := gd.Physics.MaxSlope * 0.92
+	footHardMaxSlope := gd.Physics.EffectiveRobotMaxSlope() * 1.05
 	footNavMaxSlope := gd.Physics.EffectiveRobotMaxSlope() * 0.92
 	wl := ter.WaterLevel
 	for cy := 0; cy < rows; cy++ {
@@ -270,6 +272,7 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 			}
 
 			maxSl := 0.0
+			maxInnerSubSl := 0.0
 			maxDep := 0.0
 			for dy := 0; dy < NavCellSize; dy++ {
 				wy := clampInt(py0+dy, 0, ter.Height-1)
@@ -278,19 +281,106 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 					if sl := ter.SlopeAt(float64(wx), float64(wy)); sl > maxSl {
 						maxSl = sl
 					}
-					if dep := wl - float64(ter.Heights[wy*ter.Width+wx]); dep > maxDep {
+					h0 := float64(ter.Heights[wy*ter.Width+wx])
+					// Check strictly interior pixel steps inside this 2x2 nav cell (never peeking across into neighbor cells).
+					if dx+1 < NavCellSize && wx+1 < ter.Width {
+						if dh := math.Abs(float64(ter.Heights[wy*ter.Width+(wx+1)]) - h0); dh > maxInnerSubSl {
+							maxInnerSubSl = dh
+						}
+					}
+					if dy+1 < NavCellSize && wy+1 < ter.Height {
+						if dh := math.Abs(float64(ter.Heights[(wy+1)*ter.Width+wx]) - h0); dh > maxInnerSubSl {
+							maxInnerSubSl = dh
+						}
+					}
+					if dx+1 < NavCellSize && dy+1 < NavCellSize && wx+1 < ter.Width && wy+1 < ter.Height {
+						if sl := ter.SlopeAt(float64(wx)+0.5, float64(wy)+0.5); sl > maxInnerSubSl {
+							maxInnerSubSl = sl
+						}
+					}
+					if dep := wl - h0; dep > maxDep {
 						maxDep = dep
 					}
 				}
 			}
-			ng.CellSlope[idx] = float32(maxSl)
-			if maxSl > navMaxSlope {
+			cellSl := maxSl
+			if maxInnerSubSl > hardMaxSlope && maxInnerSubSl > cellSl {
+				cellSl = maxInnerSubSl
+			}
+			ng.CellSlope[idx] = float32(cellSl)
+			if maxSl > navMaxSlope || maxInnerSubSl > hardMaxSlope {
 				ng.BaseBlocked[idx] = true
 			}
-			if maxSl > footNavMaxSlope {
+			if maxSl > footNavMaxSlope || maxInnerSubSl > footHardMaxSlope {
 				ng.FootBaseBlocked[idx] = true
 			}
 			ng.WaterDepth[idx] = float32(maxDep)
+		}
+	}
+	// Pass 1b: Catch sharp 1-pixel ledges that straddle a 2-unit cell boundary (e.g. x=511->512)
+	// where integer central-difference SlopeAt halved the step below navMaxSlope on BOTH sides.
+	// Only fires when BOTH adjacent cells are currently unblocked, so normal cliff walls are never inflated.
+	for cy := 0; cy < rows; cy++ {
+		py0 := cy * NavCellSize
+		for cx := 0; cx < cols; cx++ {
+			px0 := cx * NavCellSize
+			idx := cy*cols + cx
+			if cx+1 < cols {
+				nIdx := idx + 1
+				wx := px0 + NavCellSize - 1
+				if wx+1 < ter.Width {
+					edgeSl := 0.0
+					for dy := 0; dy < NavCellSize; dy++ {
+						wy := clampInt(py0+dy, 0, ter.Height-1)
+						dh := math.Abs(float64(ter.Heights[wy*ter.Width+(wx+1)]) - float64(ter.Heights[wy*ter.Width+wx]))
+						if dh > edgeSl {
+							edgeSl = dh
+						}
+						if wy+1 < ter.Height {
+							if qs := ter.SlopeAt(float64(wx)+0.5, float64(wy)+0.5); qs > edgeSl {
+								edgeSl = qs
+							}
+						}
+					}
+					if edgeSl > hardMaxSlope && !ng.BaseBlocked[idx] && !ng.BaseBlocked[nIdx] {
+						ng.BaseBlocked[idx] = true
+						if float32(edgeSl) > ng.CellSlope[idx] {
+							ng.CellSlope[idx] = float32(edgeSl)
+						}
+					}
+					if edgeSl > footHardMaxSlope && !ng.FootBaseBlocked[idx] && !ng.FootBaseBlocked[nIdx] {
+						ng.FootBaseBlocked[idx] = true
+					}
+				}
+			}
+			if cy+1 < rows {
+				nIdx := idx + cols
+				wy := py0 + NavCellSize - 1
+				if wy+1 < ter.Height {
+					edgeSl := 0.0
+					for dx := 0; dx < NavCellSize; dx++ {
+						wx := clampInt(px0+dx, 0, ter.Width-1)
+						dh := math.Abs(float64(ter.Heights[(wy+1)*ter.Width+wx]) - float64(ter.Heights[wy*ter.Width+wx]))
+						if dh > edgeSl {
+							edgeSl = dh
+						}
+						if wx+1 < ter.Width {
+							if qs := ter.SlopeAt(float64(wx)+0.5, float64(wy)+0.5); qs > edgeSl {
+								edgeSl = qs
+							}
+						}
+					}
+					if edgeSl > hardMaxSlope && !ng.BaseBlocked[idx] && !ng.BaseBlocked[nIdx] {
+						ng.BaseBlocked[idx] = true
+						if float32(edgeSl) > ng.CellSlope[idx] {
+							ng.CellSlope[idx] = float32(edgeSl)
+						}
+					}
+					if edgeSl > footHardMaxSlope && !ng.FootBaseBlocked[idx] && !ng.FootBaseBlocked[nIdx] {
+						ng.FootBaseBlocked[idx] = true
+					}
+				}
+			}
 		}
 	}
 	// Precompute exact Euclidean distance from every cell to the nearest cliff/lava cell

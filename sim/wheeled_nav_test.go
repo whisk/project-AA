@@ -192,3 +192,72 @@ func TestWheeledMissileLauncherDoesNotCrushTrees(t *testing.T) {
 		t.Fatalf("wheeled missile_launcher crushed %d trees (expected 0)", initialTrees-aliveTrees)
 	}
 }
+
+func TestArtilleryDetoursAroundOnePixelCliffLedge(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	// Reproduce a 1-pixel 0.95u vertical step on sand along x=63->64 for y<84, with an open smooth
+	// corridor at y>=88. Previously NavGrid missed the 1-pixel ledge and long_range_artillery bounced
+	// against x=63.1 forever without triggering stuck detection.
+	const W, H = 128, 128
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "artillery_one_pixel_ledge",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: 2.0,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, sw*sh),
+	}
+	sandID, _ := gd.Surfaces.SurfaceID("sand")
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			if y < 84 {
+				if x <= 63 {
+					pkg.Heights[y*W+x] = 9.52
+				} else {
+					pkg.Heights[y*W+x] = 10.47
+				}
+			} else {
+				// Smooth gentle ramp transition from 9.52 to 10.47 across x=56..72
+				tRamp := vec.Smoothstep(56.0, 72.0, float64(x))
+				pkg.Heights[y*W+x] = float32(vec.Lerp(9.52, 10.47, tRamp))
+			}
+		}
+	}
+	for i := range pkg.Surfaces {
+		pkg.Surfaces[i] = sandID
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := NewWorld(ter, gd, WorldConfig{Seed: 13, PhysFactory: box2d.New})
+	defer w.Destroy()
+
+	artID := w.SpawnUnit("long_range_artillery", 0, vec.V2(36, 40), 0, false)
+	dest := vec.V2(96, 40)
+	w.Enqueue(Command{
+		Kind:    CmdMove,
+		Player:  0,
+		UnitIDs: []uint32{artID},
+		Target:  dest,
+	})
+
+	for tick := 0; tick < 1500; tick++ {
+		w.Step()
+	}
+
+	u := w.units[artID]
+	if u == nil || u.HP <= 0 {
+		t.Fatalf("long_range_artillery did not survive")
+	}
+	if u.Pos.Dist(dest) > 10.0 {
+		t.Fatalf("long_range_artillery stuck before reaching east side: pos=(%.1f,%.1f) goal=(%.1f,%.1f)",
+			u.Pos.X, u.Pos.Y, dest.X, dest.Y)
+	}
+}

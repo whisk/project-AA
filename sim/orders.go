@@ -50,7 +50,7 @@ func (w *World) collectStaticObstacleFootprints() []terrain.ObstacleFootprint {
 	var out []terrain.ObstacleFootprint
 	for _, id := range w.order {
 		u := w.units[id]
-		if !u.Static || (!u.Kind.IsObstacle() && u.Kind != EntityStructure) {
+		if !u.Static || (!u.Kind.IsObstacle() && u.Kind != EntityStructure) || u.PartKind == PartBush {
 			continue
 		}
 		mask := terrain.AllClassMask
@@ -82,6 +82,12 @@ func (w *World) collectLiveOccluders() ([]terrain.SolidOccluderSpec, []terrain.C
 				Pos:          u.Pos,
 				CanopyRadius: math.Max(2.2, u.Radius*3.2),
 				CanopyHeight: math.Max(6.0, u.Height),
+			})
+		} else if u.PartKind == PartBush {
+			canopies = append(canopies, terrain.CanopyOccluderSpec{
+				Pos:          u.Pos,
+				CanopyRadius: math.Max(1.9, u.Radius*1.35),
+				CanopyHeight: math.Max(2.0, u.Height),
 			})
 		} else if u.PartKind.BlocksSolidVision() {
 			solids = append(solids, terrain.SolidOccluderSpec{
@@ -557,6 +563,7 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 			u.idleDriveActive = false
 			u.repathCooldown = 0
 			u.progressPos = u.Pos
+			u.progressBestDist = 0
 			u.lastPathTick = w.tick
 			w.pathfinder.Cancel(u.ID)
 		}
@@ -592,6 +599,7 @@ func (w *World) startUnitOrder(u *Unit, ord Order, dest vec.Vec2, inFormation bo
 	u.idleDriveActive = false
 	u.repathCooldown = 0
 	u.progressPos = u.Pos
+	u.progressBestDist = 0
 	u.lastPathTick = w.tick
 	u.pathGoal = dest
 	u.hasPathGoal = true

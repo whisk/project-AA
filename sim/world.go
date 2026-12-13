@@ -131,6 +131,8 @@ type Unit struct {
 	unwedgeBypass      vec.Vec2
 	hasUnwedgeBypass   bool
 	progressPos        vec.Vec2
+	progressWP         vec.Vec2
+	progressBestDist   float64
 	lastPathTick       int64
 	rockPushTicks      int
 	rockPushedThisTick bool

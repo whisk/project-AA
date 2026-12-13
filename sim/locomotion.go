@@ -203,6 +203,7 @@ func (w *World) driveToGoal(u *Unit, goal vec.Vec2, opts driveOptions) bool {
 			w.phys.SetDrive(u.BodyID, -uDef.Speed*0.72, u.unwedgeHeading)
 			if u.unwedgeTicks == 0 {
 				u.progressPos = u.Pos
+				u.progressBestDist = 0
 				if u.hasUnwedgeBypass {
 					bp := u.unwedgeBypass
 					u.hasUnwedgeBypass = false
@@ -323,9 +324,18 @@ func (w *World) driveToGoal(u *Unit, goal vec.Vec2, opts driveOptions) bool {
 	if u.Airborne {
 		u.stuckTicks = 0
 		u.progressPos = u.Pos
+		u.progressWP = wp
+		u.progressBestDist = dist
 	} else {
-		if u.Pos.Dist(u.progressPos) >= 1.0 {
+		if u.progressWP.DistSq(wp) > 4.0 || u.progressBestDist <= 0 {
+			u.progressWP = wp
+			u.progressBestDist = dist
+		}
+		// Require genuine closing progress toward wp (or a full >=3.2u obstacle bypass) so
+		// back-and-forth bouncing against a slope/rock/ally cannot reset stuckTicks forever.
+		if dist <= u.progressBestDist-0.85 || u.Pos.Dist(u.progressPos) >= 3.2 {
 			u.progressPos = u.Pos
+			u.progressBestDist = dist
 			u.stuckTicks = 0
 			u.consecutiveStucks = 0
 		} else {

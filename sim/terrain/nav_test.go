@@ -299,6 +299,52 @@ func TestNavGridWheeledAndAllUnitMobilityProfiles(t *testing.T) {
 	}
 }
 
+func TestNavGridCatchesOnePixelCliffStep(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	// Reproduce a sharp 1-pixel vertical step (9.52 -> 10.47, dh=0.95 > MaxSlope 0.65)
+	// where integer central-difference SlopeAt averages to ~0.50 while bilinear SlopeAt(31.5, y) is 0.95.
+	const W, H = 64, 64
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "one_pixel_step",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: 2.0,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, sw*sh),
+	}
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			if x <= 31 {
+				pkg.Heights[y*W+x] = 9.52
+			} else {
+				pkg.Heights[y*W+x] = 10.47
+			}
+		}
+	}
+
+	ter := terrain.New(pkg, gd)
+	ng := terrain.NewNavGrid(ter, nil)
+
+	if len(ter.CliffSegments) == 0 {
+		t.Fatalf("expected traceCliffsAt to detect 1-pixel 0.95u vertical ledge")
+	}
+	cx, cy := ng.WorldToCell(vec.V2(31.0, 32.0))
+	idx := cy*ng.Cols + cx
+	if !ng.BaseBlocked[idx] {
+		t.Fatalf("expected NavGrid.BaseBlocked to flag 1-pixel 0.95u vertical ledge (CellSlope=%.2f)", ng.CellSlope[idx])
+	}
+	if ng.SameComponent(terrain.NavL, 8, 16, 24, 16) {
+		t.Fatalf("expected NavL to be split across full-height 1-pixel 0.95u cliff step")
+	}
+}
+
 func absF(v float64) float64 {
 	if v < 0 {
 		return -v
