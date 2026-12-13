@@ -83,7 +83,7 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 
 	// Rasterize obstacle footprints via bounding boxes instead of scanning all obstacles per cell.
 	for _, obs := range pkg.Meta.Obstacles {
-		if len(obs.Polygon) < 3 {
+		if obs.Type == "bush" || len(obs.Polygon) < 3 {
 			continue
 		}
 		minX, maxX := obs.Polygon[0].X, obs.Polygon[0].X
@@ -163,21 +163,31 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 
 	// Check reachability from HQ 0 to HQ 1 and all flags/factories for each size class.
 	if len(pkg.Meta.HQs) >= 1 {
-		hq0 := pkg.Meta.HQs[0]
+		hq0Idx := 0
+		for i, hq := range pkg.Meta.HQs {
+			if hq.Player == 0 {
+				hq0Idx = i
+				break
+			}
+		}
+		hq0 := pkg.Meta.HQs[hq0Idx]
 		startX := clampInt(int(hq0.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 		startY := clampInt(int(hq0.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
 
 		for _, cls := range validateClasses {
 			distMap := bfsDistance(clearance, sw, sh, startX, startY, cls.Radius)
 
-			for _, hq := range pkg.Meta.HQs[1:] {
+			for i, hq := range pkg.Meta.HQs {
+				if i == hq0Idx {
+					continue
+				}
 				gx := clampInt(int(hq.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 				gy := clampInt(int(hq.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
 				if distMap[gy*sw+gx] < 0 {
 					issues = append(issues, ValidationIssue{
 						Severity:   "error",
 						SketchCell: hq.SketchCell,
-						Message:    fmt.Sprintf("HQ %d is unreachable from HQ 0 for class %s", hq.Player, cls.Name),
+						Message:    fmt.Sprintf("HQ %d is unreachable from HQ %d for class %s", hq.Player, hq0.Player, cls.Name),
 					})
 				}
 			}
@@ -192,7 +202,7 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 					issues = append(issues, ValidationIssue{
 						Severity:   "error",
 						SketchCell: sec.SketchCell,
-						Message:    fmt.Sprintf("%s flag is unreachable from HQ 0 for class %s", sec.Name, cls.Name),
+						Message:    fmt.Sprintf("%s flag is unreachable from HQ %d for class %s", sec.Name, hq0.Player, cls.Name),
 					})
 				}
 			}
@@ -204,14 +214,24 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 					issues = append(issues, ValidationIssue{
 						Severity:   "error",
 						SketchCell: fac.SketchCell,
-						Message:    fmt.Sprintf("Factory %d is unreachable from HQ 0 for class %s", fac.ID, cls.Name),
+						Message:    fmt.Sprintf("Factory %d is unreachable from HQ %d for class %s", fac.ID, hq0.Player, cls.Name),
 					})
 				}
 			}
 
 			// Symmetry fairness check: verify symmetric HQ-to-center / HQ0->HQ1 == HQ1->HQ0 distances.
 			if exp != nil && exp.Symmetry != mapfmt.SymmetryNone && len(pkg.Meta.HQs) >= 2 {
-				hq1 := pkg.Meta.HQs[1]
+				hq1Idx := 1
+				if hq0Idx == 1 {
+					hq1Idx = 0
+				}
+				for i, hq := range pkg.Meta.HQs {
+					if i != hq0Idx && hq.Player == 1 {
+						hq1Idx = i
+						break
+					}
+				}
+				hq1 := pkg.Meta.HQs[hq1Idx]
 				x1 := clampInt(int(hq1.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 				y1 := clampInt(int(hq1.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
 				d01 := distMap[y1*sw+x1]

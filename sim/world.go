@@ -37,8 +37,9 @@ type Unit struct {
 	Kind            EntityKind
 	TypeKey         string
 	Team            int // 0 = blue, 1 = red, -1 = neutral/wreck
-	Wreck             bool
-	Static            bool
+	Wreck           bool
+	Rusty           bool // ancient weathered pre-placed map wreck (deep rust palette vs fresh dark scorch)
+	Static          bool
 	Indestructible    bool
 	UnderConstruction bool
 	SectorID          int // associated sector ID for HQ / sector factory (-1 otherwise)
@@ -412,6 +413,7 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			TypeKey:           u.TypeKey,
 			Team:              u.Team,
 			Wreck:             u.Wreck,
+			Rusty:             u.Rusty,
 			PartKind:          u.PartKind,
 			Parts:             u.Parts,
 			BreakTier:         u.BreakTier,
@@ -741,6 +743,21 @@ func (w *World) Explode(pos vec.Vec2, radius, maxImpulse, upwardRatio, maxDamage
 				u.blastKickTick = w.tick
 				w.kickBlastSuspension(u, strength)
 			}
+		}
+	}
+	// Also apply blast damage to non-rigid static foliage (PartBush has BodyID == 0 so vehicles drive through smoothly).
+	for _, id := range w.order {
+		u := w.units[id]
+		if u == nil || u.PartKind != PartBush || u.HP <= 0 || u.Indestructible {
+			continue
+		}
+		d := u.Pos.Dist(pos)
+		if d <= radius+u.Radius {
+			falloff := vec.Clamp(1.0-d/math.Max(1, radius+u.Radius), 0.15, 1.0)
+			u.HP -= maxDamage * falloff
+			u.lastBlastPos = pos
+			u.hasBlastPos = true
+			u.lastBreakCause = BreakExternalBlast
 		}
 	}
 }

@@ -52,6 +52,31 @@ func NewCamera(mapW, mapH int, pitchDeg float64) *Camera {
 	}
 }
 
+// DefaultHQCameraPos returns the initial camera focus for the given player's HQ,
+// nudged slightly inward toward the map center. It matches by HQ.Player rather than
+// assuming slice index 0 belongs to player 0, falling back to HQs[0] only if needed.
+func DefaultHQCameraPos(ter *terrain.Terrain, player int) (vec.Vec2, bool) {
+	if ter == nil || len(ter.Meta.HQs) == 0 {
+		return vec.Vec2{}, false
+	}
+	hqPos := ter.Meta.HQs[0].Pos
+	for _, hq := range ter.Meta.HQs {
+		if hq.Player == player {
+			hqPos = hq.Pos
+			break
+		}
+	}
+	inwardX := float64(ter.Width)*0.5 - hqPos.X
+	inwardY := float64(ter.Height)*0.5 - hqPos.Y
+	if d := math.Hypot(inwardX, inwardY); d > 1.0 {
+		inwardX = inwardX / d * 14.0
+		inwardY = inwardY / d * 14.0
+	} else {
+		inwardX, inwardY = 14.0, 0
+	}
+	return vec.V2(hqPos.X+inwardX, hqPos.Y+inwardY), true
+}
+
 // Clamp keeps camera target inside map bounds, zoom in [MinZoom, MaxZoom], and pitch in [60, 80].
 func (c *Camera) Clamp() {
 	c.OrthoHeight = vec.Clamp(c.OrthoHeight, c.MinZoom, c.MaxZoom)

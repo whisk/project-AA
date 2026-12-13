@@ -152,6 +152,7 @@ type UnitSnapshot struct {
 	TypeKey         string
 	Team            int // 0 = player 0 (blue), 1 = player 1 (red), -1 = neutral/wreck
 	Wreck           bool
+	Rusty           bool // ancient pre-placed weathered wreck
 	PartKind        PartKind
 	Parts           PartMask // attached sub-parts (Hull, TrackLeft, TrackRight, Turret, Gun)
 	BreakTier       uint8    // 0 = intact vehicle/outcrop, 1 = major wreck/boulder, 2 = medium chunk, 3 = small fading scrap
@@ -510,6 +511,11 @@ func (v *StaticView) Units() []UnitSnapshot {
 		case "ruin":
 			kind = PartRuin
 			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
+		case "foundation":
+			kind = PartFoundation
+			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
+		case "bush":
+			kind = PartBush
 		case "wall":
 			kind = PartWall
 			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
@@ -518,8 +524,27 @@ func (v *StaticView) Units() []UnitSnapshot {
 			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
 		case "tank_trap":
 			kind = PartTankTrap
+		case "fuel_tank":
+			kind = PartFuelTank
+		case "radio_mast":
+			kind = PartRadioMast
+		case "cargo_prop":
+			kind = PartCargoProp
+			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
 		default:
 			continue
+		}
+		variant := uint8(obs.ID % 6)
+		if obs.Type == "cargo_prop" {
+			variant = uint8(obs.Variant % 4)
+		} else if obs.Type == "fuel_tank" || obs.Type == "radio_mast" {
+			variant = uint8(obs.Variant % 2)
+		} else if obs.Variant > 0 {
+			variant = uint8(obs.Variant)
+		} else if kind == PartBuilding || kind == PartRuin || kind == PartFoundation {
+			variant = uint8(obs.ID % 9)
+		} else if kind == PartBush {
+			variant = uint8(obs.ID % 4)
 		}
 		out = append(out, UnitSnapshot{
 			ID:                  nextID + uint32(obs.ID),
@@ -528,7 +553,7 @@ func (v *StaticView) Units() []UnitSnapshot {
 			Team:                -1,
 			Wreck:               true,
 			PartKind:            kind,
-			ShapeVariant:        uint8(obs.ID % 3),
+			ShapeVariant:        variant,
 			Radius:              obs.Scale,
 			Height:              obs.Height,
 			HalfExtents:         halfExt,

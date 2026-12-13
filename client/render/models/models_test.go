@@ -18,13 +18,13 @@ func TestAllDataUnitsAndCorePropsHaveRegisteredModels(t *testing.T) {
 			t.Errorf("unit %q (modelKey=%q) has no registered 3D model in client/render/models", uKey, mKey)
 		}
 	}
-	for _, prop := range []string{"sector_flag", "rock", "building", "scrap_debris", "tree", "ruin", "wall", "fence", "tank_trap"} {
+	for _, prop := range []string{"sector_flag", "rock", "building", "scrap_debris", "tree", "ruin", "foundation", "bush", "wall", "fence", "tank_trap", "fuel_tank", "radio_mast", "cargo_prop"} {
 		if _, ok := models.Lookup(prop); !ok {
 			t.Errorf("core prop %q missing from client/render/models registry", prop)
 		}
 	}
-	if all := models.All(); len(all) < 22 {
-		t.Fatalf("expected >=22 registered models, got %d", len(all))
+	if all := models.All(); len(all) < 27 {
+		t.Fatalf("expected >=27 registered models, got %d", len(all))
 	}
 }
 
@@ -41,6 +41,11 @@ func TestNewArtilleryAndObstacleSpecsRegistered(t *testing.T) {
 		{key: "howitzer_turret", category: models.CategoryDefence, minRadius: 2.0},
 		{key: "tree", category: models.CategoryObstacle, minRadius: 0.5, needHeight: true},
 		{key: "ruin", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
+		{key: "foundation", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
+		{key: "bush", category: models.CategoryObstacle, minRadius: 1.0, needHeight: true},
+		{key: "fuel_tank", category: models.CategoryObstacle, minRadius: 2.0, needHeight: true},
+		{key: "radio_mast", category: models.CategoryObstacle, minRadius: 1.2, needHeight: true},
+		{key: "cargo_prop", category: models.CategoryObstacle, minRadius: 2.0, needHeight: true},
 		{key: "wall", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
 		{key: "fence", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
 		{key: "tank_trap", category: models.CategoryObstacle, minRadius: 1.0, needHeight: true},

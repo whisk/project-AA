@@ -147,6 +147,13 @@ func RunModelSheet(outPath, filter string, width, height int32, gd *data.GameDat
 			it.PartKind = sim.PartRuin
 			it.HalfExtents = vec.V2(rad, rad*0.85)
 			it.Height = sp.DefaultHeight
+		case "foundation":
+			it.PartKind = sim.PartFoundation
+			it.HalfExtents = vec.V2(rad, rad*0.85)
+			it.Height = sp.DefaultHeight
+		case "bush":
+			it.PartKind = sim.PartBush
+			it.Height = sp.DefaultHeight
 		case "wall":
 			it.PartKind = sim.PartWall
 			it.HalfExtents = vec.V2(rad, 0.85)
@@ -157,6 +164,16 @@ func RunModelSheet(outPath, filter string, width, height int32, gd *data.GameDat
 			it.Height = sp.DefaultHeight
 		case "tank_trap":
 			it.PartKind = sim.PartTankTrap
+			it.Height = sp.DefaultHeight
+		case "fuel_tank":
+			it.PartKind = sim.PartFuelTank
+			it.Height = sp.DefaultHeight
+		case "radio_mast":
+			it.PartKind = sim.PartRadioMast
+			it.Height = sp.DefaultHeight
+		case "cargo_prop":
+			it.PartKind = sim.PartCargoProp
+			it.HalfExtents = vec.V2(rad, rad*0.48)
 			it.Height = sp.DefaultHeight
 		case "tree":
 			it.PartKind = sim.PartTree

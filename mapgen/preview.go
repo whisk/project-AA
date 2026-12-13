@@ -106,13 +106,13 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 					}
 				}
 
-				// Dark cliff outline
+				// Dark sheer-cliff outline (only truly sheer rock cliffs > maxSlope*1.85; smooth impassable slopes keep natural hillshading)
 				slope := math.Hypot(gx, gy)
-				if slope > maxSlope {
-					t := vec.Clamp((slope-maxSlope)/0.6, 0, 1)
-					r = vec.Lerp(r, 38, 0.65*t)
-					g = vec.Lerp(g, 36, 0.65*t)
-					b = vec.Lerp(b, 34, 0.65*t)
+				if slope > maxSlope*1.85 {
+					t := vec.Clamp((slope-maxSlope*1.85)/0.85, 0, 1)
+					r = vec.Lerp(r, 38, 0.62*t)
+					g = vec.Lerp(g, 36, 0.62*t)
+					b = vec.Lerp(b, 34, 0.62*t)
 				}
 			}
 
@@ -165,15 +165,25 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 		var col color.RGBA
 		switch obs.Type {
 		case "building":
-			col = color.RGBA{R: 172, G: 146, B: 122, A: 255}
+			col = color.RGBA{R: 172, G: 164, B: 152, A: 255}
 		case "ruin":
-			col = color.RGBA{R: 148, G: 108, B: 88, A: 255}
+			col = color.RGBA{R: 146, G: 122, B: 102, A: 255}
+		case "foundation":
+			col = color.RGBA{R: 124, G: 122, B: 114, A: 255}
+		case "bush":
+			col = color.RGBA{R: 58, G: 118, B: 46, A: 255}
 		case "wall":
 			col = color.RGBA{R: 186, G: 184, B: 176, A: 255}
 		case "fence":
 			col = color.RGBA{R: 172, G: 154, B: 118, A: 255}
 		case "tank_trap":
 			col = color.RGBA{R: 46, G: 50, B: 58, A: 255}
+		case "fuel_tank":
+			col = color.RGBA{R: 184, G: 76, B: 48, A: 255}
+		case "radio_mast":
+			col = color.RGBA{R: 204, G: 112, B: 64, A: 255}
+		case "cargo_prop":
+			col = color.RGBA{R: 96, G: 118, B: 126, A: 255}
 		case "boulder":
 			col = color.RGBA{R: 108, G: 98, B: 88, A: 255}
 		default: // "rock"
@@ -262,6 +272,8 @@ func previewSurfaceColor(biome string, surf uint8) (float64, float64, float64) {
 			return 98, 92, 88
 		case "desert":
 			return 108, 102, 94
+		case "abandoned_earth":
+			return 80, 83, 90
 		default:
 			return 96, 98, 102
 		}
@@ -273,6 +285,8 @@ func previewSurfaceColor(biome string, surf uint8) (float64, float64, float64) {
 			return 116, 100, 86
 		case "desert":
 			return 168, 138, 98
+		case "abandoned_earth":
+			return 184, 176, 154
 		default:
 			return 154, 132, 98
 		}
@@ -287,7 +301,18 @@ func previewSurfaceColor(biome string, surf uint8) (float64, float64, float64) {
 		case "volcanic":
 			return 68, 70, 58
 		default:
-			return 66, 94, 62
+			return 72, 102, 62
+		}
+	case SurfSwamp:
+		switch biome {
+		case "desert":
+			return 78, 86, 54
+		case "arctic":
+			return 64, 86, 86
+		case "volcanic":
+			return 50, 52, 44
+		default:
+			return 46, 72, 48
 		}
 	case SurfSand:
 		return 204, 184, 134

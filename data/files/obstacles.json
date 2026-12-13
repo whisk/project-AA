@@ -24,7 +24,7 @@
     "ruin": {
       "height": 7.0,
       "destructible": true,
-      "hp": 600,
+      "hp": 750,
       "dynamic": false,
       "blocksVision": true,
       "blocksShells": true,
@@ -40,6 +40,28 @@
       "blocksShells": true,
       "crushClasses": [],
       "pushClasses": []
+    },
+    "foundation": {
+      "height": 1.1,
+      "destructible": true,
+      "hp": 320,
+      "dynamic": false,
+      "blocksVision": false,
+      "blocksShells": false,
+      "crushClasses": ["XL"],
+      "pushClasses": [],
+      "passClasses": ["XS"]
+    },
+    "bush": {
+      "height": 1.8,
+      "destructible": true,
+      "hp": 18,
+      "dynamic": false,
+      "blocksVision": false,
+      "blocksShells": false,
+      "crushClasses": ["S", "M", "L", "XL"],
+      "pushClasses": [],
+      "passClasses": ["XS"]
     },
     "fence": {
       "height": 1.2,
@@ -71,6 +93,36 @@
       "crushClasses": [],
       "pushClasses": [],
       "passClasses": ["XS"]
+    },
+    "fuel_tank": {
+      "height": 5.8,
+      "destructible": true,
+      "hp": 140,
+      "dynamic": false,
+      "blocksVision": true,
+      "blocksShells": true,
+      "crushClasses": ["XL"],
+      "pushClasses": []
+    },
+    "radio_mast": {
+      "height": 14.5,
+      "destructible": true,
+      "hp": 180,
+      "dynamic": false,
+      "blocksVision": false,
+      "blocksShells": false,
+      "crushClasses": ["L", "XL"],
+      "pushClasses": []
+    },
+    "cargo_prop": {
+      "height": 2.6,
+      "destructible": true,
+      "hp": 220,
+      "dynamic": false,
+      "blocksVision": false,
+      "blocksShells": true,
+      "crushClasses": ["XL"],
+      "pushClasses": []
     },
     "tree": {
       "height": 10.0,

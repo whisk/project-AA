@@ -242,6 +242,32 @@ func (t *Terrain) rebuildOccluderAll() {
 		}
 	}
 	for _, obs := range t.Meta.Obstacles {
+		if obs.Type == "bush" {
+			canopyR := math.Max(1.9, obs.Scale*1.35)
+			ch := obs.Height
+			if ch <= 0 {
+				ch = 2.0
+			}
+			c0 := clampInt(int(math.Floor((obs.Pos.X-canopyR)/mapfmt.SurfaceCellSize)), 0, t.SurfCols-1)
+			c1 := clampInt(int(math.Floor((obs.Pos.X+canopyR)/mapfmt.SurfaceCellSize)), 0, t.SurfCols-1)
+			r0 := clampInt(int(math.Floor((obs.Pos.Y-canopyR)/mapfmt.SurfaceCellSize)), 0, t.SurfRows-1)
+			r1 := clampInt(int(math.Floor((obs.Pos.Y+canopyR)/mapfmt.SurfaceCellSize)), 0, t.SurfRows-1)
+			rSq := canopyR * canopyR
+			for cy := r0; cy <= r1; cy++ {
+				wy := float64(cy*mapfmt.SurfaceCellSize) + 1.0
+				for cx := c0; cx <= c1; cx++ {
+					wx := float64(cx*mapfmt.SurfaceCellSize) + 1.0
+					if (wx-obs.Pos.X)*(wx-obs.Pos.X)+(wy-obs.Pos.Y)*(wy-obs.Pos.Y) <= rSq {
+						idx := cy*t.SurfCols + cx
+						top := float32(t.HeightAt(wx, wy) + ch)
+						if top > t.CanopyOccluder[idx] {
+							t.CanopyOccluder[idx] = top
+						}
+					}
+				}
+			}
+			continue
+		}
 		def, ok := t.GameData.Obstacles.Obstacles[obs.Type]
 		if ok && !def.BlocksVision {
 			continue

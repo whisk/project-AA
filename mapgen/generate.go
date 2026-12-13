@@ -79,7 +79,8 @@ var generatorPresets = map[string]presetSpec{
 	},
 }
 
-// DefaultGenerateParams returns balanced "Abandoned Earth" defaults for a given preset, biome, and seed.
+// DefaultGenerateParams returns balanced "Abandoned Earth" defaults for a given preset, biome, and seed,
+// with all 0..1 generator sliders calibrated directly at the 0.50 midpoint.
 func DefaultGenerateParams(preset, biome string, seed int64) GenerateParams {
 	if preset == "" {
 		preset = "medium"
@@ -91,16 +92,16 @@ func DefaultGenerateParams(preset, biome string, seed int64) GenerateParams {
 		Preset:             preset,
 		Biome:              biome,
 		Seed:               seed,
-		WaterAmount:        0.25,
+		WaterAmount:        0.50,
 		WaterStyle:         "auto",
-		MountainAmount:     0.35,
-		MountainHeight:     0.45,
+		MountainAmount:     0.50,
+		MountainHeight:     0.50,
 		FeatureScale:       0.50,
-		TreeAmount:         0.35,
-		CityAmount:         0.55,
-		RoadAmount:         0.55,
+		TreeAmount:         0.50,
+		CityAmount:         0.50,
+		RoadAmount:         0.50,
 		Humidity:           0.50,
-		WreckAmount:        0.60,
+		WreckAmount:        0.50,
 		EconomyRichness:    0.50,
 		CapturableVehicles: -1,
 		ArtifactCount:      -1,
@@ -178,12 +179,24 @@ type macroCandidate struct {
 }
 
 type fullCandidateResult struct {
-	idx       int
-	pkg       *mapfmt.MapPackage
-	issues    []ValidationIssue
-	errCount  int
-	fairness  float64
-	score     float64
+	idx            int
+	pkg            *mapfmt.MapPackage
+	issues         []ValidationIssue
+	errCount       int
+	fairness       realFairnessReport
+	hiddenEnclaves int
+	score          float64
+}
+
+type realFairnessReport struct {
+	Score              float64
+	FactoryParity      float64
+	BlueFactories      int
+	RedFactories       int
+	ContestedFactories int
+	HalfMismatch       int
+	KindMismatch       int
+	MaxFacRelDiff      float64
 }
 
 // GenerateMap runs the continuous Graph-First procedural pipeline with deterministic parallel
@@ -275,7 +288,7 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 		results := make([]fullCandidateResult, len(batch))
 		runParallel(len(batch), minInt(workers, len(batch)), func(i int) {
 			mc := batch[i]
-			pkg, issues := synthesizeCandidate(&mc, p, cfg, prof)
+			pkg, issues, encCnt := synthesizeCandidate(&mc, p, cfg, prof)
 			errCnt := 0
 			for _, iss := range issues {
 				if iss.Severity == "error" {
@@ -283,17 +296,26 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 				}
 			}
 			realFair := evaluateRealTerrainFairness(pkg, cfg)
-			score := 0.55*realFair + 0.30*mc.gm.LayoutScore + 0.15*mc.gm.FairnessScore
+			score := 0.58*realFair.Score + 0.27*mc.gm.LayoutScore + 0.15*mc.gm.FairnessScore
 			if errCnt > 0 {
 				score -= 1000.0 * float64(errCnt)
 			}
+			// Factory balance is critical: reject candidates whose real-terrain factory halves
+			// or factory types don't match between Blue and Red!
+			if realFair.HalfMismatch > 0 {
+				score -= 450.0 * float64(realFair.HalfMismatch)
+			}
+			if realFair.KindMismatch > 0 {
+				score -= 220.0 * float64(realFair.KindMismatch)
+			}
 			results[i] = fullCandidateResult{
-				idx:      mc.idx,
-				pkg:      pkg,
-				issues:   issues,
-				errCount: errCnt,
-				fairness: realFair,
-				score:    score,
+				idx:            mc.idx,
+				pkg:            pkg,
+				issues:         issues,
+				errCount:       errCnt,
+				fairness:       realFair,
+				hiddenEnclaves: encCnt,
+				score:          score,
 			}
 		})
 		for i := range results {
@@ -306,9 +328,10 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 	}
 
 	evaluateBatch(macros[:fullK])
-	// Fallback safety pass: if all top fullK candidates had a hard validation issue, evaluate next batch.
-	if best != nil && best.errCount > 0 && fullK < len(macros) {
-		extraEnd := minInt(len(macros), fullK+maxInt(4, fullK))
+	// Fallback safety pass: if all top fullK candidates had a hard validation issue OR unbalanced
+	// factory halves on the real terrain, evaluate an extra batch from the screened macro pool.
+	if best != nil && (best.errCount > 0 || best.fairness.HalfMismatch > 0 || best.fairness.KindMismatch > 0) && fullK < len(macros) {
+		extraEnd := minInt(len(macros), fullK+maxInt(6, fullK))
 		evaluateBatch(macros[fullK:extraEnd])
 	}
 
@@ -320,7 +343,7 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 	best.pkg.Meta.Name = p.Name
 	best.pkg.Meta.Seed = p.Seed
 	best.pkg.Meta.Biome = p.Biome
-	best.pkg.Meta.GeneratorVersion = "0.3.0-graph-abandoned-earth"
+	best.pkg.Meta.GeneratorVersion = "0.3.1-graph-abandoned-earth"
 	best.pkg.Meta.Parameters = map[string]any{
 		"preset":             p.Preset,
 		"biome":              p.Biome,
@@ -336,7 +359,12 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 		"humidity":           p.Humidity,
 		"wreckAmount":        p.WreckAmount,
 		"economyRichness":    p.EconomyRichness,
-		"fairnessScore":      math.Round(best.fairness*1000) / 1000,
+		"fairnessScore":      math.Round(best.fairness.Score*1000) / 1000,
+		"factoryParity":      math.Round(best.fairness.FactoryParity*1000) / 1000,
+		"blueFactories":      best.fairness.BlueFactories,
+		"contestedFactories": best.fairness.ContestedFactories,
+		"redFactories":       best.fairness.RedFactories,
+		"hiddenEnclaves":     best.hiddenEnclaves,
 		"abandonedVehicles":  len(best.pkg.Meta.AbandonedVehicles),
 		"battleWrecks":       len(best.pkg.Meta.BattleWrecks),
 	}
@@ -344,7 +372,7 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 	return best.pkg, best.issues, nil
 }
 
-func synthesizeCandidate(mc *macroCandidate, p GenerateParams, cfg RefineConfig, prof BiomeProfile) (*mapfmt.MapPackage, []ValidationIssue) {
+func synthesizeCandidate(mc *macroCandidate, p GenerateParams, cfg RefineConfig, prof BiomeProfile) (*mapfmt.MapPackage, []ValidationIssue, int) {
 	// Deep-copy mutable slices of zonePartition so parallel evaluation never shares memory.
 	zp := zonePartition{
 		Zones:    append([]zoneNode(nil), mc.zp.Zones...),
@@ -398,15 +426,15 @@ func synthesizeCandidate(mc *macroCandidate, p GenerateParams, cfg RefineConfig,
 	}
 
 	issues := Validate(pkg, nil, cfg)
-	return pkg, issues
+	return pkg, issues, bf.HiddenEnclaves
 }
 
 // evaluateRealTerrainFairness runs fast 4u road-speed-weighted Dijkstra from HQ0 and HQ1
 // over the actual synthesized heightmap, water, cliffs, roads, and obstacle footprints,
-// returning a [0..1] competitive travel-time & expansion parity score.
-func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) float64 {
+// auditing factory half-count/type parity and competitive travel-time expansion symmetry.
+func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realFairnessReport {
 	if len(pkg.Meta.HQs) < 2 {
-		return 1.0
+		return realFairnessReport{Score: 1.0, FactoryParity: 1.0}
 	}
 	var hq0, hq1 vec.Vec2
 	for _, hq := range pkg.Meta.HQs {
@@ -445,6 +473,8 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) float
 				costGrid[ry*rw+rx] = 1.0 / 1.15
 			case SurfMarsh:
 				costGrid[ry*rw+rx] = 1.0 / 0.50
+			case SurfSwamp:
+				costGrid[ry*rw+rx] = 1.0 / 0.42
 			case SurfMud:
 				costGrid[ry*rw+rx] = 1.0 / 0.60
 			case SurfSand:
@@ -481,6 +511,9 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) float
 	var reach0, reach1 float64
 	var fac0, fac1 []float64
 	var flg0, flg1 []float64
+	var rep realFairnessReport
+	blueVeh, redVeh, blueRob, redRob := 0, 0, 0, 0
+
 	for _, sec := range pkg.Meta.Sectors {
 		if !sec.HasFlag {
 			continue
@@ -488,13 +521,38 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) float
 		t0 := sampleD(d0, sec.FlagPos)
 		t1 := sampleD(d1, sec.FlagPos)
 		if t0 >= 1e5 || t1 >= 1e5 {
-			return 0.0
+			return realFairnessReport{Score: 0.0, HalfMismatch: 1}
 		}
 		val := 1.0
 		if sec.HasFactory {
-			val = 2.6
-			fac0 = append(fac0, t0)
-			fac1 = append(fac1, t1)
+			val = 2.8
+			ft0 := sampleD(d0, sec.FactoryPos)
+			ft1 := sampleD(d1, sec.FactoryPos)
+			if ft0 >= 1e5 {
+				ft0 = t0
+			}
+			if ft1 >= 1e5 {
+				ft1 = t1
+			}
+			fac0 = append(fac0, ft0)
+			fac1 = append(fac1, ft1)
+			if ft0 < ft1*0.92 {
+				rep.BlueFactories++
+				if sec.FactoryKind == "robot" {
+					blueRob++
+				} else {
+					blueVeh++
+				}
+			} else if ft1 < ft0*0.92 {
+				rep.RedFactories++
+				if sec.FactoryKind == "robot" {
+					redRob++
+				} else {
+					redVeh++
+				}
+			} else {
+				rep.ContestedFactories++
+			}
 		}
 		flg0 = append(flg0, t0)
 		flg1 = append(flg1, t1)
@@ -502,19 +560,28 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) float
 		reach1 += val * math.Exp(-t1/tau)
 	}
 
+	rep.HalfMismatch = absInt(rep.BlueFactories - rep.RedFactories)
+	rep.KindMismatch = absInt(blueVeh-redVeh) + absInt(blueRob-redRob)
+
 	reachParity := 1.0 - math.Abs(reach0-reach1)/math.Max(1e-6, reach0+reach1)*2.4
 	sort.Float64s(fac0)
 	sort.Float64s(fac1)
 	facParity := 1.0
 	if len(fac0) > 0 && len(fac1) > 0 {
-		k := minInt(2, len(fac0))
 		var sd, sb float64
-		for i := 0; i < k; i++ {
-			sd += math.Abs(fac0[i] - fac1[i])
-			sb += 0.5*(fac0[i]+fac1[i]) + 80.0
+		for i := 0; i < len(fac0); i++ {
+			diff := math.Abs(fac0[i] - fac1[i])
+			base := 0.5*(fac0[i]+fac1[i]) + 80.0
+			sd += diff
+			sb += base
+			if r := diff / base; r > rep.MaxFacRelDiff {
+				rep.MaxFacRelDiff = r
+			}
 		}
-		facParity = 1.0 - (sd/sb)*2.4
+		facParity = 1.0 - (sd/sb)*2.8 - math.Max(0, rep.MaxFacRelDiff-0.14)*1.6
 	}
+	rep.FactoryParity = vec.Clamp(facParity, 0, 1)
+
 	sort.Float64s(flg0)
 	sort.Float64s(flg1)
 	flgParity := 1.0
@@ -528,7 +595,8 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) float
 		flgParity = 1.0 - (sd/sb)*2.4
 	}
 
-	return vec.Clamp(0.40*vec.Clamp(reachParity, 0, 1)+0.40*vec.Clamp(facParity, 0, 1)+0.20*vec.Clamp(flgParity, 0, 1), 0, 1)
+	rep.Score = vec.Clamp(0.32*vec.Clamp(reachParity, 0, 1)+0.50*rep.FactoryParity+0.18*vec.Clamp(flgParity, 0, 1), 0, 1)
+	return rep
 }
 
 func dijkstraRealGrid(costGrid []float64, rw, rh, step int, start vec.Vec2) []float64 {

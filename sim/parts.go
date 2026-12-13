@@ -84,6 +84,11 @@ const (
 	PartWall       // High static barrier segment (blocks movement/shells/vision; XL crushes)
 	PartFence      // Low static barrier segment (blocks S/M; L/XL crush; shells & vision pass over)
 	PartTankTrap   // Low anti-tank obstacle (blocks all vehicles S/M/L/XL; shells & vision pass over)
+	PartFoundation // Stage-2 building fundament slab & broken curbs (blocks S/M/L; XS passes; XL crushes; shells/vision pass over)
+	PartBush       // Low leafy scrub bush (S-XL vehicles crush/drive through freely; XS robots conceal inside)
+	PartFuelTank   // Industrial fuel silo / storage tank (explodes violently on destruction, chain-reacting!)
+	PartRadioMast  // Tall skeletal abandoned radio / radar communications mast (L/XL crush; shells/vision pass)
+	PartCargoProp  // Industrial yard micro-prop: shipping container, rusted cargo truck, or concrete road barrier (XL crushes)
 )
 
 // IsRockPart reports whether k is a rock outcrop, loose boulder, stone chunk, or stone shard.
@@ -93,14 +98,14 @@ func (k PartKind) IsRockPart() bool {
 
 // IsBoxObstacle reports whether k uses oriented rectangular HalfExtents geometry.
 func (k PartKind) IsBoxObstacle() bool {
-	return k == PartBuilding || k == PartRuin || k == PartWall || k == PartFence
+	return k == PartBuilding || k == PartRuin || k == PartFoundation || k == PartWall || k == PartFence || k == PartCargoProp
 }
 
 // BlocksShells reports whether this obstacle part intercepts projectiles (low obstacles like
-// fences and tank traps let shells pass over; fallen trees and scrap never block).
+// fences, foundations, bushes, tank traps, and open lattice masts let shells pass over).
 func (k PartKind) BlocksShells() bool {
 	switch k {
-	case PartFence, PartTankTrap, PartTreeFallen, PartScrapA, PartScrapB, PartScrapC, PartRockShard:
+	case PartFence, PartTankTrap, PartFoundation, PartBush, PartRadioMast, PartTreeFallen, PartScrapA, PartScrapB, PartScrapC, PartRockShard:
 		return false
 	default:
 		return true
@@ -109,7 +114,7 @@ func (k PartKind) BlocksShells() bool {
 
 // BlocksSolidVision reports whether this obstacle part raises SolidOccluder cells.
 func (k PartKind) BlocksSolidVision() bool {
-	return k == PartRockOutcrop || k == PartBuilding || k == PartRuin || k == PartWall
+	return k == PartRockOutcrop || k == PartBuilding || k == PartRuin || k == PartWall || k == PartFuelTank
 }
 
 // PartMask tracks which modular sub-parts are currently attached to a vehicle or detached assembly.

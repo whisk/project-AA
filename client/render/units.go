@@ -32,10 +32,11 @@ type UnitRenderItem struct {
 	ModelKey          string       // registered model key in client/render/models (e.g. "light_tank", "hq", "factory")
 	Kind              UnitKind     // legacy fallback when ModelKey == "" (used by cmd/physbench)
 	Wreck             bool         // true for destroyed/wrecked hulls
+	Rusty             bool         // true for decades-old pre-placed abandoned battle wrecks (rusty iron palette)
 	Team              int          // 0 = blue, 1 = red, -1 = neutral/wreck
 	PartKind          sim.PartKind // PartAssembled for intact units/structures, or specific part / rock / building
 	Parts             sim.PartMask // bitmask of attached sub-parts (0 defaults based on Wreck)
-	ShapeVariant      uint8        // visual shape/tint variant (0..2 for rocks/boulders/buildings/trees/ruins/tank_traps)
+	ShapeVariant      uint8        // visual shape/tint variant (0..4 buildings/ruins/foundations, 0..3 bushes, 0..5 rocks)
 	Height            float64      // explicit 3D height for rock outcrops, boulders, buildings & obstacles
 	HalfExtents       vec.Vec2     // half-width / half-length for rectangular PartBuilding/PartRuin/PartWall/PartFence
 	Pos               vec.Vec2
@@ -171,16 +172,8 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 		if !itemVisible(it, minX, minY, maxX, maxY) {
 			continue
 		}
-		if it.PartKind == sim.PartBuilding {
-			variant := it.ShapeVariant % 3
-			if lastMode != 2 || variant != lastVariant {
-				baseRGB, accentRGB := models.BuildingPalette(variant)
-				ur.lit.setPalette(baseRGB, accentRGB)
-				lastMode = 2
-				lastVariant = variant
-			}
-		} else if it.PartKind.IsRockPart() {
-			variant := it.ShapeVariant % 3
+		if it.PartKind.IsRockPart() {
+			variant := it.ShapeVariant % models.NumRockVariants
 			if lastMode != 1 || variant != lastVariant {
 				baseRGB, accentRGB := models.RockPalette(variant)
 				ur.lit.setPalette(baseRGB, accentRGB)
@@ -188,7 +181,13 @@ func (ur *UnitRenderer) Draw(sm *ShadowMap, ter *terrain.Terrain, items []UnitRe
 				lastVariant = variant
 			}
 		} else if isLiteralVertexObstacle(it.PartKind) {
-			// Trees, ruins, walls, fences, and tank traps carry literal per-vertex RGB (alpha=0).
+			// Buildings, ruins, foundations, bushes, trees, walls, fences, and tank traps carry literal per-vertex RGB (alpha=0).
+		} else if it.Rusty {
+			if lastMode != 5 {
+				hullRGB, accentRGB := RustyPalette()
+				ur.lit.setPalette(hullRGB, accentRGB)
+				lastMode = 5
+			}
 		} else {
 			scorched := isItemScorched(it)
 			mode := 0
@@ -331,9 +330,18 @@ func TeamPalette(team int, scorched bool) (hull [3]float32, accent [3]float32) {
 	}
 }
 
+// RustyPalette returns deep oxidized iron-rust hull and orange-ochre patina accent triples
+// for decades-old abandoned battle wrecks (distinct from fresh dark-charcoal combat kills).
+func RustyPalette() (hull [3]float32, accent [3]float32) {
+	return [3]float32{122.0 / 255.0, 60.0 / 255.0, 34.0 / 255.0},
+		[3]float32{168.0 / 255.0, 92.0 / 255.0, 44.0 / 255.0}
+}
+
 func isLiteralVertexObstacle(pk sim.PartKind) bool {
 	switch pk {
-	case sim.PartTree, sim.PartTreeFallen, sim.PartRuin, sim.PartWall, sim.PartFence, sim.PartTankTrap:
+	case sim.PartBuilding, sim.PartRuin, sim.PartFoundation, sim.PartBush,
+		sim.PartTree, sim.PartTreeFallen, sim.PartWall, sim.PartFence, sim.PartTankTrap,
+		sim.PartFuelTank, sim.PartRadioMast, sim.PartCargoProp:
 		return true
 	default:
 		return false
@@ -599,15 +607,22 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			fwd := vec.V3(fwd2.X, 0, fwd2.Y)
 			up := vec.V3(0, 1, 0)
 			right := vec.V3(right2.X, 0, right2.Y)
+			v := it.ShapeVariant % models.NumRockVariants
 			ax, az := 1.0, 1.0
-			switch it.ShapeVariant % 3 {
+			switch v {
 			case 0:
-				ax, az = 1.05, 0.94
+				ax, az = 1.06, 0.94
 			case 1:
-				ax, az = 0.96, 1.04
+				ax, az = 0.95, 1.04
+			case 2:
+				ax, az = 1.10, 0.90
+			case 3:
+				ax, az = 1.14, 0.88
+			case 5:
+				ax, az = 0.94, 1.06
 			}
 			origin := vec.V3(it.Pos.X, th, it.Pos.Y)
-			rl.DrawMesh(rock.Variants[it.ShapeVariant%3], mat, BasisMatrixScaled3(origin, fwd, up, right, r*ax, h, r*az))
+			rl.DrawMesh(rock.Variants[v], mat, BasisMatrixScaled3(origin, fwd, up, right, r*ax, h, r*az))
 		}
 
 	case sim.PartBoulder, sim.PartRockMedium:
@@ -620,7 +635,8 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			}
 			cY := 0.44 * h
 			drawOrigin := origin.Add(vec.V3(0, cY, 0)).Sub(up.Scale(cY))
-			rl.DrawMesh(rock.Variants[it.ShapeVariant%3], mat, BasisMatrixScaled3(drawOrigin, fwd, up, right, r, h, r))
+			v := it.ShapeVariant % models.NumRockVariants
+			rl.DrawMesh(rock.Variants[v], mat, BasisMatrixScaled3(drawOrigin, fwd, up, right, r, h, r))
 		}
 
 	case sim.PartRockShard:
@@ -636,22 +652,78 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			rl.DrawMesh(rock.HullIntact, mat, BasisMatrixScaled3(drawOrigin, fwd, up, right, r, h, r))
 		}
 
-	case sim.PartBuilding:
-		if bld := ur.meshes["building"]; bld != nil && bld.HullIntact.VertexCount > 0 {
-			hx := math.Max(1.0, it.HalfExtents.X) * scale
-			hz := math.Max(1.0, it.HalfExtents.Y) * scale
-			h := math.Max(2.5, it.Height) * scale
-			th := meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
-			for _, off := range [4]vec.Vec2{vec.V2(-hx*0.85, -hz*0.85), vec.V2(hx*0.85, -hz*0.85), vec.V2(hx*0.85, hz*0.85), vec.V2(-hx*0.85, hz*0.85)} {
-				if ch := meshSurfaceHeightAt(ter, it.Pos.X+off.X, it.Pos.Y+off.Y); ch < th {
-					th = ch
-				}
+	case sim.PartBuilding, sim.PartRuin, sim.PartFoundation:
+		key := "building"
+		minH := 2.5
+		embed := 0.30
+		useShear := true
+		switch partKind {
+		case sim.PartRuin:
+			key = "ruin"
+			minH = 2.0
+		case sim.PartFoundation:
+			key = "foundation"
+			minH = 0.6
+			embed = 0.16
+			useShear = false
+		}
+		if om := ur.meshes[key]; om != nil {
+			mesh := om.Variants[it.ShapeVariant%models.NumBuildingArchetypes]
+			if mesh.VertexCount == 0 {
+				mesh = om.HullIntact
 			}
-			fwd := vec.V3(1, 0, 0)
-			up := vec.V3(0, 1, -BuildingShearFactor(ur.cameraPitchDeg))
-			right := vec.V3(0, 0, 1)
-			origin := vec.V3(it.Pos.X, th-0.35, it.Pos.Y)
-			rl.DrawMesh(bld.HullIntact, mat, BasisMatrixScaled3(origin, fwd, up, right, hx, h+0.35, hz))
+			if mesh.VertexCount > 0 {
+				hx := math.Max(1.0, it.HalfExtents.X) * scale
+				hz := math.Max(1.0, it.HalfExtents.Y) * scale
+				h := math.Max(minH, it.Height) * scale
+				fwd2 := vec.FromAngle(it.Angle)
+				right2 := fwd2.Perp()
+				th := it.Z
+				if ter != nil {
+					th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+					for _, sgn := range [4][2]float64{{-0.85, -0.85}, {0.85, -0.85}, {0.85, 0.85}, {-0.85, 0.85}} {
+						cp := it.Pos.Add(fwd2.Scale(sgn[0] * hx)).Add(right2.Scale(sgn[1] * hz))
+						if ch := meshSurfaceHeightAt(ter, cp.X, cp.Y); ch < th {
+							th = ch
+						}
+					}
+				}
+				fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+				up := vec.V3(0, 1, 0)
+				if useShear {
+					up.Z = -BuildingShearFactor(ur.cameraPitchDeg)
+				}
+				right := vec.V3(right2.X, 0, right2.Y)
+				origin := vec.V3(it.Pos.X, th-embed, it.Pos.Y)
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, hx*2.0, h+embed, hz*2.0))
+			}
+		}
+
+	case sim.PartBush:
+		if bush := ur.meshes["bush"]; bush != nil {
+			mesh := bush.Variants[it.ShapeVariant%models.NumBushVariants]
+			if mesh.VertexCount == 0 {
+				mesh = bush.HullIntact
+			}
+			if mesh.VertexCount > 0 {
+				r := math.Max(0.8, it.Radius) * scale
+				h := it.Height * scale
+				if h <= 0.2 {
+					h = 1.6 * scale
+				}
+				th := it.Z
+				if ter != nil {
+					th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+				}
+				fwd2 := vec.FromAngle(it.Angle)
+				right2 := fwd2.Perp()
+				sway := math.Sin(ur.animTime*1.9+float64(it.ID)*1.1) * 0.035
+				fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+				up := vec.V3(sway, 1.0, sway*0.6)
+				right := vec.V3(right2.X, 0, right2.Y)
+				origin := vec.V3(it.Pos.X, th-0.06, it.Pos.Y)
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, r*2.15, h, r*2.15))
+			}
 		}
 
 	case sim.PartTree:
@@ -718,33 +790,71 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			}
 		}
 
-	case sim.PartRuin:
-		if ruin := ur.meshes["ruin"]; ruin != nil {
-			mesh := ruin.Variants[it.ShapeVariant%3]
+	case sim.PartFuelTank, sim.PartRadioMast:
+		key := "fuel_tank"
+		numV := models.NumFuelTankVariants
+		if partKind == sim.PartRadioMast {
+			key = "radio_mast"
+			numV = models.NumRadioMastVariants
+		}
+		if om := ur.meshes[key]; om != nil {
+			mesh := om.Variants[int(it.ShapeVariant)%numV]
 			if mesh.VertexCount == 0 {
-				mesh = ruin.HullIntact
+				mesh = om.HullIntact
 			}
 			if mesh.VertexCount > 0 {
-				hx := math.Max(1.0, it.HalfExtents.X) * scale
-				hz := math.Max(1.0, it.HalfExtents.Y) * scale
-				h := math.Max(2.0, it.Height) * scale
+				r := math.Max(1.0, it.Radius) * scale
+				h := it.Height * scale
+				if h <= 0.2 {
+					h = 5.8 * scale
+				}
+				th := it.Z
+				if ter != nil {
+					th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+				}
+				fwd2 := vec.FromAngle(it.Angle)
+				right2 := fwd2.Perp()
+				fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+				up := vec.V3(0, 1, -BuildingShearFactor(ur.cameraPitchDeg))
+				right := vec.V3(right2.X, 0, right2.Y)
+				origin := vec.V3(it.Pos.X, th-0.14, it.Pos.Y)
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, r*2.05, h+0.14, r*2.05))
+			}
+		}
+
+	case sim.PartCargoProp:
+		if om := ur.meshes["cargo_prop"]; om != nil {
+			mesh := om.Variants[int(it.ShapeVariant)%models.NumCargoPropVariants]
+			if mesh.VertexCount == 0 {
+				mesh = om.HullIntact
+			}
+			if mesh.VertexCount > 0 {
+				hx := math.Max(0.8, it.HalfExtents.X) * scale
+				hz := math.Max(0.6, it.HalfExtents.Y) * scale
+				h := it.Height * scale
+				if h <= 0.2 {
+					h = 2.6 * scale
+				}
 				fwd2 := vec.FromAngle(it.Angle)
 				right2 := fwd2.Perp()
 				th := it.Z
 				if ter != nil {
 					th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
-					for _, sgn := range [4][2]float64{{-0.85, -0.85}, {0.85, -0.85}, {0.85, 0.85}, {-0.85, 0.85}} {
-						cp := it.Pos.Add(fwd2.Scale(sgn[0] * hx)).Add(right2.Scale(sgn[1] * hz))
+					for _, sgn := range [2]float64{-0.80, 0.80} {
+						cp := it.Pos.Add(fwd2.Scale(sgn * hx))
 						if ch := meshSurfaceHeightAt(ter, cp.X, cp.Y); ch < th {
 							th = ch
 						}
 					}
 				}
 				fwd := vec.V3(fwd2.X, 0, fwd2.Y)
-				up := vec.V3(0, 1, -BuildingShearFactor(ur.cameraPitchDeg))
+				up := vec.V3(0, 1, 0)
+				if h >= 2.2 {
+					up.Z = -BuildingShearFactor(ur.cameraPitchDeg) * 0.6
+				}
 				right := vec.V3(right2.X, 0, right2.Y)
-				origin := vec.V3(it.Pos.X, th-0.30, it.Pos.Y)
-				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, hx*2.0, h+0.30, hz*2.0))
+				origin := vec.V3(it.Pos.X, th-0.10, it.Pos.Y)
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, hx*2.0, h+0.10, hz*2.0))
 			}
 		}
 

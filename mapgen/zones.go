@@ -9,20 +9,25 @@ import (
 )
 
 type riverSpec struct {
-	Points    []vec.Vec2
-	HalfWidth float64
-	Depth     float64
-	Vertical  bool // primary traversal axis (roughly N-S vs W-E)
+	Points     []vec.Vec2 // strictly upstream (Points[0]) -> downstream (Points[len-1])
+	HalfWidth  float64
+	HalfWidths []float64 // optional per-vertex half-width widening downstream across confluences
+	Depth      float64
+	Vertical   bool    // primary traversal axis (roughly N-S vs W-E)
+	IsOutlet   bool    // true if creek drains out of a lake downstream (no springhead at Points[0])
+	JoinsWater bool    // true if downstream end (Points[len-1]) joins a river or lake mouth (gets funnel flare)
+	MouthInset float64 // parent river half-width at mouth so funnel flare unfolds outside the riverbank
 }
 
 type lakeSpec struct {
-	Center   vec.Vec2
-	RX, RY   float64
-	Angle    float64
-	Depth    float64
-	WarpSeed int64
-	SubLobe  vec.Vec2 // offset secondary bay lobe for organic non-circular shorelines
-	SubScale float64
+	Center    vec.Vec2
+	RX, RY    float64
+	Angle     float64
+	Depth     float64
+	WarpSeed  int64
+	SubLobe   vec.Vec2 // offset secondary bay lobe for organic non-circular shorelines
+	SubScale  float64
+	ShoreType string // "marsh", "sand", or "rock" — coherent per-lake shoreline identity (never mixed on the same lake!)
 }
 
 type ridgeSpec struct {
@@ -34,11 +39,23 @@ type ridgeSpec struct {
 	NoiseSeed  int64
 }
 
+type overlookSpec struct {
+	Center     vec.Vec2
+	Radius     float64
+	Elevation  float64
+	RampAngles []float64
+}
+
 type macroSkeleton struct {
-	WaterStyle string
-	Rivers     []riverSpec
-	Lakes      []lakeSpec
-	Ridges     []ridgeSpec
+	WaterStyle  string
+	Relief      macroReliefParams
+	Ridges      []ridgeSpec
+	Aprons      []foothillApron
+	Rivers      []riverSpec
+	Creeks      []riverSpec
+	Lakes       []lakeSpec
+	Overlooks   []overlookSpec
+	Confluences []confluenceSpec
 }
 
 type zoneRect struct {
@@ -87,8 +104,9 @@ type zonePartition struct {
 	Skeleton macroSkeleton
 }
 
-// buildMacroSkeleton synthesizes continuous rivers, lake basins, and mountain/hill ridges
-// driven by WaterAmount, WaterStyle, MountainAmount, MountainHeight, and FeatureScale.
+// buildMacroSkeleton synthesizes elevation-first topography (macro relief, basin tilt,
+// mountain massifs, connected foothill aprons) and routes watershed-coupled rivers,
+// connected lakes, and downhill valley creeks driven by the generator sliders.
 func buildMacroSkeleton(p GenerateParams, rng *splitMixRNG) macroSkeleton {
 	W, H := float64(p.Width), float64(p.Height)
 	minDim := math.Min(W, H)
@@ -111,145 +129,55 @@ func buildMacroSkeleton(p GenerateParams, rng *splitMixRNG) macroSkeleton {
 		}
 	}
 
-	sk := macroSkeleton{WaterStyle: style}
-
-	// 1. Rivers ("rivers" or "mixed")
-	if p.WaterAmount > 0.04 && (style == "rivers" || style == "mixed") {
-		numRivers := 1
-		if p.WaterAmount >= 0.52 && minDim >= 900 && rng.Chance(0.65) {
-			numRivers = 2
-		}
-		if style == "mixed" {
-			numRivers = 1
-		}
-		primaryVert := rng.Chance(0.5)
-		if W > H*1.15 {
-			primaryVert = rng.Chance(0.72) // rivers often cross the shorter span
-		} else if H > W*1.15 {
-			primaryVert = rng.Chance(0.28)
-		}
-
-		for ri := 0; ri < numRivers; ri++ {
-			vert := primaryVert
-			if ri == 1 {
-				vert = !primaryVert
-			}
-			halfW := vec.Lerp(7.5, 16.5, p.WaterAmount) * vec.Lerp(0.82, 1.25, scale)
-			if ri == 1 {
-				halfW *= 0.75
-			}
-			if minDim <= 600 {
-				halfW = math.Min(halfW, 10.5)
-			}
-			depth := 2.4 + 0.8*p.WaterAmount
-			ctrlCount := 6 + int(math.Round(vec.Lerp(3, 0, scale)))
-			ctrl := make([]vec.Vec2, ctrlCount)
-
-			// Keep river passing through middle 25%..75% of the map so both sides have rich territory.
-			baseFrac := rng.Range(0.32, 0.68)
-			drift := rng.Range(-0.18, 0.18)
-			meanderAmp := minDim * vec.Lerp(0.06, 0.13, 1.0-0.4*scale) * (0.65 + 0.35*p.WaterAmount)
-			phase := rng.Range(0, 2*math.Pi)
-			cycles := rng.Range(1.2, 2.4) * vec.Lerp(1.35, 0.75, scale)
-
-			for i := 0; i < ctrlCount; i++ {
-				t := float64(i) / float64(ctrlCount-1)
-				s := vec.Lerp(-0.04, 1.04, t)
-				lateral := baseFrac + drift*(t-0.5)
-				bend := math.Sin(t*cycles*2*math.Pi+phase) * meanderAmp
-				jitter := rng.Range(-0.35, 0.35) * meanderAmp * 0.4
-				if vert {
-					x := vec.Clamp(lateral*W+bend+jitter, W*0.16, W*0.84)
-					y := s * H
-					ctrl[i] = vec.V2(x, y)
-				} else {
-					x := s * W
-					y := vec.Clamp(lateral*H+bend+jitter, H*0.16, H*0.84)
-					ctrl[i] = vec.V2(x, y)
-				}
-			}
-			sk.Rivers = append(sk.Rivers, riverSpec{
-				Points:    sampleCatmullRom(ctrl, 10),
-				HalfWidth: halfW,
-				Depth:     depth,
-				Vertical:  vert,
-			})
-		}
+	// Pick global watershed flow direction (upland -> lowland outlet).
+	primaryVert := rng.Chance(0.5)
+	if W > H*1.15 {
+		primaryVert = rng.Chance(0.72) // rivers often cross the shorter span
+	} else if H > W*1.15 {
+		primaryVert = rng.Chance(0.28)
+	}
+	flowSign := 1.0
+	if rng.Chance(0.5) {
+		flowSign = -1.0
+	}
+	var tiltDir vec.Vec2
+	if primaryVert {
+		tiltDir = vec.V2(rng.Range(-0.28, 0.28), flowSign).Norm()
+	} else {
+		tiltDir = vec.V2(flowSign, rng.Range(-0.28, 0.28)).Norm()
 	}
 
-	// 2. Lakes / Ponds ("lakes" or "mixed")
-	if p.WaterAmount > 0.04 && (style == "lakes" || style == "mixed") {
-		countScale := vec.Lerp(1.5, 0.55, scale)
-		baseCount := 2.0 + p.WaterAmount*5.5
-		if style == "mixed" {
-			baseCount *= 0.55
-		}
-		numLakes := clampInt(int(math.Round(baseCount*countScale)), 1, 9)
-		for i := 0; i < numLakes; i++ {
-			baseR := minDim * vec.Lerp(0.045, 0.115, scale) * vec.Lerp(0.65, 1.25, p.WaterAmount)
-			if style == "mixed" {
-				baseR *= 0.75
-			}
-			rx := baseR * rng.Range(0.75, 1.35)
-			ry := baseR * rng.Range(0.65, 1.25)
-			margin := math.Max(rx, ry) + 40.0
-			if margin > minDim*0.42 {
-				margin = minDim * 0.42
-			}
-			// Try a few samples to avoid overlapping existing lakes tightly.
-			var c vec.Vec2
-			for tries := 0; tries < 14; tries++ {
-				cand := vec.V2(rng.Range(margin, W-margin), rng.Range(margin, H-margin))
-				ok := true
-				for _, prev := range sk.Lakes {
-					if cand.Dist(prev.Center) < (math.Max(rx, ry)+math.Max(prev.RX, prev.RY))*1.15 {
-						ok = false
-						break
-					}
-				}
-				c = cand
-				if ok {
-					break
-				}
-			}
-			lobeAng := rng.Range(0, 2*math.Pi)
-			subOff := vec.FromAngle(lobeAng).Scale(math.Min(rx, ry) * rng.Range(0.55, 0.95))
-			sk.Lakes = append(sk.Lakes, lakeSpec{
-				Center:   c,
-				RX:       rx,
-				RY:       ry,
-				Angle:    rng.Range(0, math.Pi),
-				Depth:    2.2 + 1.0*p.WaterAmount,
-				WarpSeed: int64(rng.Uint64() & 0x7fffffff),
-				SubLobe:  c.Add(subOff),
-				SubScale: rng.Range(0.58, 0.84),
-			})
-		}
+	sk := macroSkeleton{
+		WaterStyle: style,
+		Relief: macroReliefParams{
+			SeedPlain: int64(rng.Uint64() & 0x7fffffff),
+			SeedWarp:  int64(rng.Uint64() & 0x7fffffff),
+			SeedHill:  int64(rng.Uint64() & 0x7fffffff),
+			TiltDir:   tiltDir,
+			TiltAmp:   vec.Lerp(1.2, 2.4, 0.35+0.65*p.MountainHeight),
+		},
 	}
 
-	// 3. Mountain Massifs & Escarpments (MountainAmount + MountainHeight + FeatureScale)
+	// 1. Mountain Massifs, Rare Escarpments & Connected Foothill Aprons FIRST (watershed divides!).
 	if p.MountainAmount > 0.08 && p.MountainHeight > 0.08 {
-		// Lower FeatureScale -> more smaller massifs; higher FeatureScale -> fewer broad alpine ranges.
-		rawCount := (1.0 + p.MountainAmount*4.2) * vec.Lerp(1.35, 0.65, scale)
-		numRidges := clampInt(int(math.Round(rawCount)), 1, 6)
-		impassable := p.MountainHeight >= 0.52
+		rawCount := (0.8 + p.MountainAmount*3.6) * vec.Lerp(1.30, 0.65, scale)
+		numRidges := clampInt(int(math.Round(rawCount)), 1, 5)
+		impassable := p.MountainHeight >= 0.45
+		cliffsPlaced := 0
 
 		for i := 0; i < numRidges; i++ {
-			// Broad organic mountain massifs (aspect ~2:1 to 3:1) instead of thin crossing worms.
-			span := minDim * vec.Lerp(0.16, 0.40, scale) * vec.Lerp(0.75, 1.15, p.MountainAmount)
-			halfW := vec.Lerp(42.0, 96.0, scale) * vec.Lerp(0.78, 1.25, p.MountainAmount)
+			span := minDim * vec.Lerp(0.16, 0.38, scale) * vec.Lerp(0.76, 1.15, p.MountainAmount)
+			halfW := vec.Lerp(46.0, 96.0, scale) * vec.Lerp(0.80, 1.22, p.MountainAmount)
 			if minDim <= 600 {
 				halfW = math.Min(halfW, 56.0)
 			}
-			// Peak height scales nonlinearly with MountainHeight so >= 0.55 creates commanding impassable alpine peaks.
-			peakH := vec.Lerp(4.0, 12.0, math.Min(1, p.MountainHeight*2.0))
-			if p.MountainHeight > 0.45 {
-				t := (p.MountainHeight - 0.45) / 0.55
-				peakH += t * t * 34.0
+			peakH := vec.Lerp(4.0, 21.0, math.Min(1, p.MountainHeight*1.75))
+			if p.MountainHeight > 0.38 {
+				t := (p.MountainHeight - 0.38) / 0.62
+				peakH += t * t * 26.0
 			}
-			peakH *= rng.Range(0.82, 1.18)
+			peakH *= rng.Range(0.88, 1.14)
 
-			// Place massif center well-spaced from previous massifs so they never form artificial X-crosses.
 			var cx, cy float64
 			for tries := 0; tries < 18; tries++ {
 				candX := rng.Range(W*0.16, W*0.84)
@@ -290,11 +218,18 @@ func buildMacroSkeleton(p GenerateParams, rng *splitMixRNG) macroSkeleton {
 			}
 
 			cliffSide := 0.0
-			if !impassable && p.MountainHeight >= 0.30 {
+			cliffChance := 0.0
+			if p.MountainHeight >= 0.78 && cliffsPlaced < 2 {
+				cliffChance = 0.28
+			} else if p.MountainHeight >= 0.48 && cliffsPlaced == 0 {
+				cliffChance = 0.16
+			}
+			if cliffChance > 0 && rng.Chance(cliffChance) {
 				cliffSide = 1.0
 				if rng.Chance(0.5) {
 					cliffSide = -1.0
 				}
+				cliffsPlaced++
 			}
 
 			sk.Ridges = append(sk.Ridges, ridgeSpec{
@@ -305,6 +240,763 @@ func buildMacroSkeleton(p GenerateParams, rng *splitMixRNG) macroSkeleton {
 				CliffSide:  cliffSide,
 				NoiseSeed:  int64(rng.Uint64() & 0x7fffffff),
 			})
+		}
+		sk.Aprons = buildFoothillAprons(sk.Ridges, rng)
+	}
+
+	// Evaluate fast 16u coarse macro elevation field so all rivers, lakes, and creeks follow real valleys.
+	const coarseStep = 16
+	coarseH, cw, ch, coarseBaseH := evalCoarseMacroHeight(sk, p, coarseStep)
+	valleyNoiseSeed := int64(rng.Uint64() & 0x7fffffff)
+
+	// 2. Watershed-Routed Rivers ("rivers" or "mixed"), strictly upstream (Points[0]) -> downstream (Points[len-1]).
+	if p.WaterAmount > 0.04 && (style == "rivers" || style == "mixed") {
+		numRivers := 1
+		if p.WaterAmount >= 0.60 && minDim >= 900 && rng.Chance(0.65) {
+			numRivers = 2
+		}
+		if style == "mixed" {
+			numRivers = 1
+		}
+
+		for ri := 0; ri < numRivers; ri++ {
+			avgDim := 0.5 * (W + H)
+			sizeFrac := vec.Clamp((avgDim-512.0)/(1792.0-512.0), 0.0, 1.25)
+			// Scale river width strongly with map size: ~1x on small (512), ~1.7x on medium (1024),
+			// ~2.6x on large (1536), and ~3.1x (up to ~4x at high WaterAmount/FeatureScale) on huge (2048x1536).
+			sizeMult := 1.0 + 1.55*sizeFrac + 0.55*sizeFrac*sizeFrac
+			halfW := vec.Lerp(8.0, 16.0, p.WaterAmount) * vec.Lerp(0.84, 1.24, scale) * sizeMult * rng.Range(0.84, 1.24)
+			if ri == 1 {
+				halfW *= rng.Range(0.56, 0.72)
+			}
+			if minDim <= 600 {
+				halfW = math.Min(halfW, 14.5)
+			} else {
+				halfW = math.Min(halfW, minDim*0.042)
+			}
+			depth := math.Min(4.4, 2.4+0.85*p.WaterAmount+0.024*math.Max(0, halfW-12.0))
+
+			if ri == 1 && len(sk.Rivers) > 0 && len(sk.Rivers[0].Points) >= 14 {
+				// Second river is a major tributary sweeping into River 0 at an acute downstream Y-confluence (32-52 deg).
+				mainRv := &sk.Rivers[0]
+				joinFrac := rng.Range(0.32, 0.72)
+				joinIdx := clampInt(int(joinFrac*float64(len(mainRv.Points)-1)), 5, len(mainRv.Points)-6)
+				joinPt := mainRv.Points[joinIdx]
+				downTan := mainRv.Points[joinIdx+2].Sub(mainRv.Points[joinIdx-2]).Norm()
+				sideSign := 1.0
+				if rng.Chance(0.5) {
+					sideSign = -1.0
+				}
+				// Acute downstream Y: pin a smooth curved approach collar so the tributary sweeps tangentially into mainRv.
+				acuteAng := rng.Range(0.56, 0.90) // ~32..52 degrees from upstream tangent
+				upTan := downTan.Scale(-1)
+				sidePerp := vec.V2(-downTan.Y*sideSign, downTan.X*sideSign)
+				nearDir := upTan.Scale(math.Cos(acuteAng*0.64)).Add(sidePerp.Scale(math.Sin(acuteAng*0.64))).Norm()
+				upDir := upTan.Scale(math.Cos(acuteAng)).Add(sidePerp.Scale(math.Sin(acuteAng))).Norm()
+
+				mainHWAtJoin := riverHalfWidthAt(*mainRv, joinIdx, 0)
+				midApproach := joinPt.Add(nearDir.Scale(mainHWAtJoin + 18.0))
+				startApproach := joinPt.Add(upDir.Scale(mainHWAtJoin + 52.0))
+
+				// Project to map border on that upstream/lateral side.
+				borderTarget := projectToMapBorder(startApproach, upDir, W, H, 18.0)
+				rawUp := routeValleyPath(coarseH, cw, ch, coarseStep, startApproach, borderTarget, coarseBaseH, valleyNoiseSeed+131, func(wx, wy float64) float64 {
+					pt := vec.V2(wx, wy)
+					if pt.Dist(joinPt) < mainHWAtJoin+halfW+38.0 {
+						return 0
+					}
+					if d, _, _ := distPointToPolyline(pt, mainRv.Points); d < mainHWAtJoin+halfW+42.0 {
+						return 60.0
+					}
+					return 0
+				})
+				tailSimp := simplifyPolylineRDP(rawUp, 26.0)
+				if len(tailSimp) >= 2 {
+					simp := make([]vec.Vec2, 0, len(tailSimp)+2)
+					simp = append(simp, joinPt, midApproach)
+					simp = append(simp, tailSimp...)
+					// Lightly smooth tributary bends past the confluence collar so zero sharp V-kinks occur.
+					if len(simp) >= 5 {
+						for pass := 0; pass < 2; pass++ {
+							sm := append([]vec.Vec2(nil), simp...)
+							for i := 2; i+1 < len(simp); i++ {
+								sm[i] = simp[i-1].Scale(0.24).Add(simp[i].Scale(0.52)).Add(simp[i+1].Scale(0.24))
+							}
+							simp = sm
+						}
+					}
+					pts := sampleCatmullRom(simp, 10)
+					// Trim cleanly on map edge or before re-approaching main river.
+					trimmed := pts[:0]
+					clearedMain := false
+					for pi, pt := range pts {
+						if pi > 6 && (pt.X < -16 || pt.X > W+16 || pt.Y < -16 || pt.Y > H+16) {
+							trimmed = append(trimmed, pt)
+							break
+						}
+						if pi >= 2 {
+							if polylineSegmentCrosses(pts[pi-1], pt, mainRv.Points) {
+								break
+							}
+							d, _, _ := distPointToPolyline(pt, mainRv.Points)
+							if !clearedMain {
+								if d > mainHWAtJoin+halfW+44.0 {
+									clearedMain = true
+								}
+							} else if d < mainHWAtJoin+halfW+26.0 {
+								break
+							}
+						}
+						trimmed = append(trimmed, pt)
+					}
+					if len(trimmed) >= 12 {
+						// Reverse so Points[0] is upstream border -> Points[len-1] is downstream confluence!
+						revPts := reverseVec2(trimmed)
+						trib := riverSpec{
+							Points:     revPts,
+							HalfWidth:  halfW,
+							Depth:      depth * 0.90,
+							Vertical:   !primaryVert,
+							JoinsWater: true,
+						}
+						initRiverWidths(&trib)
+						applyTributaryMouthFlare(&trib, 1.32)
+						sk.Rivers = append(sk.Rivers, trib)
+						// Record confluence fillet & widen main river visibly downstream of confluence.
+						tribDir := revPts[len(revPts)-1].Sub(revPts[maxInt(0, len(revPts)-5)]).Norm()
+						if tribDir.LenSq() < 0.1 {
+							tribDir = nearDir.Scale(-1)
+						}
+						sk.Confluences = append(sk.Confluences, confluenceSpec{
+							Pos:       joinPt,
+							DownDir:   downTan,
+							TribDir:   tribDir,
+							MainHalfW: mainHWAtJoin,
+							TribHalfW: halfW,
+							MainDepth: mainRv.Depth,
+							IsCreek:   false,
+						})
+						applyConfluenceWidening(mainRv, joinIdx, halfW, 0.78, halfW*0.36, mainRv.HalfWidth*1.52)
+					}
+				}
+				continue
+			}
+
+			// Primary river: choose lowest-elevation start/end entries in the middle 24%..76% span
+			// on the upland edge -> lowland outlet edge, then route through valley corridors around massifs.
+			var pStart, pGoal vec.Vec2
+			pickEdgeEntry := func(fixedCoord float64, vertical bool) vec.Vec2 {
+				bestPt := vec.V2(W*0.5, H*0.5)
+				bestScore := 1e18
+				for tries := 0; tries < 9; tries++ {
+					f := rng.Range(0.24, 0.76)
+					var cand vec.Vec2
+					if vertical {
+						cand = vec.V2(f*W, fixedCoord)
+					} else {
+						cand = vec.V2(fixedCoord, f*H)
+					}
+					sc := sampleCoarseH(coarseH, cw, ch, coarseStep, cand) + rng.Range(0, 1.4)
+					if sc < bestScore {
+						bestScore = sc
+						bestPt = cand
+					}
+				}
+				return bestPt
+			}
+			if primaryVert {
+				if flowSign >= 0 {
+					pStart = pickEdgeEntry(8, true)
+					pGoal = pickEdgeEntry(H-8, true)
+				} else {
+					pStart = pickEdgeEntry(H-8, true)
+					pGoal = pickEdgeEntry(8, true)
+				}
+			} else {
+				if flowSign >= 0 {
+					pStart = pickEdgeEntry(8, false)
+					pGoal = pickEdgeEntry(W-8, false)
+				} else {
+					pStart = pickEdgeEntry(W-8, false)
+					pGoal = pickEdgeEntry(8, false)
+				}
+			}
+
+			raw := routeValleyPath(coarseH, cw, ch, coarseStep, pStart, pGoal, coarseBaseH, valleyNoiseSeed, func(wx, wy float64) float64 {
+				// Keep main river comfortably away from side borders so both banks have rich territory.
+				if primaryVert {
+					if wx < W*0.14 || wx > W*0.86 {
+						return 14.0
+					}
+				} else {
+					if wy < H*0.14 || wy > H*0.86 {
+						return 14.0
+					}
+				}
+				return 0
+			})
+			simp := simplifyPolylineRDP(raw, vec.Lerp(20.0, 30.0, scale))
+			// Resample to regular control spacing (wider on broad rivers so curves stay stately and never pinch)
+			// so flat valley stretches ALWAYS get natural European S-bends instead of straight canals.
+			ctrlSpacing := math.Max(vec.Lerp(108.0, 158.0, scale), halfW*3.8)
+			simp = resamplePolyline(simp, ctrlSpacing)
+			meanderAmp := minDim * vec.Lerp(0.052, 0.105, 1.0-0.35*scale) * (0.72 + 0.28*p.WaterAmount)
+			phase := rng.Range(0, 2*math.Pi)
+			cycles := rng.Range(1.3, 2.3) * vec.Lerp(1.25, 0.80, scale)
+			for i := 1; i+1 < len(simp); i++ {
+				if sampleCoarseH(coarseH, cw, ch, coarseStep, simp[i]) > coarseBaseH+3.6 {
+					continue // stay tucked inside natural mountain valley passes
+				}
+				t := float64(i) / float64(len(simp)-1)
+				segDir := simp[i+1].Sub(simp[i-1]).Norm()
+				perp := vec.V2(-segDir.Y, segDir.X)
+				off := math.Sin(t*cycles*2*math.Pi+phase) * meanderAmp * 0.72
+				off += rng.Range(-0.22, 0.22) * meanderAmp
+				cand := simp[i].Add(perp.Scale(off))
+				cand.X = vec.Clamp(cand.X, W*0.15, W*0.85)
+				cand.Y = vec.Clamp(cand.Y, H*0.15, H*0.85)
+				if sampleCoarseH(coarseH, cw, ch, coarseStep, cand) <= coarseBaseH+4.2 {
+					simp[i] = cand
+				}
+			}
+			// Smooth control points after meander offsets so rivers have wide, graceful bends (zero sharp V-kinks).
+			if len(simp) >= 4 {
+				for pass := 0; pass < 2; pass++ {
+					sm := append([]vec.Vec2(nil), simp...)
+					for i := 1; i+1 < len(simp); i++ {
+						sm[i] = simp[i-1].Scale(0.24).Add(simp[i].Scale(0.52)).Add(simp[i+1].Scale(0.24))
+					}
+					simp = sm
+				}
+			}
+			// Extend slightly past both map edges so the river flows cleanly off-map.
+			if len(simp) >= 2 {
+				d0 := simp[0].Sub(simp[1]).Norm()
+				simp[0] = simp[0].Add(d0.Scale(28.0))
+				d1 := simp[len(simp)-1].Sub(simp[len(simp)-2]).Norm()
+				simp[len(simp)-1] = simp[len(simp)-1].Add(d1.Scale(28.0))
+			}
+
+			rv := riverSpec{
+				Points:    sampleCatmullRom(simp, 10),
+				HalfWidth: halfW,
+				Depth:     depth,
+				Vertical:  primaryVert,
+			}
+			initRiverWidths(&rv)
+			sk.Rivers = append(sk.Rivers, rv)
+		}
+	}
+
+	// 3. Lakes / Ponds ("lakes" or "mixed") placed in natural lowland basins away from massifs & rivers.
+	if p.WaterAmount > 0.04 && (style == "lakes" || style == "mixed") {
+		countScale := vec.Lerp(1.45, 0.58, scale)
+		baseCount := 1.4 + p.WaterAmount*4.2
+		if style == "mixed" {
+			baseCount *= 0.55
+		}
+		numLakes := clampInt(int(math.Round(baseCount*countScale)), 1, 7)
+		for i := 0; i < numLakes; i++ {
+			baseR := minDim * vec.Lerp(0.038, 0.095, scale) * vec.Lerp(0.65, 1.20, p.WaterAmount)
+			if style == "mixed" {
+				baseR *= 0.78
+			}
+			rx := baseR * rng.Range(0.75, 1.35)
+			ry := baseR * rng.Range(0.65, 1.25)
+			maxLR := math.Max(rx, ry)
+			margin := maxLR + 44.0
+			if margin > minDim*0.42 {
+				margin = minDim * 0.42
+			}
+			var c, subLobe vec.Vec2
+			var subScale float64
+			placed := false
+			bestElev := 1e18
+			for tries := 0; tries < 42; tries++ {
+				cand := vec.V2(rng.Range(margin, W-margin), rng.Range(margin, H-margin))
+				elev := sampleCoarseH(coarseH, cw, ch, coarseStep, cand)
+				// Prefer lowland basins; never carve a lake into the side of a tall mountain massif.
+				if elev > coarseBaseH+4.6 {
+					continue
+				}
+				lobeAng := rng.Range(0, 2*math.Pi)
+				candSubScale := rng.Range(0.58, 0.84)
+				candSub := cand.Add(vec.FromAngle(lobeAng).Scale(math.Min(rx, ry) * rng.Range(0.55, 0.95)))
+				if sampleCoarseH(coarseH, cw, ch, coarseStep, candSub) > coarseBaseH+5.0 {
+					continue
+				}
+				ok := true
+				for _, prev := range sk.Lakes {
+					minLakeSep := (maxLR+math.Max(prev.RX, prev.RY))*1.35 + 28.0
+					if cand.Dist(prev.Center) < minLakeSep || candSub.Dist(prev.Center) < minLakeSep*0.85 {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					for _, rv := range sk.Rivers {
+						dCenter, _, _ := distPointToPolyline(cand, rv.Points)
+						dSub, _, _ := distPointToPolyline(candSub, rv.Points)
+						if dCenter < maxLR*1.65+rv.HalfWidth*1.25+68.0 || dSub < maxLR*candSubScale*1.55+rv.HalfWidth*1.25+54.0 {
+							ok = false
+							break
+						}
+					}
+				}
+				if ok && elev < bestElev {
+					c = cand
+					subLobe = candSub
+					subScale = candSubScale
+					bestElev = elev
+					placed = true
+					if elev <= coarseBaseH+1.2 {
+						break // ideal lowland basin found
+					}
+				}
+			}
+			if !placed {
+				continue
+			}
+			// Assign one coherent shore archetype to this lake ("marsh", "sand", or "rock").
+			// A map at average humidity can host a sandy or rocky lake alongside a swampy forest pond,
+			// while each individual lake strictly maintains its own single shore identity!
+			nearRidge := bestElev > coarseBaseH+1.1
+			if !nearRidge {
+				for _, rg := range sk.Ridges {
+					if d, _, _ := distPointToPolyline(c, rg.Points); d < rg.HalfWidth+maxLR+90.0 {
+						nearRidge = true
+						break
+					}
+				}
+			}
+			shoreType := "marsh"
+			switch {
+			case p.Humidity <= 0.24:
+				if nearRidge && rng.Chance(0.55) {
+					shoreType = "rock"
+				} else if rng.Chance(0.22) {
+					shoreType = "rock"
+				} else {
+					shoreType = "sand"
+				}
+			case p.Humidity >= 0.78:
+				if nearRidge && rng.Chance(0.35) {
+					shoreType = "rock"
+				} else {
+					shoreType = "marsh"
+				}
+			default:
+				humT := vec.Clamp((p.Humidity-0.24)/0.54, 0, 1)
+				wMarsh := vec.Lerp(0.12, 0.78, humT)
+				wSand := vec.Lerp(0.62, 0.10, humT)
+				wRock := 0.26
+				if nearRidge {
+					wRock += 0.36
+				}
+				// Encourage multi-lake maps at average humidity to showcase distinct lake shore types.
+				usedMarsh, usedSand, usedRock := 0, 0, 0
+				for _, prev := range sk.Lakes {
+					switch prev.ShoreType {
+					case "marsh":
+						usedMarsh++
+					case "sand":
+						usedSand++
+					case "rock":
+						usedRock++
+					}
+				}
+				if len(sk.Lakes) > 0 {
+					if usedMarsh == 0 {
+						wMarsh *= 1.65
+					}
+					if usedSand == 0 {
+						wSand *= 1.65
+					}
+					if usedRock == 0 {
+						wRock *= 1.65
+					}
+				}
+				tot := wMarsh + wSand + wRock
+				roll := rng.Range(0, tot)
+				if roll < wMarsh {
+					shoreType = "marsh"
+				} else if roll < wMarsh+wSand {
+					shoreType = "sand"
+				} else {
+					shoreType = "rock"
+				}
+			}
+			sk.Lakes = append(sk.Lakes, lakeSpec{
+				Center:    c,
+				RX:        rx,
+				RY:        ry,
+				Angle:     rng.Range(0, math.Pi),
+				Depth:     2.2 + 1.0*p.WaterAmount,
+				WarpSeed:  int64(rng.Uint64() & 0x7fffffff),
+				SubLobe:   subLobe,
+				SubScale:  subScale,
+				ShoreType: shoreType,
+			})
+		}
+	}
+
+	// 4. Valley-Guided Long Tributary Creeks & Natural Lake Drainage
+	//    Convention: Points[0] = upstream source (spring / border / lake outlet) -> Points[len-1] = downstream mouth!
+	if p.WaterAmount >= 0.16 && (len(sk.Rivers) > 0 || len(sk.Lakes) > 0) && minDim >= 768 {
+		// Helper to trace a valley-routed creek safely with zero X-crossings against all rivers, lakes, and creeks.
+		// Optional collarPrefix pins an acute curved Y-approach into a parent river so RDP simplification
+		// never collapses the mouth into a stiff 90-degree T-pipe!
+		// Returns (points, joinedRiverIdx, joinedRiverSegIdx, ok).
+		traceSafeCreek := func(
+			collarPrefix []vec.Vec2,
+			targetPt vec.Vec2,
+			parentRiverIdx, parentLakeIdx int,
+			isOutlet bool,
+			seedOff int64,
+		) ([]vec.Vec2, int, int, bool) {
+			if len(collarPrefix) == 0 {
+				return nil, -1, -1, false
+			}
+			anchorPt := collarPrefix[0]
+			routeStart := collarPrefix[len(collarPrefix)-1]
+			raw := routeValleyPath(coarseH, cw, ch, coarseStep, routeStart, targetPt, coarseBaseH, valleyNoiseSeed+seedOff, func(wx, wy float64) float64 {
+				pt := vec.V2(wx, wy)
+				pen := 0.0
+				for li, lk := range sk.Lakes {
+					if li == parentLakeIdx {
+						continue
+					}
+					if lakeNormalizedDist(pt, lk) < 1.85 {
+						pen += 80.0
+					}
+				}
+				for ri, rv := range sk.Rivers {
+					if ri == parentRiverIdx && pt.Dist(anchorPt) < rv.HalfWidth+54.0 {
+						continue
+					}
+					d, _, _ := distPointToPolyline(pt, rv.Points)
+					if d < rv.HalfWidth+40.0 {
+						pen += 85.0
+					} else if d < rv.HalfWidth+82.0 {
+						// Encourage creeks to fan out into the countryside instead of hugging parallel to rivers.
+						pen += 12.0 * (1.0 - (d-(rv.HalfWidth+40.0))/42.0)
+					}
+				}
+				for _, prevCr := range sk.Creeks {
+					if d, _, _ := distPointToPolyline(pt, prevCr.Points); d < prevCr.HalfWidth+34.0 {
+						pen += 75.0
+					}
+				}
+				return pen
+			})
+			tailSimp := simplifyPolylineRDP(raw, 20.0)
+			if len(tailSimp) < 2 {
+				return nil, -1, -1, false
+			}
+			// Combine pinned curved Y-approach collar with the valley-routed tail.
+			simp := make([]vec.Vec2, 0, len(collarPrefix)+len(tailSimp))
+			simp = append(simp, collarPrefix...)
+			simp = append(simp, tailSimp[1:]...)
+			// Extend past border if target lies outside map.
+			if targetPt.X < 0 || targetPt.X > W || targetPt.Y < 0 || targetPt.Y > H {
+				simp[len(simp)-1] = targetPt
+			}
+			pts := sampleCatmullRom(simp, 10)
+			trimmed := pts[:0]
+			clearedParentRiver := parentRiverIdx < 0
+			joinedRvIdx, joinedRvSeg := -1, -1
+			for pi, pt := range pts {
+				if pi > 6 && (pt.X < -10 || pt.X > W+10 || pt.Y < -10 || pt.Y > H+10) {
+					trimmed = append(trimmed, pt)
+					break
+				}
+				hitObstacle := false
+				if pi > 5 {
+					for li, lk := range sk.Lakes {
+						if li == parentLakeIdx {
+							continue
+						}
+						if lakeNormalizedDist(pt, lk) < 1.75 {
+							hitObstacle = true
+							break
+						}
+					}
+				}
+				if !hitObstacle && pi >= 2 {
+					for ri, rv := range sk.Rivers {
+						if polylineSegmentCrosses(pts[pi-1], pt, rv.Points) {
+							hitObstacle = true
+							break
+						}
+						d, segIdx, segT, _ := nearestRiverInfo(pt, rv)
+						localRvHW := riverHalfWidthAt(rv, segIdx, segT)
+						if ri == parentRiverIdx {
+							if !clearedParentRiver {
+								if d > localRvHW+42.0 {
+									clearedParentRiver = true
+								}
+							} else if d < localRvHW+26.0 {
+								hitObstacle = true
+								break
+							}
+						} else if d < localRvHW+30.0 {
+							// For a lake outlet draining downhill into a main river, snap cleanly into a Y-mouth!
+							if isOutlet && pi >= 8 {
+								// Extend cleanly to the parent river centerline for a seamless confluence.
+								snapIdx := clampInt(segIdx, 2, len(rv.Points)-3)
+								trimmed = append(trimmed, pt, rv.Points[snapIdx])
+								joinedRvIdx = ri
+								joinedRvSeg = snapIdx
+							}
+							hitObstacle = true
+							break
+						}
+					}
+				}
+				if !hitObstacle && pi >= 1 {
+					for _, prevCr := range sk.Creeks {
+						if polylineSegmentCrosses(pts[pi-1], pt, prevCr.Points) {
+							hitObstacle = true
+							break
+						}
+						if d, _, _ := distPointToPolyline(pt, prevCr.Points); d < prevCr.HalfWidth+28.0 {
+							hitObstacle = true
+							break
+						}
+					}
+				}
+				if hitObstacle {
+					break
+				}
+				trimmed = append(trimmed, pt)
+			}
+			if len(trimmed) < 12 {
+				return nil, -1, -1, false
+			}
+			// Require a genuine countryside creek (not a short stub glued to the riverbank).
+			arcLen := 0.0
+			for k := 1; k < len(trimmed); k++ {
+				arcLen += trimmed[k].Dist(trimmed[k-1])
+			}
+			minCreekLen := 180.0
+			if parentRiverIdx >= 0 && parentRiverIdx < len(sk.Rivers) {
+				minCreekLen += sk.Rivers[parentRiverIdx].HalfWidth
+			}
+			if arcLen < minCreekLen {
+				return nil, -1, -1, false
+			}
+			if !isOutlet {
+				// Traced upstream from mouth -> reverse so Points[0] = upstream spring/border, Points[len-1] = mouth!
+				return reverseVec2(trimmed), -1, -1, true
+			}
+			return trimmed, joinedRvIdx, joinedRvSeg, true
+		}
+
+		// 4A. River tributary brooks (sweeping smoothly into acute downstream Y-confluences 28-48 deg).
+		numRiverCreeks := 0
+		if len(sk.Rivers) > 0 {
+			numRiverCreeks = 1
+			if p.WaterAmount >= 0.45 && minDim >= 1024 && (style == "rivers" || len(sk.Lakes) == 0) {
+				numRiverCreeks = 2
+			}
+		}
+		for ci := 0; ci < numRiverCreeks; ci++ {
+			rIdx := ci % len(sk.Rivers)
+			rv := &sk.Rivers[rIdx]
+			if len(rv.Points) < 14 {
+				continue
+			}
+			fracLo, fracHi := 0.28, 0.48
+			if ci%2 == 1 {
+				fracLo, fracHi = 0.56, 0.78
+			} else if numRiverCreeks == 1 {
+				fracLo, fracHi = 0.30, 0.72
+			}
+			frac := rng.Range(fracLo, fracHi)
+			joinIdx := clampInt(int(frac*float64(len(rv.Points)-1)), 5, len(rv.Points)-6)
+			joinPt := rv.Points[joinIdx]
+			downTan := rv.Points[joinIdx+2].Sub(rv.Points[joinIdx-2]).Norm()
+			sideSign := 1.0
+			if ci%2 == 1 {
+				sideSign = -1.0
+			} else if rng.Chance(0.5) {
+				sideSign = -1.0
+			}
+			// Acute curved downstream Y-collar: sweeps smoothly from ~26 deg near mouth to ~38-50 deg further upstream.
+			acuteAng := rng.Range(0.52, 0.86) // ~30..49 deg
+			upTan := downTan.Scale(-1)
+			sidePerp := vec.V2(-downTan.Y*sideSign, downTan.X*sideSign)
+			nearDir := upTan.Scale(math.Cos(acuteAng*0.58)).Add(sidePerp.Scale(math.Sin(acuteAng*0.58))).Norm()
+			upDir := upTan.Scale(math.Cos(acuteAng)).Add(sidePerp.Scale(math.Sin(acuteAng))).Norm()
+
+			rvHWAtJoin := riverHalfWidthAt(*rv, joinIdx, 0)
+			pMid := joinPt.Add(nearDir.Scale(rvHWAtJoin + 16.0))
+			pCollar := joinPt.Add(upDir.Scale(rvHWAtJoin + 48.0))
+
+			length := rng.Range(460.0, 960.0) * (minDim / 1024.0) * vec.Lerp(0.86, 1.14, scale)
+			target := pCollar.Add(upDir.Scale(length))
+			if pts, _, _, ok := traceSafeCreek([]vec.Vec2{joinPt, pMid, pCollar}, target, rIdx, -1, false, int64(311+ci*73)); ok {
+				creekSizeScale := vec.Lerp(1.0, 1.45, vec.Clamp((0.5*(W+H)-1024.0)/768.0, 0.0, 1.0))
+				cwVal := rng.Range(3.2, 4.3) * creekSizeScale
+				sk.Creeks = append(sk.Creeks, riverSpec{
+					Points:     pts,
+					HalfWidth:  cwVal,
+					Depth:      0.36,
+					JoinsWater: true,
+					MouthInset: rvHWAtJoin,
+				})
+				tribDir := pts[len(pts)-1].Sub(pts[maxInt(0, len(pts)-6)]).Norm()
+				if tribDir.LenSq() < 0.1 {
+					tribDir = nearDir.Scale(-1)
+				}
+				sk.Confluences = append(sk.Confluences, confluenceSpec{
+					Pos:       joinPt,
+					DownDir:   downTan,
+					TribDir:   tribDir,
+					MainHalfW: rvHWAtJoin,
+					TribHalfW: cwVal,
+					MainDepth: rv.Depth,
+					IsCreek:   true,
+				})
+				applyConfluenceWidening(rv, joinIdx, cwVal, 0.95, math.Max(cwVal*0.46, rvHWAtJoin*0.09), rv.HalfWidth*1.46)
+			}
+		}
+
+		// 4B. Natural Lake Drainage: connect ~65-75% of larger lakes in normal/humid climates
+		// with an uphill inflow creek or downhill outlet brook, while leaving smaller woodland pools
+		// naturally isolated (underground-spring fed).
+		lakeStreamsAdded := 0
+		maxLakeStreams := 2
+		if style == "mixed" {
+			maxLakeStreams = 1
+		}
+		for li, lk := range sk.Lakes {
+			if lakeStreamsAdded >= maxLakeStreams {
+				break
+			}
+			lakeSize := math.Max(lk.RX, lk.RY)
+			// Smaller ponds often sit secluded with underground springs; larger lakes usually drain.
+			connectChance := 0.72
+			if lakeSize < minDim*0.052 {
+				connectChance = 0.32
+			}
+			if p.Humidity < 0.25 {
+				connectChance *= 0.40
+			}
+			if !rng.Chance(connectChance) {
+				continue
+			}
+
+			// Alternate naturally between an upland inflow brook (spring/border -> lake)
+			// and a lowland outlet stream (lake -> river/border).
+			makeOutlet := rng.Chance(0.50)
+			var dir vec.Vec2
+			if makeOutlet {
+				// Outlet drains roughly downhill in TiltDir.
+				dir = tiltDir.Rotate(rng.Range(-0.55, 0.55)).Norm()
+			} else {
+				// Inflow comes from upland direction (or toward a nearby ridge foothill).
+				dir = tiltDir.Scale(-1).Rotate(rng.Range(-0.65, 0.65)).Norm()
+				bestDist := 1e9
+				for _, rg := range sk.Ridges {
+					if len(rg.Points) == 0 {
+						continue
+					}
+					pm := rg.Points[len(rg.Points)/2]
+					d := lk.Center.Dist(pm)
+					if d > lakeSize+120.0 && d < bestDist && d < minDim*0.65 {
+						bestDist = d
+						dir = pm.Sub(lk.Center).Norm().Rotate(rng.Range(-0.26, 0.26)).Norm()
+					}
+				}
+			}
+			startPt := lk.Center.Add(dir.Scale(math.Min(lk.RX, lk.RY) * 0.78))
+			length := rng.Range(440.0, 920.0) * (minDim / 1024.0) * vec.Lerp(0.86, 1.14, scale)
+			target := startPt.Add(dir.Scale(length))
+			if pts, joinedRv, joinedSeg, ok := traceSafeCreek([]vec.Vec2{startPt}, target, -1, li, makeOutlet, int64(709+li*97)); ok {
+				creekSizeScale := vec.Lerp(1.0, 1.45, vec.Clamp((0.5*(W+H)-1024.0)/768.0, 0.0, 1.0))
+				cwVal := rng.Range(3.2, 4.3) * creekSizeScale
+				mouthInset := 0.0
+				if makeOutlet && joinedRv >= 0 && joinedRv < len(sk.Rivers) {
+					rv := &sk.Rivers[joinedRv]
+					jIdx := clampInt(joinedSeg, 2, len(rv.Points)-3)
+					mouthInset = riverHalfWidthAt(*rv, jIdx, 0)
+				}
+				sk.Creeks = append(sk.Creeks, riverSpec{
+					Points:     pts,
+					HalfWidth:  cwVal,
+					Depth:      0.36,
+					IsOutlet:   makeOutlet,
+					JoinsWater: !makeOutlet || joinedRv >= 0,
+					MouthInset: mouthInset,
+				})
+				if makeOutlet && joinedRv >= 0 && joinedRv < len(sk.Rivers) {
+					rv := &sk.Rivers[joinedRv]
+					jIdx := clampInt(joinedSeg, 2, len(rv.Points)-3)
+					downTan := rv.Points[jIdx+2].Sub(rv.Points[jIdx-2]).Norm()
+					tribDir := pts[len(pts)-1].Sub(pts[maxInt(0, len(pts)-5)]).Norm()
+					rvHWAtJoin := riverHalfWidthAt(*rv, jIdx, 0)
+					sk.Confluences = append(sk.Confluences, confluenceSpec{
+						Pos:       rv.Points[jIdx],
+						DownDir:   downTan,
+						TribDir:   tribDir,
+						MainHalfW: rvHWAtJoin,
+						TribHalfW: cwVal,
+						MainDepth: rv.Depth,
+						IsCreek:   true,
+					})
+					applyConfluenceWidening(rv, jIdx, cwVal, 0.95, math.Max(cwVal*0.46, rvHWAtJoin*0.09), rv.HalfWidth*1.46)
+				}
+				lakeStreamsAdded++
+			}
+		}
+	}
+
+	// 5. High-Ground Tactical Overlooks (flat hilltop plateaus with 2-3 smooth graded ramps).
+	if p.MountainAmount >= 0.25 && p.MountainHeight >= 0.25 && minDim >= 768 {
+		numOv := 1
+		if minDim >= 1400 {
+			numOv = 2
+		}
+		for oi := 0; oi < numOv; oi++ {
+			for tries := 0; tries < 24; tries++ {
+				cand := vec.V2(rng.Range(W*0.22, W*0.78), rng.Range(H*0.22, H*0.78))
+				ok := true
+				for _, rv := range sk.Rivers {
+					if d, _, _ := distPointToPolyline(cand, rv.Points); d < rv.HalfWidth+54.0 {
+						ok = false
+						break
+					}
+				}
+				for _, lk := range sk.Lakes {
+					if lakeNormalizedDist(cand, lk) < 1.55 {
+						ok = false
+						break
+					}
+				}
+				for _, prev := range sk.Overlooks {
+					if cand.Dist(prev.Center) < 240.0 {
+						ok = false
+						break
+					}
+				}
+				if !ok {
+					continue
+				}
+				numRamps := 2 + rng.Intn(2) // 2 or 3 ramped approaches
+				baseA := rng.Range(0, 2*math.Pi)
+				ramps := make([]float64, numRamps)
+				for r := 0; r < numRamps; r++ {
+					ramps[r] = baseA + float64(r)*(2*math.Pi/float64(numRamps)) + rng.Range(-0.28, 0.28)
+				}
+				sk.Overlooks = append(sk.Overlooks, overlookSpec{
+					Center:     cand,
+					Radius:     rng.Range(18.0, 22.0),
+					Elevation:  vec.Lerp(5.5, 8.2, p.MountainHeight),
+					RampAngles: ramps,
+				})
+				break
+			}
 		}
 	}
 
@@ -792,8 +1484,10 @@ func rasterizeSectorGrid(zp *zonePartition, w, h int, heights []float32, surface
 		}
 	}
 
-	// Keep crisp straight polygonal H/V (+ subtle 45-degree bevel) borders directly from zp.Zones
-	// (no local pixel-window river-snap hooks that create jagged hairpin zigzags).
+	// Snap shared interior borders cleanly onto an impassable river centerline only where a
+	// river already separates the two neighboring zones' hubs (eliminates stranded cross-river slivers
+	// while keeping all land-only borders crisp straight H/V cadastral lines).
+	alignRiverSectorBorders(grid, sw, sh, zp)
 	enforceContiguousSectors(grid, sw, sh, zp)
 	_ = heights
 	_ = surfaces
@@ -878,4 +1572,24 @@ func enforceContiguousSectors(grid []int16, sw, sh int, zp *zonePartition) {
 			}
 		}
 	}
+}
+
+func polylineSegmentCrosses(a, b vec.Vec2, poly []vec.Vec2) bool {
+	if len(poly) < 2 {
+		return false
+	}
+	cross := func(p, q, r vec.Vec2) float64 {
+		return (q.X-p.X)*(r.Y-p.Y) - (q.Y-p.Y)*(r.X-p.X)
+	}
+	for i := 0; i+1 < len(poly); i++ {
+		c, d := poly[i], poly[i+1]
+		d1 := cross(a, b, c)
+		d2 := cross(a, b, d)
+		d3 := cross(c, d, a)
+		d4 := cross(c, d, b)
+		if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
+			return true
+		}
+	}
+	return false
 }

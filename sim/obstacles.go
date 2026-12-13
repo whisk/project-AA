@@ -56,11 +56,11 @@ func (w *World) spawnMapObstacles() {
 
 	for _, obs := range w.ter.Meta.Obstacles {
 		switch obs.Type {
-		case "rock", "boulder", "building", "ruin", "wall", "fence", "tank_trap":
+		case "rock", "boulder", "building", "ruin", "foundation", "bush", "wall", "fence", "tank_trap", "fuel_tank", "radio_mast", "cargo_prop":
 		default:
 			continue
 		}
-		if len(obs.Polygon) < 3 && obs.Type != "tank_trap" {
+		if len(obs.Polygon) < 3 && obs.Type != "tank_trap" && obs.Type != "bush" && obs.Type != "fuel_tank" && obs.Type != "radio_mast" {
 			continue
 		}
 		local := make([]vec.Vec2, len(obs.Polygon))
@@ -78,7 +78,60 @@ func (w *World) spawnMapObstacles() {
 			}
 		}
 
-		if obs.Type == "building" || obs.Type == "ruin" || obs.Type == "wall" || obs.Type == "fence" {
+		if obs.Type == "bush" {
+			oDef := w.gd.Obstacles.Obstacles["bush"]
+			h := obs.Height
+			if h <= 0 {
+				h = oDef.Height
+				if h <= 0 {
+					h = 1.8
+				}
+			}
+			hp := oDef.HP
+			if hp <= 0 {
+				hp = 18
+			}
+			r := obs.Scale
+			if r <= 0.4 {
+				r = 1.65
+			}
+			variant := uint8(obs.ID % 4)
+			if obs.Variant > 0 {
+				variant = uint8(obs.Variant)
+			}
+			z := w.ter.HeightAt(obs.Pos.X, obs.Pos.Y)
+			id := w.nextUnitID
+			w.nextUnitID++
+			u := &Unit{
+				ID:           id,
+				BodyID:       0, // zero rigid collision: all vehicles S-XL drive through & crush freely!
+				Kind:         EntityObstacle,
+				TypeKey:      "bush",
+				Team:         -1,
+				Wreck:        true,
+				Static:       true,
+				PartKind:     PartBush,
+				BreakTier:    0,
+				ShapeVariant: variant,
+				Height:       h,
+				HP:           hp,
+				MaxHP:        hp,
+				Mass:         40,
+				Radius:       r,
+				Pos:          obs.Pos,
+				PrevPos:      obs.Pos,
+				Z:            z,
+				PrevZ:        z,
+				Angle:        obs.Rotation,
+				PrevAngle:    obs.Rotation,
+				Scale:        1.0,
+				PrevScale:    1.0,
+			}
+			w.registerUnit(u)
+			continue
+		}
+
+		if obs.Type == "building" || obs.Type == "ruin" || obs.Type == "foundation" || obs.Type == "wall" || obs.Type == "fence" || obs.Type == "cargo_prop" {
 			halfExt := polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
 			oDef := w.gd.Obstacles.Obstacles[obs.Type]
 			h := obs.Height
@@ -93,27 +146,46 @@ func (w *World) spawnMapObstacles() {
 			if hp <= 0 {
 				switch obs.Type {
 				case "building":
-					hp = 2500
+					hp = 1800
 				case "ruin":
-					hp = 600
+					hp = 750
+				case "foundation":
+					hp = 320
 				case "wall":
 					hp = 450
 				case "fence":
 					hp = 60
+				case "cargo_prop":
+					hp = 220
 				}
 			}
+			// Scale tiny guard booth / kiosk HP proportionally so small booths break much faster than full factories.
+			if (obs.Type == "building" || obs.Type == "ruin") && halfExt.X <= 3.2 && halfExt.Y <= 3.2 {
+				hp *= 0.30
+			}
 			var pk PartKind
+			passFoot := false
 			switch obs.Type {
 			case "building":
 				pk = PartBuilding
 			case "ruin":
 				pk = PartRuin
+			case "foundation":
+				pk = PartFoundation
+				passFoot = true
 			case "wall":
 				pk = PartWall
 			case "fence":
 				pk = PartFence
+			case "cargo_prop":
+				pk = PartCargoProp
 			}
-			variant := uint8(obs.ID % 3)
+			variant := uint8(obs.ID % 9)
+			if obs.Type == "cargo_prop" {
+				variant = uint8(obs.Variant % 4)
+			} else if obs.Variant > 0 {
+				variant = uint8(obs.Variant)
+			}
 			bodyID := w.phys.AddBody(phys.BodySpec{
 				Static:      true,
 				Shape:       phys.ShapePolygon,
@@ -124,6 +196,7 @@ func (w *World) spawnMapObstacles() {
 				BodyHeight:  h,
 				Friction:    0.85,
 				Restitution: 0.05,
+				PassByFoot:  passFoot,
 			})
 			st, _ := w.phys.Body(bodyID)
 			id := w.nextUnitID
@@ -146,6 +219,80 @@ func (w *World) spawnMapObstacles() {
 				MaxHP:        hp,
 				Mass:         5000,
 				Radius:       maxR,
+				Pos:          st.Pos,
+				PrevPos:      st.Pos,
+				Z:            st.Z,
+				PrevZ:        st.Z,
+				Angle:        obs.Rotation,
+				PrevAngle:    obs.Rotation,
+				Scale:        1.0,
+				PrevScale:    1.0,
+			}
+			w.registerUnit(u)
+			continue
+		}
+
+		if obs.Type == "fuel_tank" || obs.Type == "radio_mast" {
+			oDef := w.gd.Obstacles.Obstacles[obs.Type]
+			h := obs.Height
+			if h <= 0 {
+				h = oDef.Height
+			}
+			hp := oDef.HP
+			pk := PartFuelTank
+			r := obs.Scale
+			if obs.Type == "radio_mast" {
+				pk = PartRadioMast
+				if h <= 0 {
+					h = 14.5
+				}
+				if hp <= 0 {
+					hp = 180
+				}
+				if r <= 0.4 {
+					r = 1.8
+				}
+			} else {
+				if h <= 0 {
+					h = 5.8
+				}
+				if hp <= 0 {
+					hp = 140
+				}
+				if r <= 0.4 {
+					r = 2.6
+				}
+			}
+			bodyID := w.phys.AddBody(phys.BodySpec{
+				Static:      true,
+				Shape:       phys.ShapeCircle,
+				Radius:      r,
+				Pos:         obs.Pos,
+				Angle:       obs.Rotation,
+				BodyHeight:  h,
+				Friction:    0.85,
+				Restitution: 0.05,
+			})
+			st, _ := w.phys.Body(bodyID)
+			id := w.nextUnitID
+			w.nextUnitID++
+			u := &Unit{
+				ID:           id,
+				BodyID:       bodyID,
+				Kind:         EntityObstacle,
+				TypeKey:      obs.Type,
+				Team:         -1,
+				Wreck:        true,
+				Static:       true,
+				PartKind:     pk,
+				BreakTier:    0,
+				ShapeVariant: uint8(obs.Variant % 2),
+				Height:       h,
+				Polygon:      worldPoly,
+				HP:           hp,
+				MaxHP:        hp,
+				Mass:         3000,
+				Radius:       r,
 				Pos:          st.Pos,
 				PrevPos:      st.Pos,
 				Z:            st.Z,
@@ -222,7 +369,10 @@ func (w *World) spawnMapObstacles() {
 
 		isLooseBoulder := obs.Type == "boulder" || obs.Scale <= 2.4
 		ang := float64((obs.ID*37)%360) * 0.0174532925
-		variant := uint8(obs.ID % 3)
+		variant := uint8(obs.ID % 6)
+		if obs.Variant > 0 {
+			variant = uint8(obs.Variant)
+		}
 		h := obs.Height
 		if h <= 0 {
 			h = maxR * 1.15
@@ -377,12 +527,15 @@ func (w *World) spawnMapObstacles() {
 		w.registerUnit(u)
 	}
 
-	// Spawn pre-existing destructible battle wrecks (charred tank/vehicle hulks from old engagements)
+	// Spawn pre-existing destructible battle wrecks (heavily rusted hulls from wars long ago)
 	for _, bw := range w.ter.Meta.BattleWrecks {
 		if _, ok := w.gd.Units.Units[bw.Type]; !ok {
 			continue
 		}
-		w.SpawnUnit(bw.Type, -1, bw.Pos, bw.Angle, true)
+		wid := w.SpawnUnit(bw.Type, -1, bw.Pos, bw.Angle, true)
+		if wu := w.units[wid]; wu != nil {
+			wu.Rusty = true
+		}
 	}
 }
 
@@ -443,8 +596,12 @@ func (w *World) SpawnTree(pos vec.Vec2, trunkRadius, canopyHeight float64) uint3
 	return id
 }
 
-// SpawnStaticObstacle spawns a ruin, wall, fence, or tank_trap obstacle dynamically (for sandbox scenes & tests).
+// SpawnStaticObstacle spawns a building, ruin, foundation, wall, fence, or tank_trap obstacle dynamically.
 func (w *World) SpawnStaticObstacle(obsType string, pos vec.Vec2, angle, halfW, halfH, height float64) uint32 {
+	return w.spawnStaticObstacleWithVariant(obsType, pos, angle, halfW, halfH, height, -1)
+}
+
+func (w *World) spawnStaticObstacleWithVariant(obsType string, pos vec.Vec2, angle, halfW, halfH, height float64, explicitVariant int) uint32 {
 	oDef := w.gd.Obstacles.Obstacles[obsType]
 	if height <= 0 {
 		height = oDef.Height
@@ -457,20 +614,29 @@ func (w *World) SpawnStaticObstacle(obsType string, pos vec.Vec2, angle, halfW, 
 		hp = 400
 	}
 	var pk PartKind
+	passFoot := false
 	switch obsType {
 	case "ruin":
 		pk = PartRuin
+	case "foundation":
+		pk = PartFoundation
+		passFoot = true
 	case "wall":
 		pk = PartWall
 	case "fence":
 		pk = PartFence
 	case "tank_trap":
 		pk = PartTankTrap
+		passFoot = true
 	default:
 		pk = PartBuilding
 	}
 	id := w.nextUnitID
 	w.nextUnitID++
+	variant := uint8(id % 5)
+	if explicitVariant >= 0 {
+		variant = uint8(explicitVariant)
+	}
 
 	if pk == PartTankTrap {
 		r := math.Max(0.8, halfW)
@@ -541,6 +707,7 @@ func (w *World) SpawnStaticObstacle(obsType string, pos vec.Vec2, angle, halfW, 
 		BodyHeight:  height,
 		Friction:    0.85,
 		Restitution: 0.05,
+		PassByFoot:  passFoot,
 	})
 	st, _ := w.phys.Body(bodyID)
 	u := &Unit{
@@ -552,7 +719,7 @@ func (w *World) SpawnStaticObstacle(obsType string, pos vec.Vec2, angle, halfW, 
 		Wreck:        true,
 		Static:       true,
 		PartKind:     pk,
-		ShapeVariant: uint8(id % 3),
+		ShapeVariant: variant,
 		Height:       height,
 		HalfExtents:  vec.V2(halfW, halfH),
 		Polygon:      worldPoly,
@@ -655,7 +822,8 @@ func (w *World) stepObstacleCrushing() {
 		if !u.Static || !u.Kind.IsObstacle() {
 			continue
 		}
-		if u.PartKind == PartTree || u.PartKind == PartFence || u.PartKind == PartWall {
+		if u.PartKind == PartTree || u.PartKind == PartFence || u.PartKind == PartWall ||
+			u.PartKind == PartFoundation || u.PartKind == PartBush {
 			crushables = append(crushables, u)
 		}
 	}
@@ -670,9 +838,8 @@ func (w *World) stepObstacleCrushing() {
 			continue
 		}
 		uDef := w.gd.Units.Units[veh.TypeKey]
-		// Only tracked L and XL heavy armor can crush static obstacles (wheeled trucks route around them).
-		if uDef.Wheeled || (uDef.Class != "L" && uDef.Class != "XL") {
-			continue
+		if uDef.Robot {
+			continue // XS robots walk cleanly through trees/bushes/foundations without crushing them
 		}
 		// Require forward/active motion or drive command so a parked unit doesn't crush things behind it
 		st, ok := w.phys.Body(veh.BodyID)
@@ -681,6 +848,10 @@ func (w *World) stepObstacleCrushing() {
 		}
 		for _, obs := range crushables {
 			if obs.HP <= 0 {
+				continue
+			}
+			// Only tracked L/XL crush trees/fences/walls/foundations; ALL vehicles S..XL (incl. wheeled) crush bushes!
+			if obs.PartKind != PartBush && (uDef.Wheeled || (uDef.Class != "L" && uDef.Class != "XL")) {
 				continue
 			}
 			oDef, hasDef := w.gd.Obstacles.Obstacles[obs.TypeKey]
@@ -733,13 +904,17 @@ func (w *World) stepObstacleCrushing() {
 
 			// Apply subtle realistic momentum dip + suspension bump on the crushing vehicle
 			damp := 0.10
-			if obs.PartKind == PartWall {
+			if obs.PartKind == PartWall || obs.PartKind == PartFoundation {
 				damp = 0.20
+			} else if obs.PartKind == PartBush {
+				damp = 0.015
 			}
 			if veh.Vel.LenSq() > 0.25 {
 				w.phys.ApplyBodyImpulse(veh.BodyID, veh.Vel.Scale(-veh.Mass*damp))
 			}
-			w.kickRecoilSuspension(veh, veh.Angle, 18.0)
+			if obs.PartKind != PartBush {
+				w.kickRecoilSuspension(veh, veh.Angle, 18.0)
+			}
 		}
 	}
 

@@ -105,14 +105,14 @@ func pickZoneHubPos(z *zoneNode, sk macroSkeleton, W, H float64, rng *splitMixRN
 	bestScore := -1e18
 
 	// Sample centroid + jittered candidates inside the zone's bounding rect.
-	const samples = 24
+	const samples = 36
 	for i := 0; i < samples; i++ {
 		var pt vec.Vec2
 		if i == 0 {
 			pt = z.Center
 		} else {
-			u := rng.Range(0.22, 0.78)
-			v := rng.Range(0.22, 0.78)
+			u := rng.Range(0.20, 0.80)
+			v := rng.Range(0.20, 0.80)
 			pt = vec.V2(vec.Lerp(z.Rect.x0, z.Rect.x1, u), vec.Lerp(z.Rect.y0, z.Rect.y1, v))
 		}
 		if !pointInPoly(pt, z.Poly) {
@@ -123,12 +123,19 @@ func pickZoneHubPos(z *zoneNode, sk macroSkeleton, W, H float64, rng *splitMixRN
 		mapD := math.Min(math.Min(pt.X, W-pt.X), math.Min(pt.Y, H-pt.Y))
 		score := math.Min(edgeD, 48.0)*1.4 + math.Min(mapD, 64.0)*0.8 - pt.Dist(z.Center)*0.28
 
-		// Strongly avoid river beds.
+		// Strongly avoid river beds and shallow tributary creeks (using local widened half-width).
 		for _, rv := range sk.Rivers {
-			d, _, _ := distPointToPolyline(pt, rv.Points)
-			need := rv.HalfWidth + 32.0
+			d, localHW, _, _ := distPointToRiver(pt, rv)
+			need := localHW + 36.0
 			if d < need {
-				score -= (need - d) * 14.0
+				score -= (need - d) * 18.0
+			}
+		}
+		for _, cr := range sk.Creeks {
+			d, _, _ := distPointToPolyline(pt, cr.Points)
+			need := cr.HalfWidth + 24.0
+			if d < need {
+				score -= (need - d) * 8.0
 			}
 		}
 		// Strongly avoid lake interiors.
@@ -511,9 +518,9 @@ func resolveFactoryCount(p GenerateParams, neutralZones int) int {
 		}
 		return 0
 	}
-	frac := vec.Lerp(0.18, 0.55, p.EconomyRichness)
+	frac := vec.Lerp(0.20, 0.58, p.EconomyRichness)
 	cnt := int(math.Round(float64(neutralZones) * frac))
-	if cnt < 2 && neutralZones >= 3 && p.EconomyRichness >= 0.20 {
+	if cnt < 2 && neutralZones >= 2 && p.EconomyRichness >= 0.15 {
 		cnt = 2
 	}
 	return clampInt(cnt, 1, neutralZones)
@@ -544,8 +551,30 @@ func resolveArtifactCount(p GenerateParams) int {
 	return clampInt(int(math.Round(base)), 1, 10)
 }
 
-// assignBalancedFactories chooses factory zones (vehicle & robot) so both players have matched
-// travel times to their natural expansions plus optional contested central factories.
+// segmentCrossesRiver returns true if the straight chord a->b crosses any macro river centerline.
+func segmentCrossesRiver(a, b vec.Vec2, rivers []riverSpec) bool {
+	if len(rivers) == 0 {
+		return false
+	}
+	steps := maxInt(6, int(math.Ceil(a.Dist(b)/10.0)))
+	for _, rv := range rivers {
+		if len(rv.Points) < 2 {
+			continue
+		}
+		for i := 1; i < steps; i++ {
+			pt := a.Lerp(b, float64(i)/float64(steps))
+			if d, _, _ := distPointToPolyline(pt, rv.Points); d < rv.HalfWidth+3.0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// assignBalancedFactories chooses factory zones (vehicle & robot) so BOTH players strictly get
+// the exact same count and factory types on their respective halves with matched travel times,
+// exposure, and river-bank access. An odd "contested center" factory is ONLY placed when a
+// genuinely equidistant central zone exists; otherwise auto counts stay strictly even.
 func assignBalancedFactories(zp *zonePartition, hq0, hq1 int, dist0, dist1 []float64, p GenerateParams, rng *splitMixRNG) {
 	var neutrals []int
 	for i := range zp.Zones {
@@ -558,14 +587,23 @@ func assignBalancedFactories(zp *zonePartition, hq0, hq1 int, dist0, dist1 []flo
 		return
 	}
 
-	used := make(map[int]bool, target)
-	var chosen []int
-	var chosenKinds []string
+	hq0Pos := zp.Zones[hq0].HubPos
+	hq1Pos := zp.Zones[hq1].HubPos
+	hqVec := hq1Pos.Sub(hq0Pos)
+	hqLenSq := math.Max(1.0, hqVec.LenSq())
+	hqGraphDist := math.Max(1.0, dist0[hq1])
+	projFrac := func(pt vec.Vec2) float64 {
+		return pt.Sub(hq0Pos).Dot(hqVec) / hqLenSq
+	}
 
-	// Partition neutrals into Blue-leaning, Red-leaning, and contested middle.
+	// Strictly classify neutral zones into Blue's half vs Red's half (using both travel time & geometry).
 	var blueSide, redSide []int
 	for _, z := range neutrals {
-		if dist0[z] <= dist1[z] {
+		if dist0[z] < dist1[z]*0.96 {
+			blueSide = append(blueSide, z)
+		} else if dist1[z] < dist0[z]*0.96 {
+			redSide = append(redSide, z)
+		} else if projFrac(zp.Zones[z].HubPos) <= 0.5 {
 			blueSide = append(blueSide, z)
 		} else {
 			redSide = append(redSide, z)
@@ -574,51 +612,66 @@ func assignBalancedFactories(zp *zonePartition, hq0, hq1 int, dist0, dist1 []flo
 	sort.Slice(blueSide, func(i, j int) bool { return dist0[blueSide[i]] < dist0[blueSide[j]] })
 	sort.Slice(redSide, func(i, j int) bool { return dist1[redSide[i]] < dist1[redSide[j]] })
 
-	// Assign pairs (one per side with minimal travel-time difference).
-	pairs := target / 2
-	pairTypes := make([]string, pairs)
-	for k := 0; k < pairs; k++ {
-		if k == 0 {
-			pairTypes[k] = "vehicle"
-		} else if k == 1 {
-			pairTypes[k] = "robot"
-		} else if k%2 == 0 {
-			pairTypes[k] = "vehicle"
-		} else {
-			pairTypes[k] = "robot"
-		}
-	}
+	used := make(map[int]bool, target+1)
+	var chosen []int
+	var chosenKinds []string
 
-	for k := 0; k < pairs; k++ {
+	// Helper to pick one strictly mirror-matched (Blue-half, Red-half) pair of identical factory kind.
+	pickPair := func(pairIdx int, kind string) bool {
 		bestA, bestB := -1, -1
 		bestCost := 1e18
 		for _, a := range blueSide {
 			if used[a] {
 				continue
 			}
+			// Prefer factories genuinely in Blue's half (not closer to Red).
+			if dist0[a] > dist1[a]*0.98 {
+				continue
+			}
+			rivA := segmentCrossesRiver(hq0Pos, zp.Zones[a].HubPos, zp.Skeleton.Rivers)
+			pA := projFrac(zp.Zones[a].HubPos)
 			for _, b := range redSide {
 				if used[b] || b == a {
 					continue
 				}
-				// Minimize travel-time asymmetry + avoid clustering factories right next to existing factories.
-				diff := math.Abs(dist0[a] - dist1[b])
-				avg := 0.5 * (dist0[a] + dist1[b])
-				// Prefer first pair moderately close to HQs (natural expansion), subsequent pairs further out.
+				if dist1[b] > dist0[b]*0.98 {
+					continue
+				}
+				rivB := segmentCrossesRiver(hq1Pos, zp.Zones[b].HubPos, zp.Skeleton.Rivers)
+				pB := projFrac(zp.Zones[b].HubPos)
+
+				// Match BOTH own-HQ arrival time AND enemy threat distance AND half-plane depth!
+				ownDiff := math.Abs(dist0[a] - dist1[b])
+				oppDiff := math.Abs(dist1[a] - dist0[b])
+				depthDiff := math.Abs(pA - (1.0 - pB))
+				avgOwn := 0.5 * (dist0[a] + dist1[b])
+
 				prefSpread := 0.0
 				for _, prev := range chosen {
-					if zp.Zones[a].HubPos.Dist(zp.Zones[prev].HubPos) < 180 {
-						prefSpread += 90
+					if zp.Zones[a].HubPos.Dist(zp.Zones[prev].HubPos) < 185 {
+						prefSpread += 95
 					}
-					if zp.Zones[b].HubPos.Dist(zp.Zones[prev].HubPos) < 180 {
-						prefSpread += 90
+					if zp.Zones[b].HubPos.Dist(zp.Zones[prev].HubPos) < 185 {
+						prefSpread += 95
 					}
 				}
-				// Encourage pair 0 to be relatively accessible, later pairs mid-map.
-				orderWeight := 0.25
-				if k == 0 {
-					orderWeight = 0.55
+				riverPen := 0.0
+				if rivA != rivB {
+					riverPen = 280.0
 				}
-				cost := diff*2.4 + avg*orderWeight + prefSpread
+				// Strongly discourage placing a player's "own" factory on the enemy side of the midline.
+				halfPen := 0.0
+				if pA > 0.52 {
+					halfPen += (pA - 0.52) * 500.0
+				}
+				if pB < 0.48 {
+					halfPen += (0.48 - pB) * 500.0
+				}
+				orderWeight := 0.22
+				if pairIdx == 0 {
+					orderWeight = 0.50
+				}
+				cost := ownDiff*3.4 + oppDiff*1.8 + depthDiff*260.0 + avgOwn*orderWeight + prefSpread + riverPen + halfPen
 				if cost < bestCost {
 					bestCost = cost
 					bestA, bestB = a, b
@@ -626,39 +679,99 @@ func assignBalancedFactories(zp *zonePartition, hq0, hq1 int, dist0, dist1 []flo
 			}
 		}
 		if bestA < 0 || bestB < 0 {
-			break
+			return false
 		}
 		used[bestA] = true
 		used[bestB] = true
 		chosen = append(chosen, bestA, bestB)
-		chosenKinds = append(chosenKinds, pairTypes[k], pairTypes[k])
+		chosenKinds = append(chosenKinds, kind, kind)
+		return true
 	}
 
-	// If odd factory count (or remaining slots), place contested middle factory(s) minimizing |dist0 - dist1|.
-	for len(chosen) < target {
+	// Assign matched pairs (1 per side, identical factory kind).
+	pairs := target / 2
+	for k := 0; k < pairs; k++ {
+		kind := "vehicle"
+		if k%2 == 1 {
+			kind = "robot"
+		}
+		if !pickPair(k, kind) {
+			break
+		}
+	}
+
+	// Handle odd factory slot ONLY if a genuinely equidistant central contested zone exists!
+	if len(chosen) < target {
 		bestZ := -1
 		bestScore := 1e18
 		for _, z := range neutrals {
 			if used[z] {
 				continue
 			}
-			diff := math.Abs(dist0[z] - dist1[z])
-			score := diff + rng.Range(0, 15)
+			maxD := math.Max(1.0, math.Max(dist0[z], dist1[z]))
+			relDiff := math.Abs(dist0[z]-dist1[z]) / maxD
+			riv0 := segmentCrossesRiver(hq0Pos, zp.Zones[z].HubPos, zp.Skeleton.Rivers)
+			riv1 := segmentCrossesRiver(hq1Pos, zp.Zones[z].HubPos, zp.Skeleton.Rivers)
+			pf := projFrac(zp.Zones[z].HubPos)
+			isGenuineCenter := relDiff <= 0.10 &&
+				dist0[z] <= hqGraphDist*0.82 && dist1[z] <= hqGraphDist*0.82 &&
+				pf >= 0.34 && pf <= 0.66 &&
+				riv0 == riv1
+			if !isGenuineCenter {
+				continue
+			}
+			score := relDiff*400.0 + math.Abs(pf-0.5)*150.0 + 0.2*(dist0[z]+dist1[z]) + rng.Range(0, 10)
 			if score < bestScore {
 				bestScore = score
 				bestZ = z
 			}
 		}
-		if bestZ < 0 {
-			break
+
+		if bestZ >= 0 {
+			used[bestZ] = true
+			kind := "vehicle"
+			if (len(chosen)/2)%2 == 1 {
+				kind = "robot"
+			}
+			chosen = append(chosen, bestZ)
+			chosenKinds = append(chosenKinds, kind)
+		} else if p.FactoryCount == 0 {
+			// Auto factory count with NO true contested center zone: add a balanced pair instead of
+			// dumping an unfair odd factory into one player's half (if room), else stay strictly even!
+			if len(chosen)+2 <= len(neutrals) {
+				kind := "vehicle"
+				if (len(chosen)/2)%2 == 1 {
+					kind = "robot"
+				}
+				pickPair(len(chosen)/2, kind)
+			}
+		} else {
+			// Explicit odd p.FactoryCount requested: fall back to closest-to-equidistant unused zone.
+			for len(chosen) < target {
+				fbZ := -1
+				fbScore := 1e18
+				for _, z := range neutrals {
+					if used[z] {
+						continue
+					}
+					sc := math.Abs(dist0[z]-dist1[z]) + math.Abs(projFrac(zp.Zones[z].HubPos)-0.5)*300.0
+					if sc < fbScore {
+						fbScore = sc
+						fbZ = z
+					}
+				}
+				if fbZ < 0 {
+					break
+				}
+				used[fbZ] = true
+				kind := "vehicle"
+				if len(chosen)%2 == 1 {
+					kind = "robot"
+				}
+				chosen = append(chosen, fbZ)
+				chosenKinds = append(chosenKinds, kind)
+			}
 		}
-		used[bestZ] = true
-		kind := "vehicle"
-		if len(chosen)%2 == 1 {
-			kind = "robot"
-		}
-		chosen = append(chosen, bestZ)
-		chosenKinds = append(chosenKinds, kind)
 	}
 
 	for i, zid := range chosen {
@@ -738,12 +851,14 @@ func assignBalancedPOIZones(zp *zonePartition, hq0, hq1 int, dist0, dist1 []floa
 }
 
 // evaluateGraphFairness returns a [0..1] fairness score comparing HQ0 vs HQ1 expansion curves
-// across factory travel times, early flag timings, discounted economic reach, and vehicle access.
+// across factory half-count/type parity, factory travel times, early flag timings, economic reach, and vehicle access.
 func evaluateGraphFairness(zp *zonePartition, hq0, hq1 int, dist0, dist1 []float64, vehZones []int) float64 {
-	// 1. Discounted economic reach (closer sectors & factories worth exponentially more early game).
+	// 1. Discounted economic reach & strict factory half-count + type parity.
 	var reach0, reach1 float64
 	var facD0, facD1 []float64
 	var flagD0, flagD1 []float64
+	blueFac, redFac := 0, 0
+	blueVeh, redVeh, blueRob, redRob := 0, 0, 0, 0
 	const tau = 420.0
 	for i, z := range zp.Zones {
 		if i == hq0 || i == hq1 {
@@ -751,29 +866,49 @@ func evaluateGraphFairness(zp *zonePartition, hq0, hq1 int, dist0, dist1 []float
 		}
 		val := 1.0
 		if z.HasFactory {
-			val = 2.6
+			val = 2.8
 			facD0 = append(facD0, dist0[i])
 			facD1 = append(facD1, dist1[i])
+			if dist0[i] < dist1[i]*0.92 {
+				blueFac++
+				if z.FactoryKind == "robot" {
+					blueRob++
+				} else {
+					blueVeh++
+				}
+			} else if dist1[i] < dist0[i]*0.92 {
+				redFac++
+				if z.FactoryKind == "robot" {
+					redRob++
+				} else {
+					redVeh++
+				}
+			}
 		}
 		flagD0 = append(flagD0, dist0[i])
 		flagD1 = append(flagD1, dist1[i])
 		reach0 += val * math.Exp(-dist0[i]/tau)
 		reach1 += val * math.Exp(-dist1[i]/tau)
 	}
-	reachParity := 1.0 - math.Abs(reach0-reach1)/math.Max(1e-6, reach0+reach1)*2.2
+	reachParity := 1.0 - math.Abs(reach0-reach1)/math.Max(1e-6, reach0+reach1)*2.4
 
-	// 2. Nearest factory travel-time parity.
+	// 2. Full factory travel-time parity across ALL factories (every sorted expansion slot).
 	sort.Float64s(facD0)
 	sort.Float64s(facD1)
 	facParity := 1.0
 	if len(facD0) > 0 && len(facD1) > 0 {
-		k := minInt(2, len(facD0))
 		var sumDiff, sumBase float64
-		for i := 0; i < k; i++ {
-			sumDiff += math.Abs(facD0[i] - facD1[i])
-			sumBase += 0.5*(facD0[i]+facD1[i]) + 80.0
+		maxRel := 0.0
+		for i := 0; i < len(facD0); i++ {
+			diff := math.Abs(facD0[i] - facD1[i])
+			base := 0.5*(facD0[i]+facD1[i]) + 80.0
+			sumDiff += diff
+			sumBase += base
+			if r := diff / base; r > maxRel {
+				maxRel = r
+			}
 		}
-		facParity = 1.0 - (sumDiff/sumBase)*2.5
+		facParity = 1.0 - (sumDiff/sumBase)*2.6 - math.Max(0, maxRel-0.14)*1.5
 	}
 
 	// 3. Nearest 3 flags travel-time parity.
@@ -801,10 +936,17 @@ func evaluateGraphFairness(zp *zonePartition, hq0, hq1 int, dist0, dist1 []float
 		vehParity = 1.0 - math.Abs(v0-v1)/math.Max(1e-6, v0+v1)*1.8
 	}
 
-	score := 0.35*vec.Clamp(reachParity, 0, 1) +
-		0.35*vec.Clamp(facParity, 0, 1) +
-		0.20*vec.Clamp(flagParity, 0, 1) +
+	score := 0.30*vec.Clamp(reachParity, 0, 1) +
+		0.45*vec.Clamp(facParity, 0, 1) +
+		0.15*vec.Clamp(flagParity, 0, 1) +
 		0.10*vec.Clamp(vehParity, 0, 1)
+
+	// Critical invariant: mismatched factory half counts or factory kinds heavily penalize candidate score.
+	if blueFac != redFac {
+		score *= 0.15
+	} else if blueVeh != redVeh || blueRob != redRob {
+		score *= 0.35
+	}
 	return vec.Clamp(score, 0, 1)
 }
 

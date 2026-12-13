@@ -27,6 +27,7 @@ const (
 	SurfMarsh    uint8 = 10
 	SurfConcrete uint8 = 11
 	SurfScorched uint8 = 12
+	SurfSwamp    uint8 = 13
 )
 
 // RefineConfig configures the sketch-to-map refiner.
@@ -165,7 +166,6 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 			if hasHybridBox && (fx < hx0W || fx > hx1W || fy < hy0W || fy > hy1W) {
 				effSym = mapfmt.SymmetryRot180
 			}
-			sx, sy := canonicalCoords(fx, fy, w, h, effSym)
 			// Dampen warp smoothly near map borders, hybrid central frame, marker pads, and ramp centres.
 			damp := borderDamp(fx, fy, w, h, cs*0.65)
 			if hasHybridBox {
@@ -186,20 +186,38 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 			damp *= markerWarpField[idx]
 			damp *= 0.15 + 0.85*rampWarpField[idx]
 
-			dxMacro := FBM2D(sx*macroWarpFreq, sy*macroWarpFreq, cfg.Seed+17, 3) * macroWarpAmp
-			dyMacro := FBM2D(sx*macroWarpFreq+31.7, sy*macroWarpFreq-19.3, cfg.Seed+53, 3) * macroWarpAmp
-			dxDetail := FBM2D((sx+dxMacro*0.5)*detailWarpFreq+13.1, (sy+dyMacro*0.5)*detailWarpFreq-7.9, cfg.Seed+89, 2) * detailWarpAmp
-			dyDetail := FBM2D((sx+dxMacro*0.5)*detailWarpFreq-23.4, (sy+dyMacro*0.5)*detailWarpFreq+17.2, cfg.Seed+131, 2) * detailWarpAmp
+			// Evaluate warp smoothly with exact symmetry (for Rot180, an odd vector field
+			// 0.5*(w(x,y) - w(W-x,H-y)) is C-infinity smooth across x=W/2 AND bit-exact rot180).
+			var dx, dy float64
+			if effSym == mapfmt.SymmetryRot180 {
+				rawWarp := func(px, py float64) (float64, float64) {
+					dxM := FBM2D(px*macroWarpFreq, py*macroWarpFreq, cfg.Seed+17, 3) * macroWarpAmp
+					dyM := FBM2D(px*macroWarpFreq+31.7, py*macroWarpFreq-19.3, cfg.Seed+53, 3) * macroWarpAmp
+					dxD := FBM2D((px+dxM*0.5)*detailWarpFreq+13.1, (py+dyM*0.5)*detailWarpFreq-7.9, cfg.Seed+89, 2) * detailWarpAmp
+					dyD := FBM2D((px+dxM*0.5)*detailWarpFreq-23.4, (py+dyM*0.5)*detailWarpFreq+17.2, cfg.Seed+131, 2) * detailWarpAmp
+					return dxM + dxD, dyM + dyD
+				}
+				rx1, ry1 := rawWarp(fx, fy)
+				rx2, ry2 := rawWarp(float64(w)-fx, float64(h)-fy)
+				dx = 0.5 * (rx1 - rx2) * damp
+				dy = 0.5 * (ry1 - ry2) * damp
+			} else {
+				sx, sy := canonicalCoords(fx, fy, w, h, effSym)
+				dxMacro := FBM2D(sx*macroWarpFreq, sy*macroWarpFreq, cfg.Seed+17, 3) * macroWarpAmp
+				dyMacro := FBM2D(sx*macroWarpFreq+31.7, sy*macroWarpFreq-19.3, cfg.Seed+53, 3) * macroWarpAmp
+				dxDetail := FBM2D((sx+dxMacro*0.5)*detailWarpFreq+13.1, (sy+dyMacro*0.5)*detailWarpFreq-7.9, cfg.Seed+89, 2) * detailWarpAmp
+				dyDetail := FBM2D((sx+dxMacro*0.5)*detailWarpFreq-23.4, (sy+dyMacro*0.5)*detailWarpFreq+17.2, cfg.Seed+131, 2) * detailWarpAmp
 
-			dx := (dxMacro + dxDetail) * damp
-			dy := (dyMacro + dyDetail) * damp
+				dx = (dxMacro + dxDetail) * damp
+				dy = (dyMacro + dyDetail) * damp
+				// Flip warp vector components for mirrored halves so geometry stays strictly symmetric.
+				dx, dy = reflectWarp(dx, dy, fx, fy, w, h, effSym)
+			}
 			if wLen := math.Hypot(dx, dy); wLen > maxWarpLen {
 				scale := maxWarpLen / wLen
 				dx *= scale
 				dy *= scale
 			}
-			// Flip warp vector components for mirrored halves so geometry stays strictly symmetric.
-			dx, dy = reflectWarp(dx, dy, fx, fy, w, h, effSym)
 
 			wx := vec.Clamp(fx+dx, 0, float64(w)-0.001)
 			wy := vec.Clamp(fy+dy, 0, float64(h)-0.001)
@@ -344,17 +362,16 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 				continue
 			}
 			fx := float64(x) + 0.5
-			sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
 			// Keep marker pads and ramp openings calm so bases sit flat and ramp mouths stay clean.
 			padFactor := markerBumpField[idx] * rampBumpField[idx]
 			// Broad macro-undulation + medium swells + fine organic surface variation
-			macro := FBM2D(sx*macroUndulFreq-11.3, sy*macroUndulFreq+23.7, cfg.Seed+197, 3) * 1.25
-			swell := FBM2D(sx*swellFreq+19.1, sy*swellFreq-14.3, cfg.Seed+233, 3) * 0.68
-			bump := FBM2D(sx*bumpFreq, sy*bumpFreq, cfg.Seed+211, 2) * 0.30
+			macro := symFBM2D(fx, fy, macroUndulFreq, -11.3, 23.7, cfg.Seed+197, 3, w, h, exp.Symmetry) * 1.25
+			swell := symFBM2D(fx, fy, swellFreq, 19.1, -14.3, cfg.Seed+233, 3, w, h, exp.Symmetry) * 0.68
+			bump := symFBM2D(fx, fy, bumpFreq, 0, 0, cfg.Seed+211, 2, w, h, exp.Symmetry) * 0.30
 			n := vec.Clamp(macro+swell+bump, -1.65, 1.85) * padFactor
 			if hw := hillWeight[idx]; hw > 0.001 {
 				// Smooth rolling hill / foothill knoll relief in 'h' regions
-				hill := FBM2D(sx*hillFreq+7.1, sy*hillFreq+13.9, cfg.Seed+307, 3) * 2.45
+				hill := symFBM2D(fx, fy, hillFreq, 7.1, 13.9, cfg.Seed+307, 3, w, h, exp.Symmetry) * 2.45
 				n += hill * hw * padFactor
 			}
 			nh := heights[idx] + n
@@ -489,8 +506,7 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 
 			// Volcanic / lava margin: charred scorched-earth rim around lava fissures and pools.
 			if lavaDist != nil && lavaDist[pIdx] > 0 && lavaDist[pIdx] <= 8 {
-				sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
-				ashN := FBM2D(sx*ashNoiseFreq+5.7, sy*ashNoiseFreq-11.3, cfg.Seed+641, 2) * 2.4
+				ashN := symFBM2D(fx, fy, ashNoiseFreq, 5.7, -11.3, cfg.Seed+641, 2, w, h, exp.Symmetry) * 2.4
 				if float64(lavaDist[pIdx]) <= 5.2+ashN {
 					surfaces[sIdx] = SurfScorched
 					continue
@@ -500,8 +516,7 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 			// Organic shoreline fringes: natural sand beaches alternating with boggy marsh/mud wetlands.
 			if waterDist != nil && waterDist[pIdx] > 0 && waterDist[pIdx] <= 7 && hVal < cfg.WaterLevel+3.2 && slope <= cfg.GentleMaxSlope {
 				if exp.Biome == "temperate" || exp.Biome == "zstyle" {
-					sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
-					shN := FBM2D(sx*shoreNoiseFreq-9.3, sy*shoreNoiseFreq+14.7, cfg.Seed+613, 2)
+					shN := symFBM2D(fx, fy, shoreNoiseFreq, -9.3, 14.7, cfg.Seed+613, 2, w, h, exp.Symmetry)
 					if shN > 0.14 && hVal < cfg.WaterLevel+2.6 {
 						surfaces[sIdx] = SurfMarsh
 						continue
@@ -515,8 +530,7 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 						continue
 					}
 				} else if exp.Biome == "desert" {
-					sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
-					shN := FBM2D(sx*shoreNoiseFreq-9.3, sy*shoreNoiseFreq+14.7, cfg.Seed+613, 2)
+					shN := symFBM2D(fx, fy, shoreNoiseFreq, -9.3, 14.7, cfg.Seed+613, 2, w, h, exp.Symmetry)
 					if shN > 0.24 && waterDist[pIdx] <= 4 && hVal < cfg.WaterLevel+2.5 {
 						surfaces[sIdx] = SurfMarsh
 						continue
@@ -529,8 +543,7 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 			}
 
 			if (exp.Biome == "temperate" || exp.Biome == "zstyle") && hVal >= snowLine-1.5 {
-				sx, sy := canonicalCoords(fx, fy, w, h, exp.Symmetry)
-				sn := FBM2D(sx*snowNoiseFreq, sy*snowNoiseFreq, cfg.Seed+419, 2) * 1.4
+				sn := symFBM2D(fx, fy, snowNoiseFreq, 0, 0, cfg.Seed+419, 2, w, h, exp.Symmetry) * 1.4
 				if hVal+sn >= snowLine {
 					surfaces[sIdx] = SurfSnow
 					continue
@@ -2580,6 +2593,21 @@ func localMaxSlope(heights []float32, w, h, x, y int) float64 {
 	gx := float64(heights[y*w+x1]-heights[y*w+x0]) / float64(maxInt(1, x1-x0))
 	gy := float64(heights[y1*w+x]-heights[y0*w+x]) / float64(maxInt(1, y1-y0))
 	return math.Hypot(gx, gy)
+}
+
+// symFBM2D evaluates FBM2D with exact continuous symmetry across the entire map.
+// Unlike folding x > W/2 to (W-x, H-y) — which introduces a vertical jump seam along x = W/2
+// under SymmetryRot180 — averaging f(x,y) and f(W-x,H-y) is C-infinity smooth everywhere
+// and bit-exact under 180-degree rotation.
+func symFBM2D(fx, fy, freq, offX, offY float64, seed int64, octaves, w, h int, sym mapfmt.Symmetry) float64 {
+	if sym == mapfmt.SymmetryRot180 {
+		fw, fh := float64(w), float64(h)
+		v1 := FBM2D(fx*freq+offX, fy*freq+offY, seed, octaves)
+		v2 := FBM2D((fw-fx)*freq+offX, (fh-fy)*freq+offY, seed, octaves)
+		return 0.5 * (v1 + v2)
+	}
+	sx, sy := canonicalCoords(fx, fy, w, h, sym)
+	return FBM2D(sx*freq+offX, sy*freq+offY, seed, octaves)
 }
 
 func canonicalCoords(x, y float64, w, h int, sym mapfmt.Symmetry) (float64, float64) {

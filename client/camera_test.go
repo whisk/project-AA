@@ -7,6 +7,7 @@ import (
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/sim/terrain"
+	"github.com/whisk/project-aa/vec"
 )
 
 func TestCameraPickingTopDownAndTilted(t *testing.T) {
@@ -59,5 +60,35 @@ func TestCameraPickingTopDownAndTilted(t *testing.T) {
 	camClamp.Clamp()
 	if camClamp.PitchDeg != MaxCameraPitchDeg {
 		t.Fatalf("expected pitch clamped to %.0f, got %.1f", MaxCameraPitchDeg, camClamp.PitchDeg)
+	}
+}
+
+func TestDefaultHQCameraPosSelectsPlayerZeroRegardlessOfOrder(t *testing.T) {
+	bluePos := vec.V2(40, 60)
+	redPos := vec.V2(460, 440)
+	ter := &terrain.Terrain{
+		Width:  512,
+		Height: 512,
+		Meta: mapfmt.MapMeta{
+			// Intentionally list Red (Player 1) before Blue (Player 0).
+			HQs: []mapfmt.HQSpec{
+				{Player: 1, SectorID: 0, Pos: redPos},
+				{Player: 0, SectorID: 5, Pos: bluePos},
+			},
+		},
+	}
+
+	got, ok := DefaultHQCameraPos(ter, 0)
+	if !ok {
+		t.Fatalf("DefaultHQCameraPos(ter, 0) returned ok=false")
+	}
+	if got.Dist(bluePos) > 15.0 || got.Dist(bluePos) < 13.0 {
+		t.Fatalf("expected camera near Blue HQ (%.1f, %.1f) nudged 14u inward, got (%.1f, %.1f) (distBlue=%.1f, distRed=%.1f)",
+			bluePos.X, bluePos.Y, got.X, got.Y, got.Dist(bluePos), got.Dist(redPos))
+	}
+	// Must nudge inward toward map center (256, 256), so both X and Y should increase from (40, 60).
+	if got.X <= bluePos.X || got.Y <= bluePos.Y {
+		t.Fatalf("expected inward nudge toward center (256,256), got (%.1f, %.1f) from (%.1f, %.1f)",
+			got.X, got.Y, bluePos.X, bluePos.Y)
 	}
 }

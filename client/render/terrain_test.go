@@ -201,6 +201,7 @@ func TestAll13SurfacesDistinctAndTactile(t *testing.T) {
 		"scorched",
 		"water",
 		"lava",
+		"swamp",
 	}
 
 	type swatchStats struct {
@@ -379,4 +380,129 @@ func rgbDist(a, b [3]float64) float64 {
 	dg := a[1] - b[1]
 	db := a[2] - b[2]
 	return math.Sqrt(dr*dr + dg*dg + db*db)
+}
+
+// TestShorelineAlbedoContinuityProperties verifies that sloped sandy and rocky shorelines render
+// smoothly across WaterLevel without axis-aligned 2u cell-boundary dark silt cliffs or green grass
+// rims bleeding along rocky/sandy waterlines.
+func TestShorelineAlbedoContinuityProperties(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded failed: %v", err)
+	}
+	waterID, ok := gd.Surfaces.SurfaceID("water")
+	if !ok {
+		t.Fatal("missing water surface")
+	}
+	sandID, ok := gd.Surfaces.SurfaceID("sand")
+	if !ok {
+		t.Fatal("missing sand surface")
+	}
+	rockID, ok := gd.Surfaces.SurfaceID("rock")
+	if !ok {
+		t.Fatal("missing rock surface")
+	}
+
+	const W, H = 48, 48
+	const wl = 2.0
+
+	for _, tc := range []struct {
+		name    string
+		beachID uint8
+	}{
+		{"sand_shore", sandID},
+		{"rock_shore", rockID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ter := makeTestTerrain(t, W, H, "abandoned_earth", wl, 4.0, tc.beachID, gd)
+			// Build a smooth gently sloped curved coastline crossing WaterLevel around x ≈ 24.
+			for y := 0; y < H; y++ {
+				coastX := 24.0 + 3.2*math.Sin(float64(y)*0.22)
+				for x := 0; x < W; x++ {
+					dist := coastX - float64(x) // >0 dry land on left, <0 water on right
+					ter.Heights[y*W+x] = float32(wl + dist*0.22)
+				}
+			}
+			for cy := 0; cy < ter.SurfRows; cy++ {
+				wy0, wy1 := cy*2, min(H-1, cy*2+1)
+				for cx := 0; cx < ter.SurfCols; cx++ {
+					wx0, wx1 := cx*2, min(W-1, cx*2+1)
+					hAvg := 0.25 * (float64(ter.Heights[wy0*W+wx0]) + float64(ter.Heights[wy0*W+wx1]) +
+						float64(ter.Heights[wy1*W+wx0]) + float64(ter.Heights[wy1*W+wx1]))
+					if hAvg < wl {
+						ter.Surfaces[cy*ter.SurfCols+cx] = waterID
+					} else {
+						ter.Surfaces[cy*ter.SurfCols+cx] = tc.beachID
+					}
+				}
+			}
+
+			img := buildBaseAlbedoImage(ter, gd)
+			scale := terrainAlbedoScale(W, H)
+
+			// 1. Check horizontal continuity across the waterline and shallow zone:
+			// average 3-row strip smooths out intentional 1-texel rock crevice grain while immediately
+			// catching any axis-aligned 2u cell-boundary sand->silt step discontinuity!
+			maxStep := 0.0
+			var maxTx, maxTy int
+			var maxH float64
+			var maxPrev, maxCur [3]float64
+			greenRimViolations := 0
+			drySiltViolations := 0
+			for ty := 8 * scale; ty < (H-8)*scale; ty++ {
+				wy := (float64(ty) + 0.5) / float64(scale)
+				var prev [3]float64
+				hasPrev := false
+				for tx := 14 * scale; tx < 34*scale; tx++ {
+					wx := (float64(tx) + 0.5) / float64(scale)
+					hVal := sampleHeightFast(ter.Heights, W, H, wx, wy)
+					c := img.RGBAAt(tx, ty)
+					cur := [3]float64{float64(c.R), float64(c.G), float64(c.B)}
+
+					// 3-texel vertical average along coastline isolates macroscopic shoreline jumps from micro-grain.
+					cUp := img.RGBAAt(tx, ty-1)
+					cDn := img.RGBAAt(tx, ty+1)
+					avgCur := [3]float64{
+						(float64(cUp.R) + float64(c.R) + float64(cDn.R)) / 3.0,
+						(float64(cUp.G) + float64(c.G) + float64(cDn.G)) / 3.0,
+						(float64(cUp.B) + float64(c.B) + float64(cDn.B)) / 3.0,
+					}
+					if hasPrev && hVal >= wl-1.2 && hVal <= wl+0.45 {
+						d := rgbDist(prev, avgCur)
+						if d > maxStep {
+							maxStep = d
+							maxTx, maxTy, maxH, maxPrev, maxCur = tx, ty, hVal, prev, avgCur
+						}
+					}
+					prev = avgCur
+					hasPrev = true
+
+					// 2. No green-grass rim bleeding onto rocky or sandy waterlines.
+					if hVal >= wl-0.25 && hVal <= wl+0.60 {
+						greenExcess := cur[1] - math.Max(cur[0], cur[2])
+						if greenExcess > 10.0 {
+							greenRimViolations++
+						}
+					}
+					// 3. Dry sandy beach right up to WaterLevel must remain warm sand (never dark blue-grey silt).
+					if tc.beachID == sandID && hVal >= wl+0.02 && hVal <= wl+0.80 {
+						if cur[0] < cur[2]+8.0 || cur[0] < 105.0 {
+							drySiltViolations++
+						}
+					}
+				}
+			}
+
+			if maxStep > 64.0 {
+				t.Errorf("%s: sharp shoreline albedo discontinuity at tx=%d ty=%d hVal=%.3f prev=%v cur=%v (max step=%.1f RGB, want <= 64)",
+					tc.name, maxTx, maxTy, maxH, maxPrev, maxCur, maxStep)
+			}
+			if greenRimViolations > 0 {
+				t.Errorf("%s: found %d waterline texels with green grass hue bleed", tc.name, greenRimViolations)
+			}
+			if drySiltViolations > 0 {
+				t.Errorf("%s: found %d dry sandy shoreline texels snapped to dark silt", tc.name, drySiltViolations)
+			}
+		})
+	}
 }

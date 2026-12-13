@@ -134,35 +134,65 @@ func buildSettlements(zp *zonePartition, gm graphMetrics, tf *terrainFields, rn 
 		}
 		z.CompoundAngle = ang
 
-		// Decide target total buildings in this zone's urban compound scaled by CityAmount and zone space.
-		// Buildings stay concentrated in the zone center or nearby via structured street blocks.
-		zoneScale := vec.Clamp(math.Sqrt(z.Area)/220.0, 0.65, 1.35)
+		// Decide target total buildings in this zone scaled by CityAmount and zone space.
+		// Zones naturally vary across empty countryside (0 buildings, no plaza), small 1-2 building
+		// outposts, and full multi-building towns/industrial complexes (keeping max count ~8 at 0.50).
+		zoneScale := vec.Clamp(math.Sqrt(z.Area)/220.0, 0.72, 1.25)
+		maxTown := clampInt(int(math.Round(vec.Lerp(2.0, 14.0, p.CityAmount)*zoneScale)), 2, 14)
 		var targetTotal int
 		if z.HomePlayer >= 0 {
-			// HQ + 2..7 nearby support buildings/ruins
-			targetTotal = 1 + clampInt(int(math.Round(vec.Lerp(1.0, 7.0, p.CityAmount)*zoneScale)), 1, 7)
+			// HQ + modest 0..2 support buildings at 0.50 (up to 5 at 1.0).
+			extra := clampInt(int(math.Round(vec.Lerp(0.0, 5.0, p.CityAmount)*rng.Range(0.20, 0.90)*zoneScale)), 0, 5)
+			targetTotal = 1 + extra
 		} else if z.HasFactory {
-			// Factory + 2..11 closely grouped compound buildings/ruins (future multi-building factory complex!)
-			base := vec.Lerp(2.0, 12.0, p.CityAmount) * zoneScale
-			targetTotal = clampInt(int(math.Round(base+rng.Range(-0.8, 0.9))), 2, 12)
+			// Factory complex: ranges from compact 1-3 building depot to full multi-building industrial plant.
+			if p.CityAmount < 0.08 {
+				targetTotal = 1
+			} else if rng.Chance(vec.Lerp(0.72, 0.18, p.CityAmount)) {
+				targetTotal = 2 + rng.Intn(2) // factory + 1..2 nearby buildings
+			} else {
+				targetTotal = clampInt(int(math.Round(vec.Lerp(3.0, float64(maxTown), rng.Range(0.30, 1.0)))), 3, maxTown)
+			}
 		} else {
-			// Non-factory European town / village around zone center: 1..14 varied buildings scaled by CityAmount
-			base := vec.Lerp(1.5, 13.5, p.CityAmount) * zoneScale
-			targetTotal = clampInt(int(math.Round(base+rng.Range(-0.9, 1.0))), 1, 14)
+			// Non-factory neutral zones: mix of open rural countryside (0 buildings), 1-2 building outposts,
+			// and occasional full abandoned towns up to maxTown.
+			emptyProb := vec.Clamp(vec.Lerp(0.85, 0.06, p.CityAmount), 0.05, 0.92)
+			outpostProb := vec.Clamp(vec.Lerp(0.12, 0.28, p.CityAmount), 0.10, 0.34)
+			roll := rng.Float64()
+			switch {
+			case p.CityAmount < 0.05 || roll < emptyProb:
+				targetTotal = 0 // open countryside zone — no city, no concrete plaza!
+			case roll < emptyProb+outpostProb:
+				targetTotal = 1 + rng.Intn(2) // small 1-2 building outpost/depot
+			default:
+				targetTotal = clampInt(int(math.Round(vec.Lerp(3.0, float64(maxTown), rng.Range(0.25, 1.0)))), 3, maxTown)
+			}
 		}
 
-		// Flatten compound yard smoothly to local hub elevation so the town sits on level ground.
-		hx := clampInt(int(hub.X), 0, W-1)
-		hy := clampInt(int(hub.Y), 0, H-1)
-		hubH := math.Max(waterLevel+1.4, float64(tf.Heights[hy*W+hx]))
-		citySpanFrac := vec.Clamp(float64(targetTotal)/12.0, 0, 1)
-		plazaHW := vec.Lerp(18.0, 48.0, citySpanFrac)
-		plazaHH := vec.Lerp(16.0, 42.0, citySpanFrac)
-		flatR := math.Hypot(plazaHW, plazaHH) + 12.0
-		flattenCompoundYard(tf.Heights, W, H, hub, flatR, flatR+24.0, hubH, waterLevel)
+		// Flatten and pave compound yard only when this zone actually has buildings/HQ/factory.
+		var plazaHW, plazaHH float64
+		if targetTotal > 0 {
+			hx := clampInt(int(hub.X), 0, W-1)
+			hy := clampInt(int(hub.Y), 0, H-1)
+			hubH := math.Max(waterLevel+1.4, float64(tf.Heights[hy*W+hx]))
+			if targetTotal <= 2 {
+				plazaHW = vec.Lerp(14.0, 20.0, float64(targetTotal-1))
+				plazaHH = vec.Lerp(12.0, 18.0, float64(targetTotal-1))
+			} else {
+				citySpanFrac := vec.Clamp(float64(targetTotal-2)/10.0, 0, 1)
+				plazaHW = vec.Lerp(22.0, 46.0, citySpanFrac)
+				plazaHH = vec.Lerp(20.0, 40.0, citySpanFrac)
+			}
+			flatR := math.Hypot(plazaHW, plazaHH) + 10.0
+			flattenCompoundYard(tf.Heights, W, H, hub, flatR, flatR+22.0, hubH, waterLevel)
 
-		// Paint weathered European concrete plaza around the compound center (more rubble wear at high WreckAmount).
-		paintConcretePlaza(tf.Surfaces, tf.Heights, rn.RoadMask, W, H, hub, plazaHW, plazaHH, ang, waterLevel, p.CityAmount, p.WreckAmount, rng)
+			// Lone 1-2 building rural outposts sometimes sit directly on grass without a paved plaza.
+			if targetTotal >= 3 || z.HomePlayer >= 0 || z.HasFactory || rng.Chance(0.55) {
+				paintCompoundPlaza(tf.Surfaces, tf.Heights, rn.RoadMask, W, H, hub, plazaHW, plazaHH, ang, waterLevel, p.CityAmount, p.WreckAmount, p.TreeAmount, rng)
+			} else {
+				plazaHW, plazaHH = 0, 0
+			}
+		}
 
 		site := compoundSite{
 			ZoneID:     zi,
@@ -231,107 +261,199 @@ func buildSettlements(zp *zonePartition, gm graphMetrics, tf *terrainFields, rn 
 			placedInZone++
 		}
 
-		// 2. Place varied-footprint buildings & ruins on a structured European street-block grid
-		// centered on the zone hub/crossroads (pitch 28u guarantees >= 14.5u XL-safe avenues between
-		// every adjacent pair of buildings while packing rich cohesive towns near the zone center!).
-		// Higher WreckAmount progressively turns intact abandoned "building"s into shattered "ruin"s.
+		// 2. Place varied non-residential industrial/commercial/office structures on a structured urban
+		// grid centered on the zone hub (pitch 30.5u guarantees >= 14.5u XL-safe avenues between every
+		// adjacent building pair, including long warehouses and L/cross complexes).
+		// Each archetype (Variant 0..8) exists in 3 matched stages:
+		//   "building" (intact abandoned) -> "ruin" (half-collapsed) -> "foundation" (slab/fundament).
+		// Higher WreckAmount progressively shifts buildings into ruins and bare foundations.
 		type bFootprint struct {
+			variant int
 			hw, hh  float64
 			bHeight float64
 			rHeight float64
+			fHeight float64
 		}
 		footprints := []bFootprint{
-			{6.0, 4.4, 9.2, 7.2},  // European townhouse / block
-			{7.2, 4.6, 10.0, 7.6}, // long industrial hall / warehouse
-			{5.2, 4.8, 8.6, 6.8},  // square manor / substation
-			{4.6, 3.8, 7.8, 6.2},  // corner cottage / annex
-			{6.4, 5.0, 9.6, 7.4},  // civic building / depot
+			{0, 6.2, 4.6, 9.4, 6.8, 1.15},  // 0: Precast Concrete Office Block
+			{1, 7.3, 4.9, 8.6, 6.2, 1.10},  // 1: Wide-Span Industrial Hangar
+			{2, 6.9, 5.0, 9.0, 6.5, 1.15},  // 2: Sawtooth Factory Plant
+			{3, 5.4, 4.7, 13.6, 9.0, 1.20}, // 3: Tall Commercial / Research Office Slab
+			{4, 6.5, 4.8, 9.6, 6.6, 1.05},  // 4: Construction Yard / Concrete Gantry Frame
+			{5, 2.6, 2.2, 3.6, 2.6, 0.75},  // 5: Tiny Checkpoint / Guard Booth / Utility Kiosk
+			{6, 9.8, 3.8, 7.4, 5.4, 1.05},  // 6: Long Logistics Warehouse / Freight Hall
+			{7, 7.0, 6.6, 9.6, 6.8, 1.15},  // 7: L-Shaped Industrial Wing / Admin Complex
+			{8, 7.2, 7.2, 10.4, 7.2, 1.15}, // 8: Cross-Shaped (+) Research / Command Facility
 		}
 
 		cAng, sAng := math.Cos(ang), math.Sin(ang)
 		ux, uy := cAng, sAng
 		vx, vy := -sAng, cAng
 
-		// Build structured urban parcel slots centered around the crossroad (half-integer offsets
-		// leave a wide >= 20u central crossroad/plaza along lx=0 and ly=0 for roads & aprons!).
-		const pitch = 28.0
+		// Collect all incoming road leg directions at this zone hub so buildings line up
+		// cleanly along real street frontages instead of fighting diagonal roads on a single grid.
+		var roadDirs []vec.Vec2
+		for _, sp := range rn.Splines {
+			if len(sp.Points) < 4 {
+				continue
+			}
+			var dir vec.Vec2
+			if sp.FromZ == zi {
+				dir = sp.Points[minInt(len(sp.Points)-1, 6)].Sub(sp.Points[0])
+			} else if sp.ToZ == zi {
+				dir = sp.Points[maxInt(0, len(sp.Points)-7)].Sub(sp.Points[len(sp.Points)-1])
+			} else {
+				continue
+			}
+			if dir.LenSq() > 4.0 {
+				roadDirs = append(roadDirs, dir.Norm())
+			}
+		}
+
+		// Build ordered street-frontage + central courtyard parcel slots:
+		//   role 0 = road-entry gatehouse/frontage, role 1 = street frontage, role 2 = courtyard wing.
+		const pitch = 30.5
 		type parcelSlot struct {
-			lx, ly float64
-			dist   float64
+			pos     vec.Vec2
+			faceAng float64
+			role    int
+			prio    float64
 		}
 		var slots []parcelSlot
+		// A) Street-frontage parcels flanking both sides of each incoming road leg.
+		for ri, rd := range roadDirs {
+			rAng := math.Atan2(rd.Y, rd.X)
+			rPerp := vec.V2(-rd.Y, rd.X)
+			for _, side := range [2]float64{-1, 1} {
+				// First frontage block right outside the junction apron (22..26u along road, 18.5u off centerline).
+				p1 := hub.Add(rd.Scale(23.5 + rng.Range(-1.5, 1.5))).Add(rPerp.Scale(side * (18.5 + rng.Range(-1.0, 1.5))))
+				role := 1
+				if ri == 0 && side > 0 && (z.HasFactory || z.HomePlayer >= 0) {
+					role = 0 // gatehouse / checkpoint booth at main compound entrance
+				}
+				slots = append(slots, parcelSlot{
+					pos:     p1,
+					faceAng: rAng,
+					role:    role,
+					prio:    18.0 + rng.Range(-4.0, 4.0),
+				})
+				// Second frontage block further along the street for multi-building towns.
+				if targetTotal >= 5 {
+					p2 := hub.Add(rd.Scale(49.0 + rng.Range(-2.0, 2.0))).Add(rPerp.Scale(side * (19.0 + rng.Range(-1.0, 1.5))))
+					slots = append(slots, parcelSlot{
+						pos:     p2,
+						faceAng: rAng,
+						role:    1,
+						prio:    44.0 + rng.Range(-5.0, 5.0),
+					})
+				}
+			}
+		}
+		// B) Structured courtyard grid slots around the central plaza with consistent inward-facing axes.
 		maxRing := 2
 		if targetTotal >= 8 {
 			maxRing = 3
 		}
 		for gy := -maxRing; gy <= maxRing; gy++ {
 			for gx := -maxRing; gx <= maxRing; gx++ {
-				// Half-pitch offset so buildings flank the central crossroad rather than blocking (0,0).
 				lx := (float64(gx) + 0.5) * pitch
 				ly := (float64(gy) + 0.5) * pitch
 				d := math.Hypot(lx, ly)
 				if d > float64(maxRing)*pitch*1.12 {
 					continue
 				}
+				// Orient courtyard flanks cleanly facing the central plaza rather than random 90-deg flips.
+				cFace := ang
+				if math.Abs(lx) > math.Abs(ly) {
+					cFace = ang + math.Pi*0.5
+				}
 				slots = append(slots, parcelSlot{
-					lx:   lx,
-					ly:   ly,
-					dist: d + rng.Range(-9.0, 9.0), // organic town silhouette growth around center
+					pos:     vec.V2(hub.X+ux*lx+vx*ly, hub.Y+uy*lx+vy*ly),
+					faceAng: cFace,
+					role:    2,
+					prio:    d + 6.0 + rng.Range(-6.0, 6.0),
 				})
 			}
 		}
-		sort.Slice(slots, func(i, j int) bool { return slots[i].dist < slots[j].dist })
+		sort.Slice(slots, func(i, j int) bool { return slots[i].prio < slots[j].prio })
 
-		// WreckAmount directly governs how many buildings have been turned into ruins:
-		// 0.0 -> 0% ruins (all intact abandoned buildings), 0.60 -> ~57% ruins, 1.0 -> ~95% ruins.
-		ruinProb := vec.Clamp(p.WreckAmount*0.95, 0.0, 0.95)
+		// WreckAmount governs structural degradation across the 3 stages:
+		//   0.00 -> 100% building, 0% ruin, 0% foundation
+		//   0.50 -> ~40% building, ~40% ruin, ~20% foundation
+		//   1.00 ->  ~8% building, ~52% ruin, ~40% foundation
+		damagedProb := vec.Clamp(p.WreckAmount*1.20, 0.0, 0.92)
+		foundationShare := vec.Lerp(0.22, 0.44, p.WreckAmount)
 
 		for _, sl := range slots {
 			if placedInZone >= targetTotal {
 				break
 			}
-			fp := footprints[rng.Intn(len(footprints))]
-			isRuin := rng.Chance(ruinProb)
+			// Match architectural archetypes sensibly to slot roles:
+			//   - Role 0 (compound entrance): compact guard booth / office kiosk
+			//   - Role 1 (street frontage): warehouses, office slabs, hangars, sawtooth plants parallel to road
+			//   - Role 2 (courtyard corners): hangars, L-wings, cross facilities, construction yards
+			var fp bFootprint
+			switch sl.role {
+			case 0:
+				fp = footprints[5] // Checkpoint / Guard Booth right beside compound road entry
+			case 1:
+				if z.HasFactory || z.HomePlayer >= 0 {
+					pool := [8]int{6, 6, 1, 2, 0, 4, 1, 6}
+					fp = footprints[pool[rng.Intn(len(pool))]]
+				} else {
+					pool := [8]int{0, 3, 6, 1, 2, 0, 3, 5}
+					fp = footprints[pool[rng.Intn(len(pool))]]
+				}
+			default:
+				if z.HasFactory || z.HomePlayer >= 0 {
+					indPool := [10]int{1, 2, 4, 6, 7, 7, 8, 1, 2, 4}
+					fp = footprints[indPool[rng.Intn(len(indPool))]]
+				} else {
+					fp = footprints[rng.Intn(len(footprints))]
+				}
+			}
+
 			obsType := "building"
 			bHeight := fp.bHeight
-			if isRuin {
-				obsType = "ruin"
-				bHeight = fp.rHeight
+			if p.WreckAmount > 0.02 && rng.Chance(damagedProb) {
+				if rng.Chance(foundationShare) {
+					obsType = "foundation"
+					bHeight = fp.fHeight
+				} else {
+					obsType = "ruin"
+					bHeight = fp.rHeight
+				}
 			}
 
-			// Subtle European street setback variation while keeping crisp urban alignment.
-			jx := rng.Range(-2.0, 2.0)
-			jy := rng.Range(-2.0, 2.0)
-			lx := sl.lx + jx
-			ly := sl.ly + jy
-			pos := vec.V2(hub.X+ux*lx+vx*ly, hub.Y+uy*lx+vy*ly)
-
-			bAng := ang
-			if rng.Chance(0.5) {
-				bAng += math.Pi * 0.5
-			}
-			if isRuin && rng.Chance(0.22) {
-				bAng += rng.Range(-0.10, 0.10)
+			// Keep crisp block alignment with only minimal ruin settling jitter.
+			pos := sl.pos.Add(vec.V2(rng.Range(-1.2, 1.2), rng.Range(-1.2, 1.2)))
+			bAng := sl.faceAng
+			if obsType == "ruin" && rng.Chance(0.14) {
+				bAng += rng.Range(-0.06, 0.06)
 			}
 
-			hw := fp.hw * rng.Range(0.90, 1.06)
-			hh := fp.hh * rng.Range(0.90, 1.06)
+			hw := fp.hw * rng.Range(0.94, 1.05)
+			hh := fp.hh * rng.Range(0.94, 1.05)
 			cand := obb2D{Center: pos, HalfW: hw, HalfH: hh, Angle: bAng}
 			if !canPlaceBuilding(cand, z, true) {
 				continue
 			}
 
-			paintBuildingFootprint(tf.Surfaces, tf.Heights, rn.RoadMask, sw, sh, W, cand, isRuin, waterLevel)
+			paintBuildingFootprint(tf.Surfaces, tf.Heights, rn.RoadMask, sw, sh, W, cand, obsType, waterLevel, rng)
+			if plazaHW > 0 {
+				paintBuildingServiceApron(tf.Surfaces, tf.Heights, rn.RoadMask, sw, sh, W, pos, hub, waterLevel)
+			}
 
 			allBuildings = append(allBuildings, cand)
 			site.Buildings = append(site.Buildings, cand)
 			res.Obstacles = append(res.Obstacles, mapfmt.ObstacleSpec{
 				ID:       res.NextObsID,
 				Type:     obsType,
+				Variant:  fp.variant,
 				Pos:      pos,
 				Rotation: bAng,
 				Scale:    math.Max(hw, hh),
-				Height:   bHeight * rng.Range(0.90, 1.12),
+				Height:   bHeight * rng.Range(0.92, 1.10),
 				Polygon:  cand.Poly(),
 			})
 			res.NextObsID++
@@ -354,10 +476,13 @@ func buildSettlements(zp *zonePartition, gm graphMetrics, tf *terrainFields, rn 
 			z.FlagPos = z.HubPos
 		}
 
-		// 4. Place subtle broken perimeter fence / wall segments along outer compound yard edges
-		// (only where they keep >= 14.5u clearance to roads, flags & buildings so units never get boxed in).
+		// 4. Place subtle broken perimeter fence / wall segments and signature industrial props
+		// (explosive fuel tanks, shipping containers, rusted cargo trucks, radio masts) along yard edges.
 		if p.CityAmount >= 0.20 && len(site.Buildings) >= 2 {
 			placeCompoundWallsAndFences(site, z, tf, rn, allBuildings, res, W, H, cfg, p.CityAmount, rng)
+		}
+		if len(site.Buildings) >= 1 && (z.HasFactory || z.HomePlayer >= 0 || len(site.Buildings) >= 3) {
+			placeCompoundLandmarks(site, z, tf, rn, allBuildings, res, W, H, cfg, rng)
 		}
 
 		z.BuildingCount = placedInZone
@@ -393,6 +518,11 @@ func buildSettlements(zp *zonePartition, gm graphMetrics, tf *terrainFields, rn 
 		res.Protected = append(res.Protected, obb2D{Center: pt, HalfW: 5.5, HalfH: 5.5, Angle: 0})
 	}
 
+	// Canonicalize HQ slice order by Player index (0 = Blue, 1 = Red) regardless of zone indices.
+	sort.Slice(res.HQs, func(i, j int) bool {
+		return res.HQs[i].Player < res.HQs[j].Player
+	})
+
 	return res
 }
 
@@ -423,7 +553,9 @@ func flattenCompoundYard(heights []float32, W, H int, center vec.Vec2, innerR, o
 	}
 }
 
-func paintConcretePlaza(surfaces []uint8, heights []float32, roadMask []uint8, W, H int, center vec.Vec2, hw, hh, ang, waterLevel, cityAmt, wreckAmt float64, rng *splitMixRNG) {
+// paintCompoundPlaza paints a weathered concrete plaza, asphalt industrial/parking yard,
+// or mixed concrete+asphalt compound yard, broken up by aggressive reclaiming grass seams.
+func paintCompoundPlaza(surfaces []uint8, heights []float32, roadMask []uint8, W, H int, center vec.Vec2, hw, hh, ang, waterLevel, cityAmt, wreckAmt, treeAmt float64, rng *splitMixRNG) {
 	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
 	padR := math.Hypot(hw, hh) + 8.0
 	cx0 := clampInt(int(center.X-padR)/2, 0, sw-1)
@@ -432,15 +564,26 @@ func paintConcretePlaza(surfaces []uint8, heights []float32, roadMask []uint8, W
 	cy1 := clampInt(int(center.Y+padR)/2, 0, sh-1)
 	c, s := math.Cos(-ang), math.Sin(-ang)
 	nSeed := int64(rng.Uint64() & 0x7fffffff)
-	// Higher WreckAmount turns more of the concrete plaza into cracked rubble.
-	rubbleThresh := vec.Lerp(0.85, 0.05, wreckAmt)
+
+	// Pick plaza surfacing style: 0 = concrete (~45%), 1 = asphalt (~35%), 2 = mixed asphalt apron + concrete core (~20%).
+	rStyle := rng.Float64()
+	plazaStyle := 0
+	if rStyle >= 0.45 && rStyle < 0.80 {
+		plazaStyle = 1
+	} else if rStyle >= 0.80 {
+		plazaStyle = 2
+	}
+
+	rubbleThresh := vec.Lerp(0.88, 0.14, wreckAmt)
+	// Aggressive grass/moss reclamation creeping across cracked slabs after decades of abandonment.
+	grassThresh := vec.Lerp(0.42, 0.08, vec.Clamp(0.35+0.65*treeAmt, 0, 1))
 
 	for cy := cy0; cy <= cy1; cy++ {
 		wy := float64(cy*2) + 1.0
 		for cx := cx0; cx <= cx1; cx++ {
 			wx := float64(cx*2) + 1.0
 			idx := cy*sw + cx
-			if surfaces[idx] == SurfWater || surfaces[idx] == SurfRoad {
+			if surfaces[idx] == SurfWater || roadMask[idx] == 2 {
 				continue
 			}
 			if float64(heights[clampInt(int(wy), 0, H-1)*W+clampInt(int(wx), 0, W-1)]) < waterLevel+0.25 {
@@ -453,13 +596,30 @@ func paintConcretePlaza(surfaces []uint8, heights []float32, roadMask []uint8, W
 			edge := math.Max(math.Abs(lx)/math.Max(1, hw), math.Abs(ly)/math.Max(1, hh))
 			noise := 0.18 * FBM2D(wx*0.08, wy*0.08, nSeed, 2)
 			if edge+noise < 0.88 {
+				// Decades-old grass & moss bursting through cracks (stronger toward plaza outer rim).
+				grassNoise := FBM2D(wx*0.11+31.7, wy*0.11-19.3, nSeed+173, 2) + (edge-0.45)*0.45
+				if grassNoise > grassThresh {
+					surfaces[idx] = SurfGround
+					continue
+				}
 				if wreckAmt > 0.08 && FBM2D(wx*0.14+17, wy*0.14-9, nSeed+53, 2) > rubbleThresh {
 					surfaces[idx] = SurfRubble
-				} else {
+					continue
+				}
+				switch plazaStyle {
+				case 1:
+					surfaces[idx] = SurfRoad // dark weathered asphalt yard
+				case 2:
+					if edge < 0.54 {
+						surfaces[idx] = SurfConcrete
+					} else {
+						surfaces[idx] = SurfRoad
+					}
+				default:
 					surfaces[idx] = SurfConcrete
 				}
-			} else if edge+noise < 1.05 && cityAmt >= 0.25 && roadMask[idx] == 0 {
-				if FBM2D(wx*0.12, wy*0.12, nSeed+101, 2) > 0.15 {
+			} else if edge+noise < 1.04 && cityAmt >= 0.25 && roadMask[idx] == 0 {
+				if FBM2D(wx*0.12, wy*0.12, nSeed+101, 2) > 0.22 {
 					surfaces[idx] = SurfRubble
 				}
 			}
@@ -467,13 +627,14 @@ func paintConcretePlaza(surfaces []uint8, heights []float32, roadMask []uint8, W
 	}
 }
 
-func paintBuildingFootprint(surfaces []uint8, heights []float32, roadMask []uint8, sw, sh, W int, b obb2D, isRuin bool, waterLevel float64) {
+func paintBuildingFootprint(surfaces []uint8, heights []float32, roadMask []uint8, sw, sh, W int, b obb2D, obsType string, waterLevel float64, rng *splitMixRNG) {
 	r := b.BoundingRadius() + 5.0
 	cx0 := clampInt(int(b.Center.X-r)/2, 0, sw-1)
 	cx1 := clampInt(int(b.Center.X+r)/2, 0, sw-1)
 	cy0 := clampInt(int(b.Center.Y-r)/2, 0, sh-1)
 	cy1 := clampInt(int(b.Center.Y+r)/2, 0, sh-1)
 	H := len(heights) / W
+	nSeed := int64(rng.Uint64() & 0x7fffffff)
 	for cy := cy0; cy <= cy1; cy++ {
 		wy := float64(cy*2) + 1.0
 		for cx := cx0; cx <= cx1; cx++ {
@@ -487,15 +648,26 @@ func paintBuildingFootprint(surfaces []uint8, heights []float32, roadMask []uint
 			}
 			sd := b.SignedDistPoint(vec.V2(wx, wy))
 			if sd <= 1.2 {
-				if isRuin {
+				switch obsType {
+				case "ruin":
 					surfaces[idx] = SurfRubble
-				} else {
+				case "foundation":
+					if FBM2D(wx*0.18, wy*0.18, nSeed, 2) > 0.15 {
+						surfaces[idx] = SurfGround
+					} else {
+						surfaces[idx] = SurfConcrete
+					}
+				default:
 					surfaces[idx] = SurfConcrete
 				}
 			} else if sd <= 3.6 {
-				if isRuin {
-					surfaces[idx] = SurfRubble
-				} else if surfaces[idx] == SurfGround || surfaces[idx] == SurfSand {
+				if obsType == "ruin" {
+					if FBM2D(wx*0.16, wy*0.16, nSeed+17, 2) > 0.25 {
+						surfaces[idx] = SurfGround
+					} else {
+						surfaces[idx] = SurfRubble
+					}
+				} else if obsType == "building" && (surfaces[idx] == SurfGround || surfaces[idx] == SurfSand) {
 					surfaces[idx] = SurfConcrete
 				}
 			}
@@ -631,6 +803,137 @@ func placeCompoundWallsAndFences(site compoundSite, z *zoneNode, tf *terrainFiel
 	}
 }
 
+// placeCompoundLandmarks adds destructible industrial storytelling landmarks (explosive fuel silos,
+// shipping containers, rusted flatbed cargo trucks, and radio/radar masts) neatly around yards
+// while keeping >= 13.5u XL maneuvering aisles clear of buildings, flags, aprons, and roads.
+func placeCompoundLandmarks(site compoundSite, z *zoneNode, tf *terrainFields, rn *roadNetwork, allBuildings []obb2D, res *settlementResult, W, H int, cfg RefineConfig, rng *splitMixRNG) {
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+
+	trySpot := func(hw, hh float64) (vec.Vec2, float64, bool) {
+		for tries := 0; tries < 22; tries++ {
+			anchor := site.Buildings[rng.Intn(len(site.Buildings))]
+			ang := site.Angle
+			if rng.Chance(0.5) {
+				ang += math.Pi * 0.5
+			}
+			dir := vec.FromAngle(rng.Range(0, 2*math.Pi))
+			pos := anchor.Center.Add(dir.Scale(anchor.BoundingRadius() + rng.Range(14.0, 22.0)))
+			if pos.X < 20 || pos.X > float64(W-20) || pos.Y < 20 || pos.Y > float64(H-20) {
+				continue
+			}
+			if !pointInPoly(pos, z.Poly) {
+				continue
+			}
+			cand := obb2D{Center: pos, HalfW: hw, HalfH: hh, Angle: ang}
+			ok := true
+			for _, b := range allBuildings {
+				if obbEdgeGap(cand, b) < 13.5 {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			for _, pr := range res.Protected {
+				if obbEdgeGap(cand, pr) < 7.0 {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			for _, prev := range res.Obstacles {
+				if pos.Dist(prev.Pos) < prev.Scale+math.Max(hw, hh)+4.5 {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			cx, cy := clampInt(int(pos.X)/2, 0, sw-1), clampInt(int(pos.Y)/2, 0, sh-1)
+			if tf.Surfaces[cy*sw+cx] == SurfWater || rn.RoadMask[cy*sw+cx] > 0 || cellMaxSlope(tf.Heights, W, H, cx*2, cy*2) > cfg.GentleMaxSlope {
+				continue
+			}
+			return pos, ang, true
+		}
+		return vec.Vec2{}, 0, false
+	}
+
+	// 1. Explosive fuel silos in factory & industrial complexes (1-2 tanks, great chain-reaction hazard!).
+	if z.HasFactory || (len(site.Buildings) >= 4 && rng.Chance(0.55)) {
+		cnt := 1
+		if z.HasFactory && rng.Chance(0.55) {
+			cnt = 2
+		}
+		for i := 0; i < cnt; i++ {
+			if pos, ang, ok := trySpot(2.6, 2.6); ok {
+				r := rng.Range(2.3, 2.8)
+				res.Obstacles = append(res.Obstacles, mapfmt.ObstacleSpec{
+					ID:       res.NextObsID,
+					Type:     "fuel_tank",
+					Variant:  rng.Intn(2),
+					Pos:      pos,
+					Rotation: ang,
+					Scale:    r,
+					Height:   rng.Range(5.2, 6.4),
+					Polygon:  makeRectPoly(pos, r, r, ang),
+				})
+				res.NextObsID++
+			}
+		}
+	}
+
+	// 2. Signature vertical radio / radar communications mast on select towns & HQ hubs.
+	if (z.HomePlayer >= 0 && rng.Chance(0.65)) || (len(site.Buildings) >= 3 && rng.Chance(0.40)) {
+		if pos, ang, ok := trySpot(2.0, 2.0); ok {
+			r := 1.85
+			res.Obstacles = append(res.Obstacles, mapfmt.ObstacleSpec{
+				ID:       res.NextObsID,
+				Type:     "radio_mast",
+				Variant:  rng.Intn(2),
+				Pos:      pos,
+				Rotation: ang,
+				Scale:    r,
+				Height:   rng.Range(13.0, 16.0),
+				Polygon:  makeRectPoly(pos, r, r, ang),
+			})
+			res.NextObsID++
+		}
+	}
+
+	// 3. Industrial yard cargo micro-props (shipping containers & rusted flatbed cargo trucks).
+	numProps := 1
+	if z.HasFactory || len(site.Buildings) >= 4 {
+		numProps = 1 + rng.Intn(2)
+	}
+	for i := 0; i < numProps; i++ {
+		variant := rng.Intn(3) // 0=container, 1=stacked containers, 2=rusted cargo truck
+		hw, hh, h := 3.2, 1.5, 2.5
+		if variant == 1 {
+			h = 4.4
+		} else if variant == 2 {
+			hw, hh, h = 3.4, 1.6, 2.7
+		}
+		if pos, ang, ok := trySpot(hw, hh); ok {
+			cand := obb2D{Center: pos, HalfW: hw, HalfH: hh, Angle: ang}
+			res.Obstacles = append(res.Obstacles, mapfmt.ObstacleSpec{
+				ID:       res.NextObsID,
+				Type:     "cargo_prop",
+				Variant:  variant,
+				Pos:      pos,
+				Rotation: ang,
+				Scale:    math.Max(hw, hh),
+				Height:   h,
+				Polygon:  cand.Poly(),
+			})
+			res.NextObsID++
+		}
+	}
+}
+
 func pickSectorFlagPos(site compoundSite, z *zoneNode, tf *terrainFields, rn *roadNetwork, allBuildings, protected []obb2D, W, H int, cfg RefineConfig, rng *splitMixRNG) vec.Vec2 {
 	// Usually near the buildings/plaza (10..30u), occasionally at an adjacent tactical spot (28..52u)
 	// matching "Flag is located near those buildings, but not necessary."
@@ -697,7 +1000,7 @@ func pickClearSpotNear(center vec.Vec2, minR, maxR float64, z *zoneNode, tf *ter
 			continue
 		}
 		score := -math.Abs(pt.Dist(center)-0.5*(minR+maxR)) * 0.5
-		if tf.Surfaces[cy*sw+cx] == SurfConcrete {
+		if tf.Surfaces[cy*sw+cx] == SurfConcrete || tf.Surfaces[cy*sw+cx] == SurfRoad {
 			score += 18.0
 		}
 		// Keep flags cleanly off active paved road lanes, away from waterlines, and well clear of river crossings!
@@ -745,6 +1048,39 @@ func paintFlagSpur(surfaces []uint8, heights []float32, sw, sh, W int, flagPos, 
 				}
 				if float64(heights[clampInt(ny*2+1, 0, H-1)*W+clampInt(nx*2+1, 0, W-1)]) >= waterLevel+0.2 {
 					surfaces[idx] = SurfDirtRoad
+				}
+			}
+		}
+	}
+}
+
+// paintBuildingServiceApron connects each placed compound structure back toward the central
+// plaza/road shoulder with a tidy paved concrete service lane so buildings never float isolated on grass.
+func paintBuildingServiceApron(surfaces []uint8, heights []float32, roadMask []uint8, sw, sh, W int, bPos, hub vec.Vec2, waterLevel float64) {
+	d := bPos.Dist(hub)
+	if d < 10.0 || d > 68.0 {
+		return
+	}
+	H := len(heights) / W
+	steps := int(math.Ceil(d / 2.0))
+	for i := 0; i <= steps; i++ {
+		pt := bPos.Lerp(hub, float64(i)/float64(steps))
+		cx := clampInt(int(pt.X)/2, 0, sw-1)
+		cy := clampInt(int(pt.Y)/2, 0, sh-1)
+		idxCenter := cy*sw + cx
+		// Stop cleanly once the service lane meets the main road carriageway or paved plaza.
+		if i > 2 && (roadMask[idxCenter] == 2 || surfaces[idxCenter] == SurfRoad || surfaces[idxCenter] == SurfConcrete) {
+			break
+		}
+		for oy := -1; oy <= 1; oy++ {
+			for ox := -1; ox <= 1; ox++ {
+				nx, ny := clampInt(cx+ox, 0, sw-1), clampInt(cy+oy, 0, sh-1)
+				idx := ny*sw + nx
+				if surfaces[idx] == SurfWater || surfaces[idx] == SurfLava || surfaces[idx] == SurfRoad || roadMask[idx] == 2 {
+					continue
+				}
+				if float64(heights[clampInt(ny*2+1, 0, H-1)*W+clampInt(nx*2+1, 0, W-1)]) >= waterLevel+0.25 {
+					surfaces[idx] = SurfConcrete
 				}
 			}
 		}

@@ -3,11 +3,11 @@ package main
 import (
 	"flag"
 	"fmt"
-	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,6 +16,7 @@ import (
 	"github.com/whisk/project-aa/ai"
 	_ "github.com/whisk/project-aa/ai/basic"
 	"github.com/whisk/project-aa/client"
+	"github.com/whisk/project-aa/client/render"
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/mapgen"
@@ -39,6 +40,7 @@ func run() (exitCode int) {
 	seedFlag := flag.Int64("seed", 42, "seed (used for simulation, raw sketches, and -map random; auto-randomized for -map random if omitted)")
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
+	isolinesFlag := flag.String("isolines", "1x", "terrain isoline density: 1x (rare, default) | 2x (dense) | off (none)")
 	screenshotFlag := flag.String("screenshot", "", "render one frame to PNG and exit")
 	ticksFlag := flag.Int("ticks", 0, "simulation ticks to step before taking -screenshot or stopping -headless")
 	cameraFlag := flag.String("camera", "", "optional camera override x,y,zoom")
@@ -113,6 +115,7 @@ func run() (exitCode int) {
 	var resetFn func() (*sim.World, error)
 	var title string
 	var mapName string
+	var mapHash string
 	var defaultCam sim.SandboxCamHint
 	var hasDefaultCam bool
 
@@ -148,10 +151,20 @@ func run() (exitCode int) {
 			fmt.Fprintf(os.Stderr, "load map %q: %v\n", *mapFlag, err)
 			return 1
 		}
+		mapHash = pkg.HeightmapHash()
 		if isRandomMapSpec(*mapFlag) && replayDump == nil {
-			fmt.Printf("generated random map: %s (%dx%d, biome=%s, sectors=%d, factories=%d, trees=%d, seed=%d)\n",
+			fmt.Printf("generated random map: %s (%dx%d, biome=%s, sectors=%d, factories=%d [B:%v C:%v R:%v], trees=%d, wrecks=%d, fairness=%v, seed=%d, hash=%s)\n",
 				pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, pkg.Meta.Biome,
-				len(pkg.Meta.Sectors), len(pkg.Meta.Factories), len(pkg.Meta.Trees), *seedFlag)
+				len(pkg.Meta.Sectors), len(pkg.Meta.Factories),
+				pkg.Meta.Parameters["blueFactories"], pkg.Meta.Parameters["contestedFactories"], pkg.Meta.Parameters["redFactories"],
+				len(pkg.Meta.Trees), len(pkg.Meta.BattleWrecks), pkg.Meta.Parameters["fairnessScore"], *seedFlag, mapHash[:12])
+			fmt.Printf("map params: water=%v(%v) mtn=%v/h=%v scale=%v trees=%v cities=%v roads=%v humid=%v wrecks=%v rich=%v\n",
+				pkg.Meta.Parameters["waterAmount"], pkg.Meta.Parameters["waterStyle"],
+				pkg.Meta.Parameters["mountainAmount"], pkg.Meta.Parameters["mountainHeight"],
+				pkg.Meta.Parameters["featureScale"], pkg.Meta.Parameters["treeAmount"],
+				pkg.Meta.Parameters["cityAmount"], pkg.Meta.Parameters["roadAmount"],
+				pkg.Meta.Parameters["humidity"], pkg.Meta.Parameters["wreckAmount"],
+				pkg.Meta.Parameters["economyRichness"])
 			fmt.Printf("replay this exact map with: ./rts -map %s -seed %d\n", pkg.Meta.Name, *seedFlag)
 		}
 		ter := terrain.New(pkg, gd)
@@ -172,17 +185,8 @@ func run() (exitCode int) {
 			world.SpawnStarterSquads()
 			view = world
 			title = fmt.Sprintf("rts-demo — %s (%dx%d, %s)", pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, world.BackendName())
-			if len(ter.Meta.HQs) > 0 {
-				hqPos := ter.Meta.HQs[0].Pos
-				inwardX := float64(ter.Width)*0.5 - hqPos.X
-				inwardY := float64(ter.Height)*0.5 - hqPos.Y
-				if d := math.Hypot(inwardX, inwardY); d > 1.0 {
-					inwardX = inwardX / d * 14.0
-					inwardY = inwardY / d * 14.0
-				} else {
-					inwardX, inwardY = 14.0, 0
-				}
-				defaultCam = sim.SandboxCamHint{X: hqPos.X + inwardX, Y: hqPos.Y + inwardY, Zoom: 112}
+			if pos, ok := client.DefaultHQCameraPos(ter, 0); ok {
+				defaultCam = sim.SandboxCamHint{X: pos.X, Y: pos.Y, Zoom: 112}
 				hasDefaultCam = true
 			}
 			seedCopy := *seedFlag
@@ -266,6 +270,7 @@ func run() (exitCode int) {
 	clientOwnsFinalState := false
 	if !*noLogFlag && *screenshotFlag == "" && view != nil {
 		ter := view.Terrain()
+		mapSummary := buildTelemetryMapSummary(ter, mapHash)
 		sess = telemetry.NewSession(telemetry.SessionConfig{
 			Enabled:       true,
 			Dir:           *logDirFlag,
@@ -274,6 +279,7 @@ func run() (exitCode int) {
 			MapName:       mapName,
 			MapWidth:      ter.Width,
 			MapHeight:     ter.Height,
+			Map:           mapSummary,
 			Seed:          *seedFlag,
 			Mode:          modeLabel,
 			PhysBackend:   view.BackendName(),
@@ -360,12 +366,13 @@ func run() (exitCode int) {
 
 	spectator := *aiVsAIFlag || replayDump != nil
 	cfg := client.AppConfig{
-		Title:            title,
-		Width:            int32(*widthFlag),
-		Height:           int32(*heightFlag),
-		InputMode:        parseInputMode(*inputFlag),
-		PitchDeg:         *pitchFlag,
-		ScreenshotPath:   *screenshotFlag,
+		Title:              title,
+		Width:              int32(*widthFlag),
+		Height:             int32(*heightFlag),
+		InputMode:          parseInputMode(*inputFlag),
+		PitchDeg:           *pitchFlag,
+		InitialContourMode: parseContourMode(*isolinesFlag),
+		ScreenshotPath:     *screenshotFlag,
 		ScreenshotTicks:  *ticksFlag,
 		World:            world,
 		Sandbox:          isSandbox,
@@ -645,6 +652,48 @@ func parseInputMode(s string) client.InputMode {
 	default:
 		return client.InputAuto
 	}
+}
+
+func parseContourMode(s string) render.ContourMode {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "2x", "dense", "high":
+		return render.ContourDense
+	case "off", "none", "0", "false":
+		return render.ContourNone
+	default:
+		return render.ContourRare
+	}
+}
+
+func buildTelemetryMapSummary(ter *terrain.Terrain, mapHash string) *telemetry.MapSummary {
+	if ter == nil {
+		return nil
+	}
+	ms := &telemetry.MapSummary{
+		Biome:                 ter.Meta.Biome,
+		GeneratorVersion:      ter.Meta.GeneratorVersion,
+		HeightmapHash:         mapHash,
+		Parameters:            ter.Meta.Parameters,
+		SectorCount:           len(ter.Meta.Sectors),
+		TreeCount:             len(ter.Meta.Trees),
+		ObstacleCount:         len(ter.Meta.Obstacles),
+		BattleWreckCount:      len(ter.Meta.BattleWrecks),
+		AbandonedVehicleCount: len(ter.Meta.AbandonedVehicles),
+	}
+	hqs := append([]mapfmt.HQSpec(nil), ter.Meta.HQs...)
+	sort.Slice(hqs, func(i, j int) bool { return hqs[i].Player < hqs[j].Player })
+	for _, hq := range hqs {
+		ms.HQs = append(ms.HQs, hq.Pos)
+	}
+	for _, f := range ter.Meta.Factories {
+		ms.Factories = append(ms.Factories, telemetry.MapFactoryInfo{
+			ID:       f.ID,
+			Kind:     f.Kind,
+			SectorID: f.SectorID,
+			Pos:      f.Pos,
+		})
+	}
+	return ms
 }
 
 func parseCamera(s string) (float64, float64, float64, error) {

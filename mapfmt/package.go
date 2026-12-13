@@ -29,6 +29,7 @@ const (
 type ObstacleSpec struct {
 	ID       int        `json:"id"`
 	Type     string     `json:"type"`
+	Variant  int        `json:"variant,omitempty"` // explicit model variant (e.g. 0..4 building/ruin/foundation archetype, 0..5 rock, 0..3 bush)
 	Pos      vec.Vec2   `json:"pos"`
 	Rotation float64    `json:"rotation"`
 	Scale    float64    `json:"scale"`

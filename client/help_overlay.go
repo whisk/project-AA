@@ -20,9 +20,9 @@ func drawHelpHintBadge(ctx *ui.Context, showHelp bool) {
 
 func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 	pw := ctx.S(556)
-	ph := ctx.S(472)
+	ph := ctx.S(492)
 	if sandbox {
-		ph = ctx.S(580)
+		ph = ctx.S(600)
 	}
 	panel := ui.R((ctx.ScreenW-pw)*0.5, (ctx.ScreenH-ph)*0.5, pw, ph)
 	ctx.Panel(panel)
@@ -64,6 +64,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 		{"Arrow Keys / Edge", "Pan camera (Trackpad: 2-finger scroll / Option+drag)"},
 		{"Scroll / + / -", "Zoom around cursor (Trackpad: Option+scroll)"},
 		{"V / Q, E / M", "Cycle/tilt camera (60°..80°) / Cycle minimap size"},
+		{"I", "Cycle terrain isolines (1x / 2x / Off)"},
 		{"Space / ;", "Active Pause / Single-step while paused (Sandbox: .)"},
 		{"[ / ]", "Decrease / increase sim speed (0.5x .. 3.0x)"},
 		{"F1-F4, F7", "Toggle AI debug overlays (Threat/Tasks/Posture/Plans/Belief)"},

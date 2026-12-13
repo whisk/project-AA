@@ -128,9 +128,18 @@ void main() {
     vec3 foamCol = vec3(0.86, 0.93, 0.95) * mix(0.58, 1.0, shadow);
     waterCol = mix(waterCol, foamCol, foam * 0.52);
 
-    // Depth-based translucency: clear in shallows (see riverbed/tracks/boulders), opaque-ish in deep channels
-    float bodyAlpha = mix(0.32, 0.88, smoothstep(0.0, 1.0, pow(dT, 0.70)));
-    float alpha = clamp(edgeAlpha * (bodyAlpha + foam * 0.25 + spec * 0.20), 0.0, 0.93);
+    // Subtle animated domain-warped riffle shimmer in fordable wading shallows (0.12..0.55u)
+    // using the warped organic waves (no polka-dot grid) so passable creeks & fords read clearly.
+    float fordBand = smoothstep(0.09, 0.22, depth) * (1.0 - smoothstep(0.46, 0.74, depth));
+    float riffleWave = 0.5 + 0.5 * sin(wp.x * 0.95 + wp.y * 0.55 + uTime * 2.2 + w1 * 1.6 - w2 * 1.1);
+    float riffleWave2 = 0.5 + 0.5 * cos(wp.x * -0.62 + wp.y * 1.08 - uTime * 1.7 + w3 * 1.2);
+    float rifflePat = smoothstep(0.58, 0.92, riffleWave * 0.62 + riffleWave2 * 0.38);
+    float riffle = fordBand * rifflePat * 0.32;
+    waterCol = mix(waterCol, foamCol, riffle);
+
+    // Depth-based translucency: clearer in fordable shallows (see riverbed/fords), opaque-ish in deep channels
+    float bodyAlpha = mix(0.25, 0.90, smoothstep(0.0, 1.0, pow(dT, 0.76)));
+    float alpha = clamp(edgeAlpha * (bodyAlpha + foam * 0.24 + riffle * 0.16 + spec * 0.20), 0.0, 0.94);
 
     finalColor = vec4(clamp(waterCol, 0.0, 1.0), alpha);
 }

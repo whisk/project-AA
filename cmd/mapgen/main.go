@@ -57,7 +57,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  mapgen generate -preset small|medium|large|huge [-biome abandoned_earth] [-zones N] [-water 0.25] [-water-style auto|rivers|lakes|mixed] [-mountains 0.35] [-mountain-height 0.45] [-scale 0.50] [-trees 0.35] [-cities 0.45] [-roads 0.55] [-humidity 0.50] [-wrecks 0.45] [-richness 0.50] [-seed 42] -out data/files/maps/name/
+  mapgen generate -preset small|medium|large|huge [-biome abandoned_earth] [-zones N] [-water 0.50] [-water-style auto|rivers|lakes|mixed] [-mountains 0.50] [-mountain-height 0.50] [-scale 0.50] [-trees 0.50] [-cities 0.50] [-roads 0.50] [-humidity 0.50] [-wrecks 0.50] [-richness 0.50] [-seed 42] -out data/files/maps/name/
   mapgen refine   sketch.txt [-seed 7] [-name map] -out data/files/maps/name/
   mapgen import   height.png --to sketch|base [-cell 16] [-water 0.12] [-biome abandoned_earth] [-source ...] [-license ...] -out ...
   mapgen coarsen  data/files/maps/name/ [-cell 0] -out sketch.txt
@@ -115,16 +115,16 @@ func runGenerate(args []string) error {
 	width := fs.Int("width", 0, "optional width override in world units (256..2048)")
 	height := fs.Int("height", 0, "optional height override in world units (256..2048)")
 	zones := fs.Int("zones", 0, "total zone count 3..25 incl. 2 flagless HQ homes (0 = preset default)")
-	water := fs.Float64("water", 0.25, "water coverage 0..1 (0 = dry land)")
+	water := fs.Float64("water", 0.50, "water coverage 0..1 (0 = dry land)")
 	waterStyle := fs.String("water-style", "auto", "water style: auto, rivers, lakes, mixed")
-	mountains := fs.Float64("mountains", 0.35, "mountain/hill coverage 0..1")
-	mtnHeight := fs.Float64("mountain-height", 0.45, "mountain vertical height & steepness 0..1 (>=0.55 yields impassable peaks)")
+	mountains := fs.Float64("mountains", 0.50, "mountain/hill coverage 0..1")
+	mtnHeight := fs.Float64("mountain-height", 0.50, "mountain vertical height & steepness 0..1 (>=0.45 yields impassable peaks)")
 	scale := fs.Float64("scale", 0.50, "feature patch scale 0..1 (0 = scattered, 1 = broad contiguous)")
-	trees := fs.Float64("trees", 0.35, "tree & overgrowth amount 0..1")
-	cities := fs.Float64("cities", 0.55, "ruined city & building compound amount 0..1")
-	roads := fs.Float64("roads", 0.55, "road network density & quality 0..1")
+	trees := fs.Float64("trees", 0.50, "tree, bush & overgrowth amount 0..1")
+	cities := fs.Float64("cities", 0.50, "ruined city & building compound amount 0..1")
+	roads := fs.Float64("roads", 0.50, "road network density & quality 0..1")
 	humidity := fs.Float64("humidity", 0.50, "humidity 0..1 (0 = sand, 0.5 = green grass, 1 = marshes)")
-	wrecks := fs.Float64("wrecks", 0.60, "historical battle scar & wreck amount 0..1")
+	wrecks := fs.Float64("wrecks", 0.50, "historical battle scar, wreck & ruin degradation amount 0..1")
 	richness := fs.Float64("richness", 0.50, "economy richness 0..1 (scales factories, claimable vehicles & artifact slots)")
 	factories := fs.Int("factories", 0, "explicit neutral factory count override (0 = auto)")
 	vehicles := fs.Int("vehicles", -1, "explicit capturable vehicle count override (-1 = auto)")

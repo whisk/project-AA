@@ -339,7 +339,10 @@ func (w *World) breakApart(unitID uint32, cause BreakCause) {
 		return
 	}
 	if u.PartKind.IsRockPart() || u.PartKind == PartBuilding || u.PartKind == PartRuin ||
-		u.PartKind == PartWall || u.PartKind == PartFence || u.PartKind == PartTankTrap || u.Kind == EntityStructure {
+		u.PartKind == PartFoundation || u.PartKind == PartBush ||
+		u.PartKind == PartWall || u.PartKind == PartFence || u.PartKind == PartTankTrap ||
+		u.PartKind == PartFuelTank || u.PartKind == PartRadioMast || u.PartKind == PartCargoProp ||
+		u.Kind == EntityStructure {
 		w.breakApartRock(u, cause, baseVel, baseVZ, parentPos, parentRadius, hasBlastPos, blastPos, hitPow)
 		return
 	}
@@ -703,10 +706,13 @@ func (w *World) breakApartRock(
 	z := u.Z
 	origR := math.Max(1.0, u.Radius)
 	origH := math.Max(1.0, u.Height)
+	origAngle := u.Angle
+	origHalfExt := u.HalfExtents
+	origVariant := int(u.ShapeVariant)
 	kind := u.PartKind
 	wasStatic := u.Static
 	origPoly := u.Polygon
-	if kind == PartRuin || kind == PartBuilding {
+	if kind == PartRuin || kind == PartBuilding || kind == PartFoundation {
 		w.ter.PaintSurfaceFootprint(origPoly, parentPos, origR, "rubble")
 	}
 	w.removeUnit(id)
@@ -802,19 +808,51 @@ func (w *World) breakApartRock(
 		// Split medium stone into 3 small non-blocking gravel shards that gradually fade out
 		spawnGravel(3, 0.95)
 
-	case PartRuin, PartBuilding:
-		// Collapsed ruin/building leaves rubble surface (painted above) plus medium masonry chunks & dust shards
+	case PartBuilding:
+		// Stage 0 -> Stage 1: Intact building collapses into its matching Ruin archetype + masonry debris.
+		hw, hh := origHalfExt.X, origHalfExt.Y
+		if hw < 1.0 || hh < 1.0 {
+			hw, hh = origR*0.72, origR*0.62
+		}
+		w.spawnStaticObstacleWithVariant("ruin", parentPos, origAngle, hw, hh, math.Max(4.5, origH*0.76), origVariant)
 		for i := 0; i < 3; i++ {
 			ang := float64(i)*(2.0*math.Pi/3.0) + w.randSigned()*0.3
-			off := outward.Scale(math.Abs(math.Cos(ang))*origR*0.45 + 0.2).Add(perp.Scale(math.Sin(ang) * origR * 0.55))
+			off := outward.Scale(math.Abs(math.Cos(ang))*origR*0.55 + 0.3).Add(perp.Scale(math.Sin(ang) * origR * 0.65))
 			cPos := parentPos.Add(off)
-			cR := vec.Clamp(origR*0.26, 0.85, 1.45)
-			cH := vec.Clamp(origH*0.22, 0.9, 1.8)
-			cMass := 16.0 + w.randUnit()*8.0
+			cR := vec.Clamp(origR*0.22, 0.75, 1.35)
+			cH := vec.Clamp(origH*0.18, 0.8, 1.5)
+			cMass := 14.0 + w.randUnit()*6.0
 			cVel, cVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, cPos, baseVel, baseVZ, cMass, 0.85)
-			w.spawnRockPiece(PartRockMedium, 2, cPos, z+0.4, cR, cH, cVel, w.randSigned()*5.5, cVZ, cMass, 90.0)
+			w.spawnRockPiece(PartRockMedium, 2, cPos, z+0.5, cR, cH, cVel, w.randSigned()*5.5, cVZ, cMass, 85.0)
 		}
 		spawnGravel(4, 1.15)
+
+	case PartRuin:
+		// Stage 1 -> Stage 2: Ruin collapses into its matching low destructible Foundation slab (opens LOS/LOF!).
+		hw, hh := origHalfExt.X, origHalfExt.Y
+		if hw < 1.0 || hh < 1.0 {
+			hw, hh = origR*0.72, origR*0.62
+		}
+		w.spawnStaticObstacleWithVariant("foundation", parentPos, origAngle, hw, hh, 1.1, origVariant)
+		for i := 0; i < 2; i++ {
+			ang := float64(i)*math.Pi + w.randSigned()*0.4
+			off := outward.Scale(math.Abs(math.Cos(ang))*origR*0.50 + 0.25).Add(perp.Scale(math.Sin(ang) * origR * 0.60))
+			cPos := parentPos.Add(off)
+			cR := vec.Clamp(origR*0.20, 0.75, 1.25)
+			cH := 0.85 + w.randUnit()*0.45
+			cMass := 14.0 + w.randUnit()*6.0
+			cVel, cVZ := w.splashVelocity(parentPos, parentRadius, hasBlastPos, blastPos, hitPow, cause, cPos, baseVel, baseVZ, cMass, 0.85)
+			w.spawnRockPiece(PartRockMedium, 2, cPos, z+0.4, cR, cH, cVel, w.randSigned()*5.5, cVZ, cMass, 80.0)
+		}
+		spawnGravel(4, 1.05)
+
+	case PartFoundation:
+		// Stage 2 -> Cleared rubble: low fundament shatters completely, freeing the NavGrid lane.
+		spawnGravel(4, 0.95)
+
+	case PartBush:
+		// Crushed or blasted shrub scatters a couple tiny non-blocking twigs/shards.
+		spawnGravel(2, 0.45)
 
 	case PartWall:
 		// Concrete wall shatters into 2 medium chunks + gravel shards
@@ -839,6 +877,20 @@ func (w *World) breakApartRock(
 	case PartTankTrap:
 		// Anti-tank trap breaks into metallic/stone debris shards
 		spawnGravel(3, 0.95)
+
+	case PartFuelTank:
+		// Volatile industrial fuel silo detonates violently on destruction — chain-reacting with nearby tanks & units!
+		w.Explode(parentPos, 11.5, 220.0, 0.45, 95.0)
+		w.spawnScrapBurst("medium_tank", parentPos, parentRadius, hasBlastPos, blastPos, z+0.6, baseVel, baseVZ, math.Max(hitPow, 1.1), BreakInternalCookOff, 4, 1.1)
+
+	case PartRadioMast:
+		// Lattice tower collapses into twisted metal scrap
+		w.spawnScrapBurst("light_tank", parentPos, parentRadius, hasBlastPos, blastPos, z+0.8, baseVel, baseVZ, hitPow, cause, 3, 0.9)
+
+	case PartCargoProp:
+		// Shipping container / rusted truck / road barrier shatters into metal scrap & rubble
+		w.spawnScrapBurst("light_tank", parentPos, parentRadius, hasBlastPos, blastPos, z+0.4, baseVel, baseVZ, hitPow, cause, 3, 0.95)
+		spawnGravel(2, 0.8)
 	}
 }
 

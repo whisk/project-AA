@@ -98,8 +98,8 @@ data/files/         units.json, weapons.json, surfaces.json, obstacles.json, phy
   - **gentle:** full speed
   - **steep:** drivable but slow; uphill speed falls with slope, through the gravity force
   - **cliff:** above `maxSlope`, impassable when driving up; you can still fall or be pushed off
-- **Surface layer:** a grid of surface types at 2-unit cells: ground (the biome's base), road, mud, sand, snow, rock (bare stone on steep ground), rubble, water and lava.
-- **Biomes** (temperate, desert, arctic, volcanic, Z-style) set the palette, the base surface, and which surfaces and obstacles the generator uses.
+- **Surface layer:** a grid of surface types at 2-unit cells: ground (the biome's base), road, dirt_road, mud (hand-authored sketches/biomes; omitted on procedural `abandoned_earth`), marsh, swamp, sand, snow, rock (bare stone on steep slopes & rocky beaches), rubble, concrete, scorched, water, and lava.
+- **Biomes** (`abandoned_earth` default, plus temperate, desert, arctic, volcanic, Z-style) set the palette, base surface, and generator/refiner profiles.
 - **Surfaces** are defined in `data/files/surfaces.json`. Each one has a speed multiplier per size class, ground friction (low friction means longer slides after pushes and blasts), surface roughness (driving chassis suspension bobbing), damage per second, a passability flag, and render colours. Starting values:
   - **Road:** x1.3 speed for all classes, smooth (`roughness` 0.08).
   - **Mud:** x0.6 for S/M, x0.5 for L/XL.
@@ -115,11 +115,11 @@ data/files/         units.json, weapons.json, surfaces.json, obstacles.json, phy
 - **Occluder raster:** a grid at 2-unit cells storing solid occluder height (terrain height plus rock formations, ruins and walls) separately from tree-canopy height (`+6` to `+14` units). Line-of-sight checks (fog, targeting) march over this raster: solid occluders block rays immediately, while canopy cells accumulate forest traversal distance so units inside or at a forest edge can see out without treating adjacent trees as solid walls. Updated locally when an obstacle is destroyed or a tree falls.
 - **Passability:** for pathfinding, a navigation grid at 2-unit cells with a **clearance map**: for each cell, the distance from the cell centre to the boundary of the nearest impassable cell or obstacle (cliff slope, water deeper than the class `wadeDepth`, lava, static obstacles, destroyed bridge segments), rather than centre-to-centre distance. A size class can use a cell only if the clearance is at least its radius. Trees count as passable for L/XL (they crush them) and as a high-cost blocker for S/M. The grid also maintains **connected-component IDs per size class** so unreachable goals fail or snap to the nearest reachable cell in `O(1)`, and pathfinding uses a **deterministic FIFO per-tick search budget** (ordered by request ID) so burst repathing on 1024x1024–2048x2048 maps stays within the tick budget. Clearance and components are rebuilt locally when the terrain changes (a bridge falls or is rebuilt, trees are flattened, an obstacle is destroyed, a building appears), and affected units repath.
 - **Rendering, and how height reads from straight above.** Vertical cliff faces are invisible from directly overhead, so height has to come from other cues:
-  - **Height bands:** subtle colour bands every N units of height (like contour bands), plus thin contour lines at a configurable interval.
+  - **Height bands & isolines:** subtle colour bands every N units of height, plus dashed, semi-transparent, uniform-thickness terrain-blended isolines with live `I` / HUD cycling (`1x` / `2x` / `Off`, `-isolines`).
   - **Hillshading:** a low directional light from the north-west lights up slopes and hills.
   - **Cliff edges:** a dark outline along the top of every cliff-class slope, plus a darkened band (fake ambient occlusion) at its base.
   - **Cast shadows:** a shadow texture precomputed at load by marching the heightmap toward the light, updated locally when terrain changes.
-  - Surface colours and textures per biome. Water and lava planes (lava emissive).
+  - Surface colours and textures per biome with `C¹` compact-kernel shoreline blending (smooth dry-to-submerged transitions on sandy, rocky, and marshy beaches), plus translucent water (with shallow-ford riffles) and emissive lava planes.
   - **Terrain mesh in chunks** (e.g. 64x64 units) with frustum culling and coarser levels of detail when zoomed out, since a 2048x2048 map has four million height samples.
 - Sector ownership is shown as a team-colour tint on the terrain, Z-style, with border lines.
 ## Obstacles
@@ -328,12 +328,12 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
 - Alert events are emitted by the sim as a per-player event list for each tick. The client only displays them, and the AI's belief state receives its own events filtered through fog.
 ## Maps: sketch, refine, generate, import
  
-Every map goes through one pipeline. A **coarse sketch** describes the layout; the **refiner** turns it into detailed terrain. Sketches come from three sources:
- 
+Every map produces one standard **map package**. Hand-made and imported maps go through the **coarse sketch → refiner** pipeline, while procedural match maps synthesize directly at native `1u` resolution through the **Graph-First watershed generator** (and any map package can still be coarsened back into an editable sketch):
+
 ```
-procedural layout --\
-hand-made sketch  ---+--> coarse sketch --> refiner --> map package
-imported RTS map  --/        (editable)
+direct Graph-First generator ----------------------------\
+hand-made sketch  ---+--> coarse sketch --> refiner ------+--> map package
+imported RTS map  --/        (editable)                   /
 ```
  
 The same inputs, parameters, seed and generator version always produce the same map.
@@ -382,14 +382,15 @@ markers                    # cell coordinates
    - equal HQ-to-HQ path lengths per class when symmetric
    - clearance around flags, HQs and factories, none of them in a hazard
    Problems are reported with sketch-cell coordinates, so the sketch is easy to fix.
-### Procedural layout (generates a sketch)
-Seeded and symmetric. It generates the layout at sketch resolution, where layout logic is easy, and hands the result to the refiner:
-1. fractal noise with domain warping, quantized into N levels (the terrace count)
-2. rivers, lakes, lava fields (volcanic), ridges, mesas
-3. ramps that connect every plateau holding a sector; at least one XL route between the HQs, and some routes deliberately S/M-only
-4. HQs on defensible plateaus, then flags, factories and a road network between them
-5. obstacle zones from moisture and slope noise, with tank traps at chokepoints near homes and factories
-Parameters (playable presets medium, large, huge, e.g. 1024x1024, 1536x1024, 2048x2048; tiny/small 128–256 reserved for tests and sandbox): size, biome, symmetry, terrace count, roughness, water and rivers, lava, forest coverage, obstacle densities, sector, factory, bridge and abandoned-vehicle counts. The generated sketch can be saved and hand-edited before refining.
+### Procedural generation (Direct Graph-First watershed generator)
+Seeded, deterministic, and balanced via real-terrain fairness scoring rather than rigid `rot180` symmetry. It generates maps directly at native `1u` height / `2u` surface resolution across presets (`small` 512×512, `medium` 1024×1024, `large` 1536×1536, `huge` 2048×1536):
+1. **Elevation-first macro relief (`16u` coarse grid):** basin tilt, mountain massifs, connected foothill aprons and navigable saddles.
+2. **Watershed hydrology:** valley-routed rivers (scaling up to ~4× wider on huge maps), acute downstream Y-confluences with flared mouths and discharge widening, asymmetric meanders (cut-banks & point-bars), mid-river eyots, detached crescent oxbows, natural mix of drainage-connected lakes and spring-fed ponds, and long valley-guided creeks.
+3. **Cadastral zone graph & balance tournament:** mostly H/V convex polygonal zones (`3–25`) with clean river-aligned borders, paired HQs, strict factory half/type parity, and a parallel candidate tournament evaluated on real-terrain HPA*/Dijkstra path costs.
+4. **Unified moisture & distinct beaches:** coherent moisture field separating dry sand from wet marsh/swamp (no mud in `abandoned_earth`), coherent per-lake shore archetypes (`marsh`, `sand`, `rock`) that never mix on the same lake, and occasional sandy/rocky river reaches on average humidity.
+5. **Single-bridge road network:** strict lake keepout, single-crossing river harmony (no double-bridge meander clips or bank grazing), straight Tier-1 highways with dry causeways ("dams" until 3D bridges are added), wiggly Tier-2 gravel roads with wet splash fords over shallow creeks.
+6. **Settlements, battle remnants & reclaiming flora:** sparse empty/outpost/town variety (1–8 buildings aligned to street frontages and plazas with XL vehicle spacing), occasional hidden woodland enclaves, rusty wrecks & battle scars at tactical chokepoints/overlooks, destructible ruins/rocks/trees/bushes, coastal boulders, riparian groves, and swamp hummock clustering.
+Parameters: preset/size, biome (`abandoned_earth`), seed, `ZoneCount` (3–25), `WaterAmount`, `WaterStyle` (`auto`/`rivers`/`lakes`/`mixed`), `MountainAmount`, `MountainHeight`, `FeatureScale`, `TreeAmount`, `CityAmount`, `RoadAmount`, `Humidity`, `WreckAmount`, `EconomyRichness`, plus optional factory, vehicle, and artifact counts.
  
 ### Importing existing RTS maps
 - **From a heightmap** (Warzone 2100 via its maptools JSON export, BAR/Spring map archives, any grayscale PNG):

@@ -20,9 +20,10 @@ type AppConfig struct {
 	Title           string
 	Width           int32
 	Height          int32
-	InputMode       InputMode
-	PitchDeg        float64
-	ScreenshotPath  string
+	InputMode          InputMode
+	PitchDeg           float64
+	InitialContourMode render.ContourMode
+	ScreenshotPath     string
 	ScreenshotTicks int
 	HasCamOverride  bool
 	CamX, CamY      float64
@@ -58,8 +59,10 @@ func newSceneRenderer(view sim.View) *sceneRenderer {
 }
 
 func (sr *sceneRenderer) rebuildTerrain(view sim.View) {
+	mode := sr.tr.ContourMode()
 	sr.tr.Unload()
 	sr.tr = render.NewTerrainRenderer(view)
+	sr.tr.SetContourMode(mode)
 	sr.ur.BindTerrainCue(sr.tr)
 }
 
@@ -174,6 +177,7 @@ func Run(view sim.View, cfg AppConfig) error {
 
 	sr := newSceneRenderer(view)
 	defer sr.unload()
+	sr.tr.SetContourMode(cfg.InitialContourMode)
 
 	minimap := newMinimapWidget(view)
 	defer minimap.Unload()
@@ -233,6 +237,14 @@ func Run(view sim.View, cfg AppConfig) error {
 
 		if rl.IsKeyPressed(rl.KeyF5) {
 			perfMode = (perfMode + 1) % 3
+		}
+		if rl.IsKeyPressed(rl.KeyI) &&
+			!rl.IsKeyDown(rl.KeyLeftControl) && !rl.IsKeyDown(rl.KeyRightControl) &&
+			!rl.IsKeyDown(rl.KeyLeftSuper) && !rl.IsKeyDown(rl.KeyRightSuper) &&
+			!rl.IsKeyDown(rl.KeyLeftAlt) && !rl.IsKeyDown(rl.KeyRightAlt) {
+			m := sr.tr.CycleContourMode()
+			toastText = fmt.Sprintf("Isolines: %s", m.Label())
+			toastTimer = 1.6
 		}
 		aiDebug.handleHotkeys()
 		if rl.IsKeyPressed(rl.KeyF9) && cfg.Telemetry != nil {
@@ -496,7 +508,7 @@ func Run(view sim.View, cfg AppConfig) error {
 		showTopBar := world != nil && !cfg.Sandbox
 		topOffset := float32(0)
 		if showTopBar {
-			hud.drawTopBar(uiCtx, view, snaps, sel, cam, 0, paused, cfg.Spectator, &showHelp)
+			hud.drawTopBar(uiCtx, view, snaps, sel, cam, sr.tr, 0, paused, cfg.Spectator, &showHelp)
 			topOffset = uiCtx.S(topBarHeightPx)
 			drawDominationBanner(uiCtx, view, topOffset, animTime)
 			if awaitingMatchStart && paused && view.Tick() == 0 {
@@ -573,9 +585,9 @@ func Run(view sim.View, cfg AppConfig) error {
 					awaitingMatchStart = cfg.StartPaused
 					snapsValid = false
 					accum = 0
-					if len(ter.Meta.HQs) > 0 {
-						cam.X = ter.Meta.HQs[0].Pos.X + 16
-						cam.Y = ter.Meta.HQs[0].Pos.Y
+					if pos, ok := DefaultHQCameraPos(ter, 0); ok {
+						cam.X = pos.X
+						cam.Y = pos.Y
 						cam.Clamp()
 					}
 				}
@@ -630,6 +642,7 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 
 	sr := newSceneRenderer(view)
 	defer sr.unload()
+	sr.tr.SetContourMode(cfg.InitialContourMode)
 
 	rt := rl.LoadRenderTexture(cfg.Width, cfg.Height)
 	defer rl.UnloadRenderTexture(rt)
@@ -667,7 +680,7 @@ func runScreenshot(view sim.View, cam *Camera, cfg AppConfig) error {
 		uiCtx.ScreenH = float32(cfg.Height)
 		var hud hudState
 		showHelp := false
-		hud.drawTopBar(uiCtx, view, snaps, nil, cam, 0, false, cfg.Spectator, &showHelp)
+		hud.drawTopBar(uiCtx, view, snaps, nil, cam, sr.tr, 0, false, cfg.Spectator, &showHelp)
 		drawDominationBanner(uiCtx, view, uiCtx.S(topBarHeightPx), animTime)
 		mm := newMinimapWidget(view)
 		defer mm.Unload()
@@ -718,6 +731,7 @@ func buildRenderItemsInto(dst []render.UnitRenderItem, view sim.View, snaps []si
 			ID:                u.ID,
 			ModelKey:          modelKey,
 			Wreck:             u.Wreck,
+			Rusty:             u.Rusty,
 			Team:              u.Team,
 			PartKind:          u.PartKind,
 			Parts:             u.Parts,

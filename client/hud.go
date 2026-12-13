@@ -5,6 +5,7 @@ import (
 	"math"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/client/render"
 	"github.com/whisk/project-aa/client/ui"
 	"github.com/whisk/project-aa/sim"
 	"github.com/whisk/project-aa/sim/terrain"
@@ -74,6 +75,7 @@ func (h *hudState) drawTopBar(
 	snaps []sim.UnitSnapshot,
 	sel *selectionState,
 	cam *Camera,
+	tr *render.TerrainRenderer,
 	playerTeam int,
 	paused bool,
 	spectator bool,
@@ -183,6 +185,16 @@ func (h *hudState) drawTopBar(
 			cam.CyclePitch()
 		}
 		rightX = pitchRect.X
+	}
+	if tr != nil {
+		isoW := ctx.S(86)
+		isoRect := ui.R(rightX-isoW-ctx.S(8), bar.Y+ctx.S(4), isoW, ctx.S(26))
+		isoMode := tr.ContourMode()
+		isoLbl := fmt.Sprintf("[I] Iso %s", isoMode.Label())
+		if ctx.Button(isoRect, isoLbl, isoMode == render.ContourDense, ui.TeamAccent(playerTeam)) {
+			tr.CycleContourMode()
+		}
+		rightX = isoRect.X
 	}
 	if paused {
 		pw := ctx.S(82)

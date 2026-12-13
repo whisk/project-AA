@@ -40,20 +40,46 @@ type SessionConfig struct {
 	MapName     string
 	MapWidth    int
 	MapHeight   int
+	Map         *MapSummary
 	Seed        int64
 	Mode        string // "match", "sandbox", "ai-vs-ai", "headless", "replay"
 	PhysBackend string
 	AIProfiles  []string
 }
 
+// MapFactoryInfo captures a factory's placement and type in the telemetry map summary.
+type MapFactoryInfo struct {
+	ID       int      `json:"id"`
+	Kind     string   `json:"kind"`
+	SectorID int      `json:"sectorId"`
+	Pos      vec.Vec2 `json:"pos"`
+}
+
+// MapSummary logs the map's biome, generator version, heightmap hash, generation parameters,
+// and strategic layout (HQs, factories, counts) so every match can be audited or reproduced.
+type MapSummary struct {
+	Biome                 string           `json:"biome,omitempty"`
+	GeneratorVersion      string           `json:"generatorVersion,omitempty"`
+	HeightmapHash         string           `json:"heightmapHash,omitempty"`
+	Parameters            map[string]any   `json:"parameters,omitempty"`
+	SectorCount           int              `json:"sectorCount"`
+	TreeCount             int              `json:"treeCount"`
+	ObstacleCount         int              `json:"obstacleCount"`
+	BattleWreckCount      int              `json:"battleWreckCount,omitempty"`
+	AbandonedVehicleCount int              `json:"abandonedVehicleCount,omitempty"`
+	HQs                   []vec.Vec2       `json:"hqs,omitempty"`
+	Factories             []MapFactoryInfo `json:"factories,omitempty"`
+}
+
 // SessionMeta captures match identity and termination status.
 type SessionMeta struct {
-	StartedAt   string   `json:"startedAt"`
-	UpdatedAt   string   `json:"updatedAt"`
-	MapName     string   `json:"mapName"`
-	MapWidth    int      `json:"mapWidth"`
-	MapHeight   int      `json:"mapHeight"`
-	Seed        int64    `json:"seed"`
+	StartedAt   string      `json:"startedAt"`
+	UpdatedAt   string      `json:"updatedAt"`
+	MapName     string      `json:"mapName"`
+	MapWidth    int         `json:"mapWidth"`
+	MapHeight   int         `json:"mapHeight"`
+	Map         *MapSummary `json:"map,omitempty"`
+	Seed        int64       `json:"seed"`
 	Mode        string   `json:"mode"`
 	PhysBackend string   `json:"physBackend"`
 	AIProfiles  []string `json:"aiProfiles,omitempty"`
@@ -235,6 +261,7 @@ func NewSession(cfg SessionConfig) *Session {
 			MapName:     cfg.MapName,
 			MapWidth:    cfg.MapWidth,
 			MapHeight:   cfg.MapHeight,
+			Map:         cfg.Map,
 			Seed:        cfg.Seed,
 			Mode:        cfg.Mode,
 			PhysBackend: cfg.PhysBackend,

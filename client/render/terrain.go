@@ -60,6 +60,8 @@ uniform sampler2D texture2; // real-time directional shadow depth map of 3D obje
 
 uniform vec3 sunDir;
 uniform float contourInterval;
+uniform float contourMajorInterval;
+uniform float contourStrength;
 uniform float heightBandInterval;
 uniform float waterLevel;
 uniform vec3 highTint;
@@ -157,21 +159,54 @@ void main() {
     vec3 sunLight = vec3(0.76, 0.73, 0.65) * (0.20 + 0.80 * ndotl) * mix(0.32, 1.0, shadow);
     landCol *= (ambient + sunLight);
 
-    // 3. Anti-aliased contour lines aligned with height bands (using screen-space derivatives)
+    // 3. Dashed, semi-transparent terrain-blended isolines (smoothly suppressed on flat ground & cliff faces)
     float slope = length(N.xz) / max(0.05, N.y);
-    if (contourInterval > 0.1) {
-        float cCoord = relH / contourInterval;
-        float distMinor = abs(fract(cCoord + 0.5) - 0.5) / max(fwidth(cCoord), 0.0001);
-        float minorLine = 1.0 - smoothstep(0.45, 1.30, distMinor);
+    if (contourInterval > 0.1 && contourStrength > 0.01) {
+        // Use exact Euclidean screen-space height gradient so pixel thickness is 100% uniform
+        // across 1x/2x modes, all slope steepnesses, and all contour angles.
+        float fwH = max(length(vec2(dFdx(relH), dFdy(relH))), 0.0001);
 
-        float mCoord = relH / max(1.0, heightBandInterval);
-        float distMajor = abs(fract(mCoord + 0.5) - 0.5) / max(fwidth(mCoord), 0.0001);
-        float majorLine = 1.0 - smoothstep(0.55, 1.45, distMajor);
+        float hDistMinor = abs(fract(relH / contourInterval + 0.5) - 0.5) * contourInterval;
+        float distMinor = hDistMinor / fwH;
+        float minorLine = 1.0 - smoothstep(0.42, 1.25, distMinor);
+        float aliasMinor = 1.0 - smoothstep(0.24, 0.48, fwH / contourInterval);
 
-        float flatMask = (1.0 - smoothstep(0.42, 0.75, slope)) * (1.0 - lavaEmissive);
+        float majInt = max(contourInterval, contourMajorInterval);
+        float hDistMajor = abs(fract(relH / majInt + 0.5) - 0.5) * majInt;
+        float distMajor = hDistMajor / fwH;
+        float majorLine = 1.0 - smoothstep(0.42, 1.25, distMajor);
+        float aliasMajor = 1.0 - smoothstep(0.24, 0.48, fwH / majInt);
+
+        // World-space dashing along the isoline tangent using 45-deg diagonal projections
+        // so dash spacing stays uniform across all orientations without global coordinate swimming.
+        float gradLen = length(N.xz);
+        vec2 isoTan = (gradLen > 0.001) ? vec2(-N.z, N.x) / gradLen : vec2(1.0, 0.0);
+        float pPlus = (wp.x + wp.y) * 0.70710678;
+        float pMinus = (wp.x - wp.y) * 0.70710678;
+        float wPlus = smoothstep(-0.12, 0.12, isoTan.x * isoTan.y);
+
+        float dP = smoothstep(-0.14, 0.10, cos(pPlus * 1.40));
+        float dM = smoothstep(-0.14, 0.10, cos(pMinus * 1.40));
+        float dash = mix(dM, dP, wPlus);
+
+        // Nyquist blend at strategic zoom so dashes never moire-shimmer
+        float dashNyq = 1.0 - smoothstep(0.75, 1.65, fw);
+        dash = mix(0.58, dash, dashNyq);
+
+        // Suppress isolines on near-flat plains (eliminates flat-ground contour squiggle glitches)
+        // and on steep cliff walls (already outlined by cliffAO)
+        float slopeFade = smoothstep(0.025, 0.085, slope);
+        float steepFade = 1.0 - smoothstep(0.55, 0.92, slope);
         float dryMask = smoothstep(waterLevel + 0.05, waterLevel + 0.35, h);
-        landCol *= 1.0 - minorLine * 0.085 * flatMask * dryMask;
-        landCol *= 1.0 - majorLine * 0.14 * flatMask * dryMask;
+        float baseMask = slopeFade * steepFade * dryMask * (1.0 - lavaEmissive);
+
+        float minorW = minorLine * aliasMinor * dash * 0.24;
+        float majorW = majorLine * aliasMajor * dash * 0.36;
+        float isoAlpha = clamp(max(minorW, majorW) * baseMask * contourStrength, 0.0, 0.50);
+
+        // Semi-transparent terrain-blended contour ink (preserves local grass/sand/rock hue)
+        vec3 isoTarget = landCol * 0.48 + vec3(0.025, 0.035, 0.025);
+        landCol = mix(landCol, isoTarget, isoAlpha);
     }
 
     // 4. Cliff crest dark outline + darkened base AO band
@@ -213,6 +248,27 @@ type terrainChunk struct {
 	lod2       meshBuf // 4-unit step (full-map strategic zoom on 1024-2048 maps)
 }
 
+// ContourMode selects terrain elevation isoline density.
+type ContourMode int
+
+const (
+	ContourRare  ContourMode = iota // default: rare isolines (1x physics.json interval)
+	ContourDense                    // dense isolines (2x frequency / half elevation step)
+	ContourNone                     // no isolines
+)
+
+// Label returns a short HUD label for the contour density mode.
+func (m ContourMode) Label() string {
+	switch m {
+	case ContourDense:
+		return "2x"
+	case ContourNone:
+		return "Off"
+	default:
+		return "1x"
+	}
+}
+
 // TerrainRenderer renders the chunked 3D heightmap terrain with all height cues,
 // GPU-meshed rock formations, and shadowed map markers.
 type TerrainRenderer struct {
@@ -234,6 +290,8 @@ type TerrainRenderer struct {
 	locCueTex          int32
 	locSunDir          int32
 	locContour         int32
+	locContourMajor    int32
+	locContourStrength int32
 	locBand            int32
 	locWaterLevel      int32
 	locHighTint        int32
@@ -243,10 +301,61 @@ type TerrainRenderer struct {
 	locShadowTexelSize int32
 	locTime            int32
 	cameraPitchDeg     float64
+	baseContour        float64
+	baseBand           float64
+	contourMode        ContourMode
 
 	VisibleChunks int
 	TotalChunks   int
 	ActiveLOD     int
+}
+
+// ContourMode returns the active isoline density mode.
+func (tr *TerrainRenderer) ContourMode() ContourMode {
+	if tr == nil {
+		return ContourRare
+	}
+	return tr.contourMode
+}
+
+// SetContourMode updates the isoline density mode and pushes shader uniforms.
+func (tr *TerrainRenderer) SetContourMode(m ContourMode) {
+	if tr == nil {
+		return
+	}
+	if m < ContourRare || m > ContourNone {
+		m = ContourRare
+	}
+	tr.contourMode = m
+
+	var minor, major, strength float32
+	switch m {
+	case ContourNone:
+		minor, major, strength = 0, 0, 0
+	case ContourDense:
+		// Keep major index contours aligned with height bands and identical line weight;
+		// 2x purely adds intermediate half-step minor isolines in between.
+		minor = float32(tr.baseContour * 0.5)
+		major = float32(tr.baseBand)
+		strength = 1.0
+	default: // ContourRare
+		minor = float32(tr.baseContour)
+		major = float32(tr.baseBand)
+		strength = 1.0
+	}
+	rl.SetShaderValue(tr.shader, tr.locContour, []float32{minor}, rl.ShaderUniformFloat)
+	rl.SetShaderValue(tr.shader, tr.locContourMajor, []float32{major}, rl.ShaderUniformFloat)
+	rl.SetShaderValue(tr.shader, tr.locContourStrength, []float32{strength}, rl.ShaderUniformFloat)
+}
+
+// CycleContourMode cycles terrain isolines: 1x (default) -> 2x -> Off -> 1x.
+func (tr *TerrainRenderer) CycleContourMode() ContourMode {
+	if tr == nil {
+		return ContourRare
+	}
+	next := (tr.contourMode + 1) % 3
+	tr.SetContourMode(next)
+	return next
 }
 
 // SetCameraPitch updates the active camera pitch (degrees) used for building & flag tilt compensation.
@@ -276,13 +385,20 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	ter := view.Terrain()
 	gd := view.GameData()
 
-	tr := &TerrainRenderer{ter: ter, cameraPitchDeg: gd.Physics.CameraPitchDeg}
+	tr := &TerrainRenderer{
+		ter:            ter,
+		cameraPitchDeg: gd.Physics.CameraPitchDeg,
+		baseContour:    gd.Physics.ContourInterval,
+		baseBand:       gd.Physics.HeightBandInterval,
+	}
 
 	// 1. Load GLSL #version 330 terrain shader
 	tr.shader = rl.LoadShaderFromMemory(terrainVS, terrainFS)
 	tr.locCueTex = rl.GetShaderLocation(tr.shader, "texture1")
 	tr.locSunDir = rl.GetShaderLocation(tr.shader, "sunDir")
 	tr.locContour = rl.GetShaderLocation(tr.shader, "contourInterval")
+	tr.locContourMajor = rl.GetShaderLocation(tr.shader, "contourMajorInterval")
+	tr.locContourStrength = rl.GetShaderLocation(tr.shader, "contourStrength")
 	tr.locBand = rl.GetShaderLocation(tr.shader, "heightBandInterval")
 	tr.locWaterLevel = rl.GetShaderLocation(tr.shader, "waterLevel")
 	tr.locHighTint = rl.GetShaderLocation(tr.shader, "highTint")
@@ -298,10 +414,10 @@ func NewTerrainRenderer(view sim.View) *TerrainRenderer {
 	sunVec := vec.V3(s[0], s[2], s[1]).Norm()
 	tr.sunDir = sunVec
 	rl.SetShaderValue(tr.shader, tr.locSunDir, []float32{float32(sunVec.X), float32(sunVec.Y), float32(sunVec.Z)}, rl.ShaderUniformVec3)
-	rl.SetShaderValue(tr.shader, tr.locContour, []float32{float32(gd.Physics.ContourInterval)}, rl.ShaderUniformFloat)
 	rl.SetShaderValue(tr.shader, tr.locBand, []float32{float32(gd.Physics.HeightBandInterval)}, rl.ShaderUniformFloat)
 	rl.SetShaderValue(tr.shader, tr.locWaterLevel, []float32{float32(ter.WaterLevel)}, rl.ShaderUniformFloat)
 	rl.SetShaderValue(tr.shader, tr.locShadowEnabled, []float32{0.0}, rl.ShaderUniformFloat)
+	tr.SetContourMode(ContourRare)
 
 	biome := gd.Surfaces.Biome(ter.Biome)
 	rl.SetShaderValue(tr.shader, tr.locHighTint, rgbToFloat3(biome.HighTint), rl.ShaderUniformVec3)
@@ -571,6 +687,7 @@ const (
 	surfMarsh
 	surfConcrete
 	surfScorched
+	surfSwamp
 )
 
 type albedoPalette struct {
@@ -629,6 +746,8 @@ func surfaceKindFromName(name string) surfaceKind {
 		return surfConcrete
 	case "scorched":
 		return surfScorched
+	case "swamp":
+		return surfSwamp
 	default:
 		return surfGround
 	}
@@ -887,10 +1006,13 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 
 	var r, g, b float64
 	var lavaEmissive float64
-	var roadW, dirtRoadW, concW, lavaW float64
+	var roadW, dirtRoadW, concW, lavaW, sandW, rockW float64
 
 	// Fast path when all 4 warped cell corners share the exact same surface ID
-	if id00 == id10 && id00 == id01 && id00 == id11 {
+	// (skip fast path for surfWater above deep riverbed so shorelines & shallows smoothly inherit
+	// the adjacent beach surface via a C1 compact-support kernel with zero cell-grid staircase!).
+	allSame := id00 == id10 && id00 == id01 && id00 == id11
+	if allSame && !(pal.kinds[id00] == surfWater && hVal >= pal.waterLevel-1.80) {
 		k := pal.kinds[id00]
 		slope := 0.0
 		if k != surfRoad && k != surfConcrete && k != surfLava {
@@ -906,6 +1028,10 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 			concW = 1.0
 		case surfLava:
 			lavaW = 1.0
+		case surfSand:
+			sandW = 1.0
+		case surfRock:
+			rockW = 1.0
 		}
 	} else {
 		// Accumulate bilinear weights across up to 4 unique surfaces (zero allocations)
@@ -914,8 +1040,8 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 		w01 := (1.0 - fx) * fy
 		w11 := fx * fy
 
-		var uIDs [4]uint8
-		var uWts [4]float64
+		var uIDs [8]uint8
+		var uWts [8]float64
 		nUnique := 0
 		addCorner := func(id uint8, w float64) {
 			if w <= 1e-6 {
@@ -927,17 +1053,123 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 					return
 				}
 			}
-			uIDs[nUnique] = id
-			uWts[nUnique] = w
-			nUnique++
+			if nUnique < len(uIDs) {
+				uIDs[nUnique] = id
+				uWts[nUnique] = w
+				nUnique++
+			}
 		}
 		addCorner(id00, w00)
 		addCorner(id10, w10)
 		addCorner(id01, w01)
 		addCorner(id11, w11)
 
+		// Across dry ground and shallow water (down to -1.45u below WaterLevel), smoothly inherit
+		// adjacent dry shore surfaces using a C1 compact-support radial kernel (radius 2.2 cells,
+		// strictly zero before the stencil edge) so sandy/rocky/marshy shorelines NEVER exhibit
+		// axis-aligned 2u cell-boundary steps on land OR underwater!
+		dryShoreFade := 1.0
+		if hVal < pal.waterLevel {
+			dryShoreFade = vec.Smoothstep(pal.waterLevel-1.80, pal.waterLevel-0.15, hVal)
+		}
+		if hVal >= pal.waterLevel-1.80 {
+			drySum := 0.0
+			hasWater := false
+			for i := 0; i < nUnique; i++ {
+				if pal.kinds[uIDs[i]] == surfWater {
+					hasWater = true
+				} else {
+					drySum += uWts[i]
+				}
+			}
+			if hasWater {
+				for i := 0; i < nUnique; i++ {
+					if pal.kinds[uIDs[i]] == surfWater {
+						uWts[i] = 0
+					}
+				}
+				// Always evaluate compact C1 kernel when drySum < 0.45 so both dry bank edges and
+				// shallow underwater beds transition smoothly with zero cutoff cliff.
+				if drySum < 0.45 {
+					var nIDs [8]uint8
+					var nWts [8]float64
+					nDry := 0
+					nDrySum := 0.0
+					nAllSum := 0.0
+					const kernelR = 2.6
+					for dy := -2; dy <= 3; dy++ {
+						ny := cy0 + dy
+						dyF := float64(ny) - gy
+						dy2 := dyF * dyF
+						if dy2 >= kernelR*kernelR {
+							continue
+						}
+						for dx := -2; dx <= 3; dx++ {
+							nx := cx0 + dx
+							dxF := float64(nx) - gx
+							r2 := dxF*dxF + dy2
+							if r2 >= kernelR*kernelR {
+								continue
+							}
+							// Compact C1 radial smoothstep kernel: strictly 0 at r == kernelR with gentle falloff.
+							kw := vec.Smoothstep(kernelR, 0.0, math.Sqrt(r2))
+							nAllSum += kw
+							nid := sampleSurfID(nx, ny)
+							if pal.kinds[nid] == surfWater {
+								continue
+							}
+							nDrySum += kw
+							found := false
+							for j := 0; j < nDry; j++ {
+								if nIDs[j] == nid {
+									nWts[j] += kw
+									found = true
+									break
+								}
+							}
+							if !found && nDry < len(nIDs) {
+								nIDs[nDry] = nid
+								nWts[nDry] = kw
+								nDry++
+							}
+						}
+					}
+					t2x2 := vec.Smoothstep(0.0, 0.45, drySum)
+					if nDrySum > 1e-6 {
+						dryFrac := nDrySum / math.Max(nAllSum, 1e-6)
+						// On dry ground keep 100% shore surface; underwater blend smoothly with t2x2 so
+						// there is zero jump at drySum == 0.45 or at the kernel radius!
+						if hVal < pal.waterLevel {
+							dryShoreFade *= vec.Lerp(vec.Smoothstep(0.0, 0.42, dryFrac), 1.0, t2x2)
+						}
+						if drySum > 1e-6 {
+							scale2x2 := t2x2 / drySum
+							for i := 0; i < nUnique; i++ {
+								uWts[i] *= scale2x2
+							}
+						}
+						scaleK := (1.0 - t2x2) / nDrySum
+						for j := 0; j < nDry; j++ {
+							addCorner(nIDs[j], nWts[j]*scaleK)
+						}
+					} else {
+						dryShoreFade = 0.0
+						addCorner(id00, 1.0)
+					}
+				} else {
+					invDry := 1.0 / drySum
+					for i := 0; i < nUnique; i++ {
+						uWts[i] *= invDry
+					}
+				}
+			}
+		}
+
 		needSlope := false
 		for i := 0; i < nUnique; i++ {
+			if uWts[i] <= 1e-6 {
+				continue
+			}
 			k := pal.kinds[uIDs[i]]
 			if k != surfRoad && k != surfConcrete && k != surfLava {
 				needSlope = true
@@ -950,8 +1182,11 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 		}
 
 		for i := 0; i < nUnique; i++ {
-			id := uIDs[i]
 			w := uWts[i]
+			if w <= 1e-6 {
+				continue
+			}
+			id := uIDs[i]
 			k := pal.kinds[id]
 			sr, sg, sb, em := evalSurfaceColor(pal, id, k, w, tx, ty, wx, wy, hVal, slope)
 			r += sr * w
@@ -967,8 +1202,14 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 				concW += w
 			case surfLava:
 				lavaW += w
+			case surfSand:
+				sandW += w
+			case surfRock:
+				rockW += w
 			}
 		}
+		sandW *= dryShoreFade
+		rockW *= dryShoreFade
 	}
 
 	// 3. Crisp surface-edge shoulders/verges along road, dirt_road, and concrete borders
@@ -997,10 +1238,11 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 		b += 13.0 * bevel * 0.55
 	}
 
-	// 4. Smooth sandy-to-silty underwater riverbed transition below WaterLevel
+	// 4. Smooth underwater riverbed transition below WaterLevel (golden sand off sandy beaches,
+	// wet grey cobble stone off rocky beaches, muted earthy silt off grass/marsh/swamp banks).
 	if hVal < pal.waterLevel && lavaW < 0.5 {
-		subMask := vec.Smoothstep(pal.waterLevel, pal.waterLevel-0.35, hVal) * (1.0 - lavaW)
-		br, bg, bb := evalRiverbedColor(pal, tx, ty, wx, wy, hVal)
+		subMask := vec.Smoothstep(pal.waterLevel, pal.waterLevel-0.85, hVal) * (1.0 - lavaW)
+		br, bg, bb := evalRiverbedColor(pal, tx, ty, wx, wy, hVal, sandW, rockW)
 		r = vec.Lerp(r, br, subMask)
 		g = vec.Lerp(g, bg, subMask)
 		b = vec.Lerp(b, bb, subMask)
@@ -1020,20 +1262,38 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 	}
 }
 
-func evalRiverbedColor(pal *albedoPalette, tx, ty int, wx, wy, hVal float64) (float64, float64, float64) {
+func evalRiverbedColor(pal *albedoPalette, tx, ty int, wx, wy, hVal, sandW, rockW float64) (float64, float64, float64) {
 	bedT := vec.Clamp((pal.waterLevel-hVal)/2.4, 0.0, 1.0)
-	r := vec.Lerp(pal.sandRGB[0], pal.mudRGB[0], bedT)
-	g := vec.Lerp(pal.sandRGB[1], pal.mudRGB[1], bedT)
-	b := vec.Lerp(pal.sandRGB[2], pal.mudRGB[2], bedT)
+	// Shallow bed matches sandy shores where sandW > 0 and cool wet cobble stone where rockW > 0;
+	// off grass/marsh/swamp banks it uses neutral damp river-silt (not bright lawn green).
+	siltR := pal.rockRGB[0]*0.42 + pal.baseRGB[0]*0.26 + pal.waterDeep[0]*0.22
+	siltG := pal.rockRGB[1]*0.42 + pal.baseRGB[1]*0.28 + pal.waterDeep[1]*0.22
+	siltB := pal.rockRGB[2]*0.40 + pal.baseRGB[2]*0.24 + pal.waterDeep[2]*0.26
 
-	// Subtle deep-channel cool silt tint
-	coolT := bedT * 0.16
-	r = vec.Lerp(r, pal.waterDeep[0], coolT)
-	g = vec.Lerp(g, pal.waterDeep[1], coolT)
-	b = vec.Lerp(b, pal.waterDeep[2], coolT)
+	cobbleR := pal.rockRGB[0]*0.76 + pal.waterDeep[0]*0.12
+	cobbleG := pal.rockRGB[1]*0.76 + pal.waterDeep[1]*0.12
+	cobbleB := pal.rockRGB[2]*0.78 + pal.waterDeep[2]*0.14
+
+	shallowR := vec.Lerp(siltR, pal.sandRGB[0], vec.Clamp(sandW, 0, 1))
+	shallowG := vec.Lerp(siltG, pal.sandRGB[1], vec.Clamp(sandW, 0, 1))
+	shallowB := vec.Lerp(siltB, pal.sandRGB[2], vec.Clamp(sandW, 0, 1))
+	if rockW > 0 {
+		rw := vec.Clamp(rockW, 0, 1)
+		shallowR = vec.Lerp(shallowR, cobbleR, rw)
+		shallowG = vec.Lerp(shallowG, cobbleG, rw)
+		shallowB = vec.Lerp(shallowB, cobbleB, rw)
+	}
+
+	deepR := pal.baseRGB[0]*0.26 + pal.waterDeep[0]*0.60
+	deepG := pal.baseRGB[1]*0.28 + pal.waterDeep[1]*0.60
+	deepB := pal.baseRGB[2]*0.28 + pal.waterDeep[2]*0.60
+
+	r := vec.Lerp(shallowR, deepR, bedT)
+	g := vec.Lerp(shallowG, deepG, bedT)
+	b := vec.Lerp(shallowB, deepB, bedT)
 
 	// Subtle riverbed pebbles & current ripples
-	ripple := valueNoise2D(wx*0.55, wy*0.55, 801)*6.5 + hashNoise(tx, ty)*5.0
+	ripple := valueNoise2D(wx*0.55, wy*0.55, 801)*6.0 + hashNoise(tx, ty)*4.5
 	return r + ripple, g + ripple*0.95, b + ripple*0.85
 }
 
@@ -1143,23 +1403,46 @@ func evalSurfaceColor(
 		}
 
 	case surfMarsh:
-		// Deep olive-peat wetland patches with dark shallow water pockets & brighter sedge/reed tufts
-		bog := valueNoise2D(wx*0.30, wy*0.30, 1001)*0.60 + valueNoise2D(wx*0.75, wy*0.75, 1002)*0.40
+		// Soggy olive-green fen meadow with damp sedge grass, brighter reed tufts & light seepage hollows
+		bog := valueNoise2D(wx*0.28, wy*0.28, 1001)*0.60 + valueNoise2D(wx*0.72, wy*0.72, 1002)*0.40
 		r = base[0] + fine*4.5
-		g = base[1] + fine*5.0
+		g = base[1] + fine*5.5
 		b = base[2] + fine*3.8
-		if bog < -0.10 {
-			poolT := vec.Smoothstep(-0.10, -0.52, bog) * 0.65
-			r = vec.Lerp(r, pal.waterDeep[0]*0.95+10.0, poolT)
-			g = vec.Lerp(g, pal.waterDeep[1]*0.90+12.0, poolT)
-			b = vec.Lerp(b, pal.waterDeep[2]*0.70+6.0, poolT)
+		if bog < -0.18 {
+			poolT := vec.Smoothstep(-0.18, -0.60, bog) * 0.48
+			r = vec.Lerp(r, pal.waterDeep[0]*0.90+12.0, poolT)
+			g = vec.Lerp(g, pal.waterDeep[1]*0.92+16.0, poolT)
+			b = vec.Lerp(b, pal.waterDeep[2]*0.72+8.0, poolT)
 		}
-		reed := valueNoise2D(wx*1.9, wy*1.9, 1003)
-		if reed > 0.30 && bog > -0.18 {
-			tuft := vec.Smoothstep(0.30, 0.78, reed)
-			r += 17.0 * tuft
-			g += 24.0 * tuft
+		reed := valueNoise2D(wx*1.85, wy*1.85, 1003)
+		if reed > 0.24 && bog > -0.22 {
+			tuft := vec.Smoothstep(0.24, 0.74, reed)
+			r += 18.0 * tuft
+			g += 26.0 * tuft
 			b += 8.0 * tuft
+		}
+
+	case surfSwamp:
+		// Deep dark mossy mire with standing teal-green bog pools, dark peat & lush emerald moss hummocks
+		mire := valueNoise2D(wx*0.24, wy*0.24, 1301)*0.62 + valueNoise2D(wx*0.66, wy*0.66, 1302)*0.38
+		r = base[0] + fine*4.0
+		g = base[1] + fine*4.8
+		b = base[2] + fine*3.8
+		if mire < 0.04 {
+			// Standing dark bog water pockets
+			poolT := vec.Smoothstep(0.04, -0.46, mire) * 0.72
+			r = vec.Lerp(r, pal.waterDeep[0]*0.78+4.0, poolT)
+			g = vec.Lerp(g, pal.waterDeep[1]*0.86+10.0, poolT)
+			b = vec.Lerp(b, pal.waterDeep[2]*0.78+6.0, poolT)
+		} else {
+			// Lush mossy hummocks & cattail/sedge clusters rising out of the swamp
+			moss := valueNoise2D(wx*1.45, wy*1.45, 1303)
+			if moss > 0.14 {
+				tuft := vec.Smoothstep(0.14, 0.72, moss) * vec.Smoothstep(0.04, 0.28, mire)
+				r += 10.0 * tuft
+				g += 24.0 * tuft
+				b += 6.0 * tuft
+			}
 		}
 
 	case surfSand:
@@ -1250,8 +1533,11 @@ func evalSurfaceColor(
 		b = base[2] - charDepth*19.0 + ash*9.0 + fine*5.0
 
 	case surfWater:
-		if hVal < pal.waterLevel {
-			r, g, b = evalRiverbedColor(pal, tx, ty, wx, wy, hVal)
+		// Real water is rendered by the translucent 3D water plane at WaterLevel;
+		// underwater pixels and coarse 2x2 surfWater cells straddling dry banks
+		// must render as natural damp shoreline/riverbed (never opaque blue or fake sand).
+		if hVal < pal.waterLevel+2.2 {
+			r, g, b = evalRiverbedColor(pal, tx, ty, wx, wy, math.Min(hVal, pal.waterLevel), 0.0, 0.0)
 		} else {
 			ripple := valueNoise2D(wx*0.45, wy*0.45, 802)*9.0 + fine*4.5
 			r = base[0] + ripple*0.75
@@ -1286,21 +1572,22 @@ func evalSurfaceColor(
 		emissive = vec.Clamp(vein*0.85+hotCore*0.15, 0.0, 1.0)
 	}
 
-	// Continuous slope -> stratified rock transition on steep hills and cliffs
+	// Continuous slope -> weathered rock transition on steep impassable mountain slopes
+	// (keeps rolling passable hills grassy while letting smooth impassable slopes reveal natural rock).
 	if k != surfRock && k != surfRoad && k != surfConcrete && k != surfLava {
 		var rockT float64
 		if pal.isSlopeBase[id] {
-			if slope > pal.gentleMax*1.05 {
-				rockT = vec.Smoothstep(pal.gentleMax*1.10, pal.maxSlope*1.05, slope)
+			if slope > pal.maxSlope*0.85 {
+				rockT = vec.Smoothstep(pal.maxSlope*0.85, pal.maxSlope*1.65, slope)
 			}
-		} else if slope > pal.maxSlope*0.95 {
-			rockT = vec.Smoothstep(pal.maxSlope*0.95, pal.maxSlope*1.45, slope)
+		} else if slope > pal.maxSlope*1.10 {
+			rockT = vec.Smoothstep(pal.maxSlope*1.10, pal.maxSlope*1.85, slope)
 		}
 		if rockT > 0.001 {
 			rr, rg, rb := evalRockColor(pal, pal.rockRGB, tx, ty, wx, wy, hVal)
-			r = vec.Lerp(r, rr, rockT)
-			g = vec.Lerp(g, rg, rockT)
-			b = vec.Lerp(b, rb, rockT)
+			r = vec.Lerp(r, rr, rockT*0.88)
+			g = vec.Lerp(g, rg, rockT*0.88)
+			b = vec.Lerp(b, rb, rockT*0.88)
 		}
 	}
 
@@ -1448,10 +1735,11 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 				}
 			}
 
-			// 2. Smooth cliff crest outline + base AO (continuous in slope so cliff cheeks taper cleanly)
+			// 2. Smooth cliff crest outline + base AO — only sheer rocky cliffs (slope > maxSlope*1.90)
+			// darken strongly so smooth impassable mountain slopes (0.66..1.20) shade naturally.
 			sl := float64(slopes[y*w+x])
-			cliffFace := vec.Smoothstep(maxSlope*0.88, maxSlope*1.65, sl)
-			cliffAO := 1.0 - 0.78*cliffFace
+			cliffFace := vec.Smoothstep(maxSlope*1.90, maxSlope*2.75, sl)
+			cliffAO := 1.0 - 0.72*cliffFace
 			if cliffFace < 0.6 {
 				for dy := -3; dy <= 3; dy++ {
 					ny := y + dy
@@ -1464,11 +1752,11 @@ func buildCueImage(ter *terrain.Terrain, gd *data.GameData) *image.RGBA {
 							continue
 						}
 						nsl := float64(slopes[ny*w+nx])
-						if nsl > maxSlope*0.95 && float64(ter.Heights[ny*w+nx]) > h0+1.2 {
-							nStrength := vec.Smoothstep(maxSlope*0.95, maxSlope*1.45, nsl)
+						if nsl > maxSlope*1.95 && float64(ter.Heights[ny*w+nx]) > h0+1.5 {
+							nStrength := vec.Smoothstep(maxSlope*1.95, maxSlope*2.65, nsl)
 							dist := math.Hypot(float64(dx), float64(dy))
 							if dist <= 3.2 {
-								ao := 1.0 - 0.38*nStrength*(1.0-dist/3.2)
+								ao := 1.0 - 0.34*nStrength*(1.0-dist/3.2)
 								if ao < cliffAO {
 									cliffAO = ao
 								}
