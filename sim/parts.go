@@ -86,6 +86,7 @@ const (
 	PartTankTrap   // Low anti-tank obstacle (blocks all vehicles S/M/L/XL; shells & vision pass over)
 	PartFoundation // Stage-2 building fundament slab & broken curbs (blocks S/M/L; XS passes; XL crushes; shells/vision pass over)
 	PartBush       // Low leafy scrub bush (S-XL vehicles crush/drive through freely; XS robots conceal inside)
+	PartReeds      // Waterside cattails/reeds/bulrushes (S-XL vehicles crush/wade through freely; XS robots conceal inside)
 	PartFuelTank   // Industrial fuel silo / storage tank (explodes violently on destruction, chain-reacting!)
 	PartRadioMast  // Tall skeletal abandoned radio / radar communications mast (L/XL crush; shells/vision pass)
 	PartCargoProp  // Industrial yard micro-prop: shipping container, rusted cargo truck, or concrete road barrier (XL crushes)
@@ -105,7 +106,7 @@ func (k PartKind) IsBoxObstacle() bool {
 // fences, foundations, bushes, tank traps, and open lattice masts let shells pass over).
 func (k PartKind) BlocksShells() bool {
 	switch k {
-	case PartFence, PartTankTrap, PartFoundation, PartBush, PartRadioMast, PartTreeFallen, PartScrapA, PartScrapB, PartScrapC, PartRockShard:
+	case PartFence, PartTankTrap, PartFoundation, PartBush, PartReeds, PartRadioMast, PartTreeFallen, PartScrapA, PartScrapB, PartScrapC, PartRockShard:
 		return false
 	default:
 		return true

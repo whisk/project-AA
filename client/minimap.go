@@ -102,8 +102,8 @@ func minimapSurfaceColor(biome data.BiomeDef, surfName string, baseCol data.RGB)
 	switch surfName {
 	case "road":
 		return data.RGB{94, 96, 100}
-	case "dirt_road":
-		return data.RGB{146, 126, 96}
+	case "gravel_road", "dirt_road":
+		return data.RGB{156, 152, 140}
 	case "mud":
 		return data.RGB{92, 74, 52}
 	case "marsh":
@@ -116,6 +116,10 @@ func minimapSurfaceColor(biome data.BiomeDef, surfName string, baseCol data.RGB)
 		return data.RGB{224, 232, 238}
 	case "rock":
 		return data.RGB{116, 118, 112}
+	case "scree":
+		return data.RGB{136, 134, 126}
+	case "forest_floor":
+		return data.RGB{78, 100, 56}
 	case "rubble":
 		return data.RGB{126, 120, 112}
 	case "concrete":
@@ -200,7 +204,7 @@ func (m *minimapWidget) bakeBaseTerrain(view sim.View) {
 				switch surf.Name {
 				case "road", "concrete", "scorched":
 					tHigh *= 0.22
-				case "dirt_road", "marsh", "swamp", "mud", "rubble":
+				case "gravel_road", "dirt_road", "marsh", "swamp", "mud", "rubble", "scree", "forest_floor":
 					tHigh *= 0.42
 				}
 

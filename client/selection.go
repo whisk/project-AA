@@ -347,6 +347,21 @@ func (s *selectionState) handleInput(
 			return
 		}
 		selTeam := primarySelectionTeam(snaps, s.selected)
+		ctrlDown := rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl)
+		if ctrlDown && world != nil && world.Terrain() != nil {
+			if deckZ, _, bIdx, sIdx, onDeck := world.Terrain().BridgeDeckAt(hoverPos.X, hoverPos.Y); onDeck {
+				seg := &world.Terrain().Bridges[bIdx].Segments[sIdx]
+				world.Enqueue(sim.Command{
+					Kind:    sim.CmdAttackGround,
+					Player:  playerTeam,
+					UnitIDs: selIDs,
+					Target:  seg.Pos,
+					Queue:   shiftDown,
+				})
+				s.setPing(vec.V3(seg.Pos.X, seg.Pos.Y, deckZ), rl.NewColor(255, 134, 54, 255))
+				return
+			}
+		}
 		picked := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, act.MouseScreenX, act.MouseScreenY)
 		if picked != nil && picked.Team >= 0 && selTeam >= 0 && picked.Team != selTeam {
 			world.Enqueue(sim.Command{

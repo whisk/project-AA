@@ -331,6 +331,7 @@ type View interface {
 	HQAlive(player int) bool
 	Winner() int // -1 ongoing, 0 player 0 wins, 1 player 1 wins, 2 draw
 	Units() []UnitSnapshot
+	Bridges() []BridgeSnapshot
 	Projectiles() []ProjectileSnapshot
 	RecentBlasts() []BlastEvent
 	RecentShots() []ShotEvent
@@ -516,6 +517,8 @@ func (v *StaticView) Units() []UnitSnapshot {
 			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
 		case "bush":
 			kind = PartBush
+		case "reeds":
+			kind = PartReeds
 		case "wall":
 			kind = PartWall
 			halfExt = polyLocalHalfExtents(obs.Pos, obs.Rotation, obs.Polygon, obs.Scale)
@@ -545,6 +548,8 @@ func (v *StaticView) Units() []UnitSnapshot {
 			variant = uint8(obs.ID % 9)
 		} else if kind == PartBush {
 			variant = uint8(obs.ID % 4)
+		} else if kind == PartReeds {
+			variant = uint8(obs.ID % 3)
 		}
 		out = append(out, UnitSnapshot{
 			ID:                  nextID + uint32(obs.ID),
@@ -585,7 +590,7 @@ func (v *StaticView) Units() []UnitSnapshot {
 			Team:                -1,
 			Wreck:               true,
 			PartKind:            PartTree,
-			ShapeVariant:        uint8((tr.ID + i) % 3),
+			ShapeVariant:        treeSpeciesVariant(tr.Species, tr.ID+i),
 			Radius:              tr.TrunkRadius,
 			Height:              ch,
 			Pos:                 tr.Pos,
@@ -603,6 +608,10 @@ func (v *StaticView) Units() []UnitSnapshot {
 	}
 	return out
 }
+func (v *StaticView) Bridges() []BridgeSnapshot {
+	return buildBridgeSnapshots(v.terrain)
+}
+
 func (v *StaticView) Projectiles() []ProjectileSnapshot { return nil }
 func (v *StaticView) RecentBlasts() []BlastEvent        { return nil }
 func (v *StaticView) RecentShots() []ShotEvent          { return nil }

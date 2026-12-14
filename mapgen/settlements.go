@@ -188,7 +188,7 @@ func buildSettlements(zp *zonePartition, gm graphMetrics, tf *terrainFields, rn 
 
 			// Lone 1-2 building rural outposts sometimes sit directly on grass without a paved plaza.
 			if targetTotal >= 3 || z.HomePlayer >= 0 || z.HasFactory || rng.Chance(0.55) {
-				paintCompoundPlaza(tf.Surfaces, tf.Heights, rn.RoadMask, W, H, hub, plazaHW, plazaHH, ang, waterLevel, p.CityAmount, p.WreckAmount, p.TreeAmount, rng)
+				paintCompoundPlaza(tf.Surfaces, tf.Heights, rn.RoadMask, W, H, hub, plazaHW, plazaHH, ang, waterLevel, p.CityAmount, p.WreckAmount, p.Vegetation, rng)
 			} else {
 				plazaHW, plazaHH = 0, 0
 			}
@@ -1047,7 +1047,7 @@ func paintFlagSpur(surfaces []uint8, heights []float32, sw, sh, W int, flagPos, 
 					continue
 				}
 				if float64(heights[clampInt(ny*2+1, 0, H-1)*W+clampInt(nx*2+1, 0, W-1)]) >= waterLevel+0.2 {
-					surfaces[idx] = SurfDirtRoad
+					surfaces[idx] = SurfGravelRoad
 				}
 			}
 		}

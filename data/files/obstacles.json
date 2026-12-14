@@ -63,6 +63,17 @@
       "pushClasses": [],
       "passClasses": ["XS"]
     },
+    "reeds": {
+      "height": 2.2,
+      "destructible": true,
+      "hp": 14,
+      "dynamic": false,
+      "blocksVision": false,
+      "blocksShells": false,
+      "crushClasses": ["S", "M", "L", "XL"],
+      "pushClasses": [],
+      "passClasses": ["XS"]
+    },
     "fence": {
       "height": 1.2,
       "destructible": true,

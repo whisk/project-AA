@@ -154,6 +154,9 @@ func RunModelSheet(outPath, filter string, width, height int32, gd *data.GameDat
 		case "bush":
 			it.PartKind = sim.PartBush
 			it.Height = sp.DefaultHeight
+		case "reeds":
+			it.PartKind = sim.PartReeds
+			it.Height = sp.DefaultHeight
 		case "wall":
 			it.PartKind = sim.PartWall
 			it.HalfExtents = vec.V2(rad, 0.85)

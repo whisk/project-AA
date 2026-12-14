@@ -190,7 +190,7 @@ func TestAll13SurfacesDistinctAndTactile(t *testing.T) {
 	surfaceNames := []string{
 		"ground",
 		"road",
-		"dirt_road",
+		"gravel_road",
 		"mud",
 		"marsh",
 		"sand",
@@ -202,6 +202,8 @@ func TestAll13SurfacesDistinctAndTactile(t *testing.T) {
 		"water",
 		"lava",
 		"swamp",
+		"scree",
+		"forest_floor",
 	}
 
 	type swatchStats struct {

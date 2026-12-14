@@ -1,43 +1,50 @@
 package mapgen
 
 import (
+	"flag"
 	"fmt"
 	"math"
 	"runtime"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/vec"
 )
 
-// GenerateParams configures direct continuous Graph-First procedural map generation.
+// GenerateParams configures direct continuous procedural map generation for both
+// "geomorph" (FastScape geomorphology) and "classic" (Graph-First) generators.
 // Start from DefaultGenerateParams(...) so 0.0 slider values (e.g. WaterAmount=0 or Humidity=0)
 // are preserved verbatim as dry/sandy/flat settings rather than overwritten.
 type GenerateParams struct {
-	Preset string // "small", "medium", "large", "huge" (default "medium")
-	Name   string // optional map name recorded in map.json
-	Width  int    // optional override in world units (0 = from preset)
-	Height int    // optional override in world units (0 = from preset)
-	Biome  string // "abandoned_earth" (default), plus extensible future biome profiles
-	Seed   int64  // deterministic master seed
+	Generator string // "geomorph" | "classic"
+	Preset    string // "small", "medium", "large", "huge" (default "medium")
+	Name      string // optional map name recorded in map.json
+	Width     int    // optional override in world units (0 = from preset)
+	Height    int    // optional override in world units (0 = from preset)
+	Biome     string // "abandoned_earth" (default), plus extensible future biome profiles
+	Seed      int64  // deterministic master seed
 
-	ZoneCount          int     // total zones 3..25 incl. 2 flagless HQ homes (0 = auto from preset)
-	WaterAmount        float64 // 0..1 coverage of rivers/lakes (0 = completely dry)
-	WaterStyle         string  // "auto", "rivers", "lakes", "mixed"
-	MountainAmount     float64 // 0..1 coverage of hills/ridges/mountains
-	MountainHeight     float64 // 0..1 vertical height & steepness (>=0.55 yields impassable rocky mountains)
-	FeatureScale       float64 // 0..1 patch scale (0 = small scattered features, 1 = broad contiguous massifs/woods)
-	TreeAmount         float64 // 0..1 woodlands, hedgerows, riparian groves & ruin overgrowth
-	CityAmount         float64 // 0..1 building count & footprint of abandoned towns/compounds (independent of roads)
-	RoadAmount         float64 // 0..1 road connectivity & paved quality (independent of cities)
-	Humidity           float64 // 0..1 soil moisture (0 = sandy, 0.5 = green grass, 1 = marshes)
-	WreckAmount        float64 // 0..1 historical battle scars (craters, tank traps, breached walls, BattleWrecks)
-	EconomyRichness    float64 // 0..1 strategic richness scaling factories, claimable vehicles & artifact slots
-	FactoryCount       int     // optional explicit neutral factory count (0 = auto from ZoneCount & EconomyRichness)
-	CapturableVehicles int     // optional explicit neutral AbandonedVehicles (-1 = auto from size & EconomyRichness)
-	ArtifactCount      int     // optional explicit artifact POI spot count (-1 = auto from size & EconomyRichness)
-	CandidateBudget    int     // 0 = auto parallel tournament (5-15s M1 Pro budget); 1 = single fast candidate (tests)
+	ZoneCount       int     // total zones 3..25 incl. 2 flagless HQ homes (0 = auto from preset)
+	WaterAmount     float64 // 0..1 coverage of rivers/lakes/estuaries (0 = completely dry)
+	WaterStyle      string  // "auto", "rivers", "lakes", "mixed", "estuary"
+	MountainAmount  float64 // 0..1 horizontal footprint of hills/ridges/mountains
+	MountainHeight  float64 // 0..1 vertical height & steepness (>=0.55 yields impassable rocky mountains)
+	Erosion         float64 // 0..1 morphological dissection & floodplain width (geomorph)
+	RockAmount      float64 // 0..1 rockiness (0.50 = normal temperate ~3-6%, 0.85-1.0 = rugged karst/rocky)
+	FeatureScale    float64 // 0..1 patch scale (0 = small scattered features, 1 = broad contiguous massifs/woods)
+	Vegetation      float64 // 0..1 unified flora (trees, forest_floor, bushes, reeds, hedgerows, overgrowth)
+	CityAmount      float64 // 0..1 building count & footprint of abandoned towns/compounds (independent of roads)
+	RoadAmount      float64 // 0..1 road connectivity & paved quality (independent of cities)
+	Humidity        float64 // 0..1 soil moisture (0 = arid desert sand/scree/rock, 0.5 = green grass, 1 = marshes/swamps)
+	WreckAmount     float64 // 0..1 battle remnants (0 = intact, 0.5 = normal, 1 = every zone + all buildings/bridges ruined)
+	EconomyRichness float64 // 0..1 strategic richness scaling neutral factories & auto PowerupCount
+	FactoryCount    int     // optional explicit neutral factory count (0 = auto from ZoneCount & EconomyRichness)
+	PowerupCount    int     // optional explicit total powerups (-1 = auto, 0 = none, 1..28 = ~60% paired vehicles + ~40% artifacts)
+	CandidateBudget int     // 0 = auto parallel tournament (5-15s M1 Pro budget); 1 = single fast candidate (tests)
 }
 
 type presetSpec struct {
@@ -89,23 +96,242 @@ func DefaultGenerateParams(preset, biome string, seed int64) GenerateParams {
 		biome = "abandoned_earth"
 	}
 	return GenerateParams{
-		Preset:             preset,
-		Biome:              biome,
-		Seed:               seed,
-		WaterAmount:        0.50,
-		WaterStyle:         "auto",
-		MountainAmount:     0.50,
-		MountainHeight:     0.50,
-		FeatureScale:       0.50,
-		TreeAmount:         0.50,
-		CityAmount:         0.50,
-		RoadAmount:         0.50,
-		Humidity:           0.50,
-		WreckAmount:        0.50,
-		EconomyRichness:    0.50,
-		CapturableVehicles: -1,
-		ArtifactCount:      -1,
+		Generator:       "geomorph",
+		Preset:          preset,
+		Biome:           biome,
+		Seed:            seed,
+		WaterAmount:     0.50,
+		WaterStyle:      "auto",
+		MountainAmount:  0.50,
+		MountainHeight:  0.50,
+		Erosion:         0.50,
+		RockAmount:      0.50,
+		FeatureScale:    0.50,
+		Vegetation:      0.50,
+		CityAmount:      0.50,
+		RoadAmount:      0.50,
+		Humidity:        0.50,
+		WreckAmount:     0.50,
+		EconomyRichness: 0.50,
+		PowerupCount:    -1,
 	}
+}
+
+// BindFlags registers all GenerateParams fields onto fs with strict 1:1 PascalCase <-> kebab-case
+// naming prefixed by prefix ("" for cmd/mapgen, "map-" for cmd/rts).
+func (p *GenerateParams) BindFlags(fs *flag.FlagSet, prefix string) {
+	f := func(name string) string { return prefix + name }
+	fs.StringVar(&p.Generator, f("generator"), p.Generator, "procedural generator: geomorph | classic")
+	fs.StringVar(&p.Preset, f("preset"), p.Preset, "map preset: small (512x512) | medium (1024x1024) | large (1536x1536) | huge (2048x1536)")
+	fs.StringVar(&p.Name, f("name"), p.Name, "optional map name recorded in map.json")
+	fs.IntVar(&p.Width, f("width"), p.Width, "optional world-unit map width override (even 256..2048, 0 = preset)")
+	fs.IntVar(&p.Height, f("height"), p.Height, "optional world-unit map height override (even 256..2048, 0 = preset)")
+	fs.StringVar(&p.Biome, f("biome"), p.Biome, "map biome: abandoned_earth (default), temperate, desert, arctic, volcanic")
+	fs.Int64Var(&p.Seed, f("seed"), p.Seed, "deterministic map generation RNG seed")
+	fs.IntVar(&p.ZoneCount, f("zone-count"), p.ZoneCount, "total zone count 3..25 incl. 2 HQ homes (0 = preset default)")
+	fs.Float64Var(&p.WaterAmount, f("water-amount"), p.WaterAmount, "water coverage 0..1 (0 = completely dry)")
+	fs.StringVar(&p.WaterStyle, f("water-style"), p.WaterStyle, "water style: auto | rivers | lakes | mixed | estuary")
+	fs.Float64Var(&p.MountainAmount, f("mountain-amount"), p.MountainAmount, "horizontal mountain/hill footprint 0..1")
+	fs.Float64Var(&p.MountainHeight, f("mountain-height"), p.MountainHeight, "mountain vertical height & impassability 0..1")
+	fs.Float64Var(&p.Erosion, f("erosion"), p.Erosion, "fluvial erosion dissection & floodplain width 0..1 (geomorph)")
+	fs.Float64Var(&p.RockAmount, f("rock-amount"), p.RockAmount, "rockiness & boulder density 0..1 (0.50 = normal temperate)")
+	fs.Float64Var(&p.FeatureScale, f("feature-scale"), p.FeatureScale, "spatial wavelength of landscape & forest patches 0..1")
+	fs.Float64Var(&p.Vegetation, f("vegetation"), p.Vegetation, "unified flora density 0..1 (trees, bushes, reeds, overgrowth)")
+	fs.Float64Var(&p.CityAmount, f("city-amount"), p.CityAmount, "abandoned town & industrial building density 0..1")
+	fs.Float64Var(&p.RoadAmount, f("road-amount"), p.RoadAmount, "road network loop density & paved ratio 0..1")
+	fs.Float64Var(&p.Humidity, f("humidity"), p.Humidity, "soil humidity 0..1 (0 = arid desert, 0.5 = green grass, 1 = marsh/swamp)")
+	fs.Float64Var(&p.WreckAmount, f("wreck-amount"), p.WreckAmount, "battle devastation 0..1 (0 = intact, 0.5 = normal, 1 = all ruined)")
+	fs.Float64Var(&p.EconomyRichness, f("economy-richness"), p.EconomyRichness, "strategic richness 0..1 (scales factories & auto powerups)")
+	fs.IntVar(&p.FactoryCount, f("factory-count"), p.FactoryCount, "explicit neutral factory count override (0 = auto)")
+	fs.IntVar(&p.PowerupCount, f("powerup-count"), p.PowerupCount, "total powerups override (-1 = auto, 0 = none, 1..28)")
+	fs.IntVar(&p.CandidateBudget, f("candidate-budget"), p.CandidateBudget, "parallel tournament candidate budget (0 = auto, 1 = single fast)")
+}
+
+// CanonicalSpec formats a deterministic single-token replay spec `random:preset:biome:generator[?k=v&...]`
+// encoding any non-default parameter overrides using canonical kebab-case keys.
+func (p GenerateParams) CanonicalSpec() string {
+	gen := p.Generator
+	if gen == "" {
+		gen = "geomorph"
+	}
+	preset := p.Preset
+	if preset == "" {
+		preset = "medium"
+	}
+	biome := p.Biome
+	if biome == "" {
+		biome = "abandoned_earth"
+	}
+	base := fmt.Sprintf("random:%s:%s:%s", preset, biome, gen)
+	var kv []string
+	addF := func(k string, v, def float64) {
+		if math.Abs(v-def) > 1e-4 {
+			kv = append(kv, fmt.Sprintf("%s=%s", k, strconv.FormatFloat(v, 'f', -1, 64)))
+		}
+	}
+	addI := func(k string, v, def int) {
+		if v != def {
+			kv = append(kv, fmt.Sprintf("%s=%d", k, v))
+		}
+	}
+	if p.Width > 0 {
+		kv = append(kv, fmt.Sprintf("width=%d", p.Width))
+	}
+	if p.Height > 0 {
+		kv = append(kv, fmt.Sprintf("height=%d", p.Height))
+	}
+	addI("zone-count", p.ZoneCount, 0)
+	addF("water-amount", p.WaterAmount, 0.50)
+	if p.WaterStyle != "" && p.WaterStyle != "auto" {
+		kv = append(kv, "water-style="+p.WaterStyle)
+	}
+	addF("mountain-amount", p.MountainAmount, 0.50)
+	addF("mountain-height", p.MountainHeight, 0.50)
+	addF("erosion", p.Erosion, 0.50)
+	addF("rock-amount", p.RockAmount, 0.50)
+	addF("feature-scale", p.FeatureScale, 0.50)
+	addF("vegetation", p.Vegetation, 0.50)
+	addF("city-amount", p.CityAmount, 0.50)
+	addF("road-amount", p.RoadAmount, 0.50)
+	addF("humidity", p.Humidity, 0.50)
+	addF("wreck-amount", p.WreckAmount, 0.50)
+	addF("economy-richness", p.EconomyRichness, 0.50)
+	addI("factory-count", p.FactoryCount, 0)
+	addI("powerup-count", p.PowerupCount, -1)
+	addI("candidate-budget", p.CandidateBudget, 0)
+	if len(kv) == 0 {
+		return base
+	}
+	return base + "?" + strings.Join(kv, "&")
+}
+
+// ApplySpecQuery parses canonical kebab-case query parameters (`?water-amount=0.7&erosion=0.65`)
+// into p. Used by ./rts for inline random:... specs and deterministic -replay reproduction.
+func (p *GenerateParams) ApplySpecQuery(query string) error {
+	if strings.TrimSpace(query) == "" {
+		return nil
+	}
+	for _, pair := range strings.Split(query, "&") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			return fmt.Errorf("invalid random map query token %q", pair)
+		}
+		k := strings.ToLower(strings.TrimSpace(pair[:eq]))
+		v := strings.TrimSpace(pair[eq+1:])
+		parseF := func(dst *float64) error {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return fmt.Errorf("invalid %s=%q: %w", k, v, err)
+			}
+			*dst = f
+			return nil
+		}
+		parseI := func(dst *int) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return fmt.Errorf("invalid %s=%q: %w", k, v, err)
+			}
+			*dst = n
+			return nil
+		}
+		var err error
+		switch k {
+		case "generator":
+			p.Generator = strings.ToLower(v)
+		case "preset":
+			p.Preset = strings.ToLower(v)
+		case "biome":
+			p.Biome = strings.ToLower(v)
+		case "width":
+			err = parseI(&p.Width)
+		case "height":
+			err = parseI(&p.Height)
+		case "zone-count":
+			err = parseI(&p.ZoneCount)
+		case "water-amount":
+			err = parseF(&p.WaterAmount)
+		case "water-style":
+			p.WaterStyle = strings.ToLower(v)
+		case "mountain-amount":
+			err = parseF(&p.MountainAmount)
+		case "mountain-height":
+			err = parseF(&p.MountainHeight)
+		case "erosion":
+			err = parseF(&p.Erosion)
+		case "rock-amount":
+			err = parseF(&p.RockAmount)
+		case "feature-scale":
+			err = parseF(&p.FeatureScale)
+		case "vegetation":
+			err = parseF(&p.Vegetation)
+		case "city-amount":
+			err = parseF(&p.CityAmount)
+		case "road-amount":
+			err = parseF(&p.RoadAmount)
+		case "humidity":
+			err = parseF(&p.Humidity)
+		case "wreck-amount":
+			err = parseF(&p.WreckAmount)
+		case "economy-richness":
+			err = parseF(&p.EconomyRichness)
+		case "factory-count":
+			err = parseI(&p.FactoryCount)
+		case "powerup-count":
+			err = parseI(&p.PowerupCount)
+		case "candidate-budget":
+			err = parseI(&p.CandidateBudget)
+		default:
+			return fmt.Errorf("unknown random map query parameter %q", k)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ResolvePowerupSplit splits PowerupCount (-1 = auto from map area/ZoneCount & EconomyRichness,
+// 0 = none, 1..28 = explicit total) into ~60% capturable neutral vehicles (always rounded to even
+// pairs for half-map symmetry when >= 2) and ~40% artifact POI spots.
+func ResolvePowerupSplit(p GenerateParams) (vehicles, artifacts int) {
+	total := p.PowerupCount
+	if total == 0 {
+		return 0, 0
+	}
+	if total < 0 {
+		areaFactor := float64(p.Width*p.Height) / (1024.0 * 1024.0)
+		baseVeh := (2.0 + 3.0*math.Sqrt(areaFactor)) * vec.Lerp(0.35, 1.65, p.EconomyRichness)
+		baseArt := 0.0
+		if p.EconomyRichness >= 0.15 {
+			baseArt = (1.0 + float64(p.ZoneCount)*0.16) * vec.Lerp(0.4, 1.5, p.EconomyRichness)
+		}
+		total = clampInt(int(math.Round(baseVeh+baseArt)), 0, 28)
+		if total == 0 {
+			return 0, 0
+		}
+	} else {
+		total = clampInt(total, 0, 28)
+	}
+	if total == 1 {
+		return 0, 1
+	}
+	veh := int(math.Round(float64(total) * 0.60))
+	if veh >= 2 && veh%2 == 1 {
+		if veh+1 <= total {
+			veh++
+		} else {
+			veh--
+		}
+	} else if veh == 1 && total >= 2 {
+		veh = 2
+	}
+	veh = clampInt(veh, 0, minInt(16, total))
+	art := clampInt(total-veh, 0, 12)
+	return veh, art
 }
 
 func resolveGenerateParams(p GenerateParams) (GenerateParams, presetSpec, error) {
@@ -128,6 +354,15 @@ func resolveGenerateParams(p GenerateParams) (GenerateParams, presetSpec, error)
 	if p.Width%2 != 0 || p.Height%2 != 0 {
 		return p, spec, fmt.Errorf("map dimensions %dx%d must be even", p.Width, p.Height)
 	}
+	if p.Generator == "" {
+		p.Generator = "geomorph"
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Generator)) {
+	case "classic", "geomorph":
+		p.Generator = strings.ToLower(strings.TrimSpace(p.Generator))
+	default:
+		return p, spec, fmt.Errorf("unknown generator %q (want geomorph or classic)", p.Generator)
+	}
 	if p.Biome == "" {
 		p.Biome = "abandoned_earth"
 	}
@@ -135,9 +370,9 @@ func resolveGenerateParams(p GenerateParams) (GenerateParams, presetSpec, error)
 		p.WaterStyle = "auto"
 	}
 	switch p.WaterStyle {
-	case "auto", "rivers", "lakes", "mixed":
+	case "auto", "rivers", "lakes", "mixed", "estuary":
 	default:
-		return p, spec, fmt.Errorf("unknown water style %q (want auto, rivers, lakes, or mixed)", p.WaterStyle)
+		return p, spec, fmt.Errorf("unknown water style %q (want auto, rivers, lakes, mixed, or estuary)", p.WaterStyle)
 	}
 
 	// Clamp ZoneCount to [3..25] and sensible area ceiling so every zone fits compounds + XL roads cleanly.
@@ -151,18 +386,17 @@ func resolveGenerateParams(p GenerateParams) (GenerateParams, presetSpec, error)
 	p.WaterAmount = clampFloat(p.WaterAmount, 0, 1)
 	p.MountainAmount = clampFloat(p.MountainAmount, 0, 1)
 	p.MountainHeight = clampFloat(p.MountainHeight, 0, 1)
+	p.Erosion = clampFloat(p.Erosion, 0, 1)
+	p.RockAmount = clampFloat(p.RockAmount, 0, 1)
 	p.FeatureScale = clampFloat(p.FeatureScale, 0, 1)
-	p.TreeAmount = clampFloat(p.TreeAmount, 0, 1)
+	p.Vegetation = clampFloat(p.Vegetation, 0, 1)
 	p.CityAmount = clampFloat(p.CityAmount, 0, 1)
 	p.RoadAmount = clampFloat(p.RoadAmount, 0, 1)
 	p.Humidity = clampFloat(p.Humidity, 0, 1)
 	p.WreckAmount = clampFloat(p.WreckAmount, 0, 1)
 	p.EconomyRichness = clampFloat(p.EconomyRichness, 0, 1)
-	if p.CapturableVehicles > 16 {
-		p.CapturableVehicles = 16
-	}
-	if p.ArtifactCount > 12 {
-		p.ArtifactCount = 12
+	if p.PowerupCount > 28 {
+		p.PowerupCount = 28
 	}
 	if p.Name == "" {
 		p.Name = fmt.Sprintf("%s_%s_%d", p.Preset, p.Biome, p.Seed)
@@ -234,6 +468,12 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 		cfg.SectorIncome = 3.5
 	}
 
+	// Dispatch between the two completely independent generators ("geomorph" default vs "classic" frozen).
+	if p.Generator == "geomorph" {
+		return generateGeomorphMap(p, spec, cfg)
+	}
+
+	tStart := time.Now()
 	prof := resolveBiomeProfile(p.Biome)
 
 	// Determine parallel tournament counts.
@@ -253,6 +493,7 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 	}
 
 	// Tier 1: Fast parallel macro screening (Zone Partition + Graph Role Balance + Fairness).
+	t1Start := time.Now()
 	macros := make([]macroCandidate, macroN)
 	runParallel(macroN, workers, func(i int) {
 		cSeed := int64(hash2D(int64(i), 0x41a7d3, p.Seed))
@@ -268,6 +509,7 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 			rngSeed: rng.Uint64(),
 		}
 	})
+	tier1MS := float64(time.Since(t1Start).Microseconds()) / 1000.0
 
 	// Deterministically rank Tier-1 candidates by LayoutScore descending, tie-broken by idx.
 	sort.Slice(macros, func(i, j int) bool {
@@ -279,12 +521,15 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 
 	// Tier 2: Synthesize the top fullK candidates at native 1u/2u resolution in parallel,
 	// run full S..XL validation & real-terrain road travel-time fairness audit, and pick the best.
+	t2Start := time.Now()
 	if fullK > len(macros) {
 		fullK = len(macros)
 	}
 	var best *fullCandidateResult
+	totalFullEvaluated := 0
 
 	evaluateBatch := func(batch []macroCandidate) {
+		totalFullEvaluated += len(batch)
 		results := make([]fullCandidateResult, len(batch))
 		runParallel(len(batch), minInt(workers, len(batch)), func(i int) {
 			mc := batch[i]
@@ -334,6 +579,8 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 		extraEnd := minInt(len(macros), fullK+maxInt(6, fullK))
 		evaluateBatch(macros[fullK:extraEnd])
 	}
+	tier2MS := float64(time.Since(t2Start).Microseconds()) / 1000.0
+	totalMS := float64(time.Since(tStart).Microseconds()) / 1000.0
 
 	if best == nil || best.pkg == nil {
 		return nil, nil, fmt.Errorf("failed to synthesize any candidate map")
@@ -344,7 +591,21 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 	best.pkg.Meta.Seed = p.Seed
 	best.pkg.Meta.Biome = p.Biome
 	best.pkg.Meta.GeneratorVersion = "0.3.1-graph-abandoned-earth"
+	classicTimings := MapgenTimings{
+		TotalMS:         round2(totalMS),
+		Tier1MS:         round2(tier1MS),
+		Tier2MS:         round2(tier2MS),
+		MacroCandidates: macroN,
+		FullCandidates:  totalFullEvaluated,
+		WinnerIndex:     best.idx,
+		ValidationErrs:  best.errCount,
+	}
+	classicExtra := &MapgenFeatureCounts{
+		HiddenEnclaves: best.hiddenEnclaves,
+	}
+	classicTele := ComputeMapgenTelemetry(best.pkg, p, cfg, classicTimings, best.fairness, classicExtra)
 	best.pkg.Meta.Parameters = map[string]any{
+		"generator":          p.Generator,
 		"preset":             p.Preset,
 		"biome":              p.Biome,
 		"zoneCount":          len(best.pkg.Meta.Sectors),
@@ -352,13 +613,16 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 		"waterStyle":         p.WaterStyle,
 		"mountainAmount":     p.MountainAmount,
 		"mountainHeight":     p.MountainHeight,
+		"erosion":            p.Erosion,
+		"rockAmount":         p.RockAmount,
 		"featureScale":       p.FeatureScale,
-		"treeAmount":         p.TreeAmount,
+		"vegetation":         p.Vegetation,
 		"cityAmount":         p.CityAmount,
 		"roadAmount":         p.RoadAmount,
 		"humidity":           p.Humidity,
 		"wreckAmount":        p.WreckAmount,
 		"economyRichness":    p.EconomyRichness,
+		"powerupCount":       p.PowerupCount,
 		"fairnessScore":      math.Round(best.fairness.Score*1000) / 1000,
 		"factoryParity":      math.Round(best.fairness.FactoryParity*1000) / 1000,
 		"blueFactories":      best.fairness.BlueFactories,
@@ -367,6 +631,7 @@ func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage
 		"hiddenEnclaves":     best.hiddenEnclaves,
 		"abandonedVehicles":  len(best.pkg.Meta.AbandonedVehicles),
 		"battleWrecks":       len(best.pkg.Meta.BattleWrecks),
+		"mapgenTelemetry":    classicTele,
 	}
 
 	return best.pkg, best.issues, nil
@@ -451,13 +716,24 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realF
 	rw, rh := W/step, H/step
 	costGrid := make([]float64, rw*rh)
 
+	wl := pkg.Meta.WaterLevel
 	for ry := 0; ry < rh; ry++ {
 		cy := clampInt(ry*2, 0, sh-1)
 		for rx := 0; rx < rw; rx++ {
 			cx := clampInt(rx*2, 0, sw-1)
 			surf := pkg.Surfaces[cy*sw+cx]
-			if surf == SurfWater || surf == SurfLava {
+			if surf == SurfLava {
 				costGrid[ry*rw+rx] = 1e6
+				continue
+			}
+			if surf == SurfWater {
+				h := float64(pkg.Heights[clampInt(cy*2, 0, H-1)*W+clampInt(cx*2, 0, W-1)])
+				if wl-h > 0.46 {
+					costGrid[ry*rw+rx] = 1e6
+					continue
+				}
+				// Shallow universal wading ford (slowed to wading speed)
+				costGrid[ry*rw+rx] = 1.0 / 0.55
 				continue
 			}
 			if cellMaxSlope(pkg.Heights, W, H, cx*2, cy*2) > cfg.MaxSlope {
@@ -467,7 +743,7 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realF
 			switch surf {
 			case SurfRoad:
 				costGrid[ry*rw+rx] = 1.0 / 1.30
-			case SurfDirtRoad:
+			case SurfGravelRoad:
 				costGrid[ry*rw+rx] = 1.0 / 1.18
 			case SurfConcrete:
 				costGrid[ry*rw+rx] = 1.0 / 1.15
@@ -481,8 +757,48 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realF
 				costGrid[ry*rw+rx] = 1.0 / 0.75
 			case SurfRubble:
 				costGrid[ry*rw+rx] = 1.0 / 0.70
+			case SurfScree:
+				costGrid[ry*rw+rx] = 1.0 / 0.80
+			case SurfForestFloor:
+				costGrid[ry*rw+rx] = 1.0 / 0.90
 			default:
 				costGrid[ry*rw+rx] = 1.0
+			}
+		}
+	}
+
+	// Intact 3D bridge segments span water/ravines at road speed!
+	for _, br := range pkg.Meta.Bridges {
+		segCost := 1.0 / 1.30
+		if br.Style == "country" {
+			segCost = 1.0 / 1.18
+		}
+		for _, seg := range br.Segments {
+			if seg.Destroyed {
+				continue
+			}
+			halfW := seg.Width * 0.5
+			if halfW <= 0 {
+				halfW = br.Width * 0.5
+			}
+			halfL := seg.Length * 0.5
+			if halfL <= 0 {
+				halfL = 4.5
+			}
+			poly := makeRectPoly(seg.Pos, halfL+1.0, halfW+1.0, seg.Angle)
+			r := math.Hypot(halfL+1.0, halfW+1.0) + float64(step)
+			rx0 := clampInt(int(math.Floor(seg.Pos.X-r))/step, 0, rw-1)
+			rx1 := clampInt(int(math.Ceil(seg.Pos.X+r))/step, 0, rw-1)
+			ry0 := clampInt(int(math.Floor(seg.Pos.Y-r))/step, 0, rh-1)
+			ry1 := clampInt(int(math.Ceil(seg.Pos.Y+r))/step, 0, rh-1)
+			for ry := ry0; ry <= ry1; ry++ {
+				wy := float64(ry*step) + 2.0
+				for rx := rx0; rx <= rx1; rx++ {
+					wx := float64(rx*step) + 2.0
+					if pointInConvexPoly(vec.V2(wx, wy), poly) {
+						costGrid[ry*rw+rx] = segCost
+					}
+				}
 			}
 		}
 	}

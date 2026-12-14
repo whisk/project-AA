@@ -55,6 +55,11 @@ type Terrain struct {
 	CliffSegments     []CliffSegment
 	FootCliffSegments []CliffSegment // steeper slope contour for bipedal foot robots (EffectiveRobotMaxSlope)
 
+	// Live destructible segmented 3D bridges (deck height overlay + 2u spatial index).
+	Bridges       []*BridgeState
+	BridgeVersion uint64
+	bridgeCells   [][]bridgeCellRef
+
 	Meta     mapfmt.MapMeta
 	GameData *data.GameData
 }
@@ -80,6 +85,7 @@ func New(pkg *mapfmt.MapPackage, gd *data.GameData) *Terrain {
 		Meta:           pkg.Meta,
 		GameData:       gd,
 	}
+	t.initBridges()
 	t.rebuildOccluderAll()
 	t.CliffSegments = t.traceCliffsAt(gd.Physics.MaxSlope)
 	t.FootCliffSegments = t.traceCliffsAt(gd.Physics.EffectiveRobotMaxSlope())
@@ -97,8 +103,9 @@ func (t *Terrain) InCanopyAt(x, y float64) bool {
 	return t.CanopyOccluder[cy*t.SurfCols+cx] > 0
 }
 
-// HeightAt returns the bilinearly interpolated terrain height at world (x, y).
-func (t *Terrain) HeightAt(x, y float64) float64 {
+// RawHeightAt returns the bilinearly interpolated bare ground/riverbed heightmap elevation
+// at world (x, y), ignoring any elevated 3D bridge deck above it (used by terrain & water renderers).
+func (t *Terrain) RawHeightAt(x, y float64) float64 {
 	fx := vec.Clamp(x, 0, float64(t.Width-1))
 	fy := vec.Clamp(y, 0, float64(t.Height-1))
 
@@ -126,8 +133,52 @@ func (t *Terrain) HeightAt(x, y float64) float64 {
 	return hx0 + (hx1-hx0)*ty
 }
 
-// GradientAt returns (dh/dx, dh/dy) at world (x, y) via central differences.
+// RawNormalAt returns the bare ground/riverbed unit 3D surface normal (Z up) at world (x, y),
+// ignoring any elevated 3D bridge deck above it.
+func (t *Terrain) RawNormalAt(x, y float64) vec.Vec3 {
+	const eps = 0.5
+	x0 := vec.Clamp(x-eps, 0, float64(t.Width-1))
+	x1 := vec.Clamp(x+eps, 0, float64(t.Width-1))
+	y0 := vec.Clamp(y-eps, 0, float64(t.Height-1))
+	y1 := vec.Clamp(y+eps, 0, float64(t.Height-1))
+	dx := x1 - x0
+	dy := y1 - y0
+	gx, gy := 0.0, 0.0
+	if dx > 1e-6 {
+		gx = (t.RawHeightAt(x1, y) - t.RawHeightAt(x0, y)) / dx
+	}
+	if dy > 1e-6 {
+		gy = (t.RawHeightAt(x, y1) - t.RawHeightAt(x, y0)) / dy
+	}
+	return vec.V3(-gx, -gy, 1.0).Norm()
+}
+
+// HeightAt returns the drivable surface height at world (x, y), smoothly lifting onto any
+// intact 3D bridge deck spanning above raw terrain/water.
+func (t *Terrain) HeightAt(x, y float64) float64 {
+	raw := t.RawHeightAt(x, y)
+	if len(t.Bridges) > 0 {
+		if deckZ, _, _, _, ok := t.BridgeDeckAt(x, y); ok && deckZ > raw {
+			return deckZ
+		}
+	}
+	return raw
+}
+
+// GradientAt returns (dh/dx, dh/dy) at world (x, y) via central differences,
+// using the smooth analytical bridge deck slope on intact 3D bridge spans so
+// vehicles near bridge side parapets never see a false sideways cliff drop.
 func (t *Terrain) GradientAt(x, y float64) vec.Vec2 {
+	if len(t.Bridges) > 0 {
+		if _, _, bIdx, sIdx, ok := t.BridgeDeckAt(x, y); ok {
+			seg := &t.Bridges[bIdx].Segments[sIdx]
+			if seg.Length > 1e-6 {
+				sl := (seg.DeckZ1 - seg.DeckZ0) / seg.Length
+				return vec.V2(seg.Cos*sl, seg.Sin*sl)
+			}
+			return vec.V2(0, 0)
+		}
+	}
 	const eps = 0.5
 	x0 := vec.Clamp(x-eps, 0, float64(t.Width-1))
 	x1 := vec.Clamp(x+eps, 0, float64(t.Width-1))
@@ -168,8 +219,14 @@ func (t *Terrain) SlopeClassAt(x, y float64) SlopeClass {
 	return SlopeGentle
 }
 
-// SurfaceIDAt returns the numeric surface ID at world (x, y).
+// SurfaceIDAt returns the numeric surface ID at world (x, y), returning the bridge deck's
+// road/gravel_road surface ID on intact 3D bridge spans.
 func (t *Terrain) SurfaceIDAt(x, y float64) uint8 {
+	if len(t.Bridges) > 0 {
+		if _, surfID, _, _, ok := t.BridgeDeckAt(x, y); ok {
+			return surfID
+		}
+	}
 	cx := int(vec.Clamp(math.Floor(x/mapfmt.SurfaceCellSize), 0, float64(t.SurfCols-1)))
 	cy := int(vec.Clamp(math.Floor(y/mapfmt.SurfaceCellSize), 0, float64(t.SurfRows-1)))
 	return t.Surfaces[cy*t.SurfCols+cx]
@@ -242,7 +299,7 @@ func (t *Terrain) rebuildOccluderAll() {
 		}
 	}
 	for _, obs := range t.Meta.Obstacles {
-		if obs.Type == "bush" {
+		if obs.Type == "bush" || obs.Type == "reeds" {
 			canopyR := math.Max(1.9, obs.Scale*1.35)
 			ch := obs.Height
 			if ch <= 0 {
@@ -307,6 +364,9 @@ func (t *Terrain) rebuildOccluderAll() {
 		}
 	}
 	for _, tr := range t.Meta.Trees {
+		if tr.Species == "snag" {
+			continue // dead leafless snag grants no leafy canopy stealth
+		}
 		canopyR := math.Max(2.2, tr.TrunkRadius*3.2)
 		ch := tr.CanopyHeight
 		if ch <= 0 {

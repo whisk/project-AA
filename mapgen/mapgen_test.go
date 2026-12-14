@@ -737,7 +737,7 @@ func TestFlagshipMapValid(t *testing.T) {
 		name string
 	}{
 		{SurfRoad, "road"},
-		{SurfDirtRoad, "dirt_road"},
+		{SurfGravelRoad, "gravel_road"},
 		{SurfMarsh, "marsh"},
 		{SurfConcrete, "concrete"},
 		{SurfSand, "sand"},
@@ -818,7 +818,7 @@ func TestDefaultPhase2MainMapValid(t *testing.T) {
 		name string
 	}{
 		{SurfRoad, "road"},
-		{SurfDirtRoad, "dirt_road"},
+		{SurfGravelRoad, "gravel_road"},
 		{SurfMarsh, "marsh"},
 		{SurfConcrete, "concrete"},
 		{SurfSand, "sand"},
@@ -922,7 +922,7 @@ markers
 		name string
 	}{
 		{SurfRoad, "road"},
-		{SurfDirtRoad, "dirt_road"},
+		{SurfGravelRoad, "gravel_road"},
 		{SurfMarsh, "marsh"},
 		{SurfConcrete, "concrete"},
 		{SurfScorched, "scorched"},
@@ -950,9 +950,9 @@ markers
 		for _, sf := range pkg.Surfaces {
 			c[sf]++
 		}
-		if c[SurfRoad] == 0 || c[SurfDirtRoad] == 0 || c[SurfConcrete] == 0 {
+		if c[SurfRoad] == 0 || c[SurfGravelRoad] == 0 || c[SurfConcrete] == 0 {
 			t.Errorf("expected road, dirt_road, and concrete on generated abandoned_earth map (got road=%d dirt=%d concrete=%d)",
-				c[SurfRoad], c[SurfDirtRoad], c[SurfConcrete])
+				c[SurfRoad], c[SurfGravelRoad], c[SurfConcrete])
 		}
 		if c[SurfMarsh]+c[SurfSand] == 0 {
 			t.Errorf("expected organic marsh/sand on generated abandoned_earth map")
@@ -1271,7 +1271,7 @@ func TestGeneratorCompoundSpacingAndDestructibility(t *testing.T) {
 	p := DefaultGenerateParams("medium", "abandoned_earth", 88)
 	p.CityAmount = 0.80
 	p.WreckAmount = 0.65
-	p.TreeAmount = 0.55
+	p.Vegetation = 0.55
 	p.CandidateBudget = 2
 	pkg, issues, err := GenerateMap(p, DefaultRefineConfig(p.Name, p.Seed))
 	if err != nil {
@@ -1285,7 +1285,7 @@ func TestGeneratorCompoundSpacingAndDestructibility(t *testing.T) {
 
 	// 1. Every obstacle type placed must be in the destructible set.
 	allowed := map[string]bool{
-		"building": true, "ruin": true, "foundation": true, "bush": true,
+		"building": true, "ruin": true, "foundation": true, "bush": true, "reeds": true,
 		"wall": true, "fence": true, "tank_trap": true, "rock": true, "boulder": true,
 		"fuel_tank": true, "radio_mast": true, "cargo_prop": true,
 	}
@@ -1338,7 +1338,7 @@ func TestMidpointCalibration050(t *testing.T) {
 	// Verify every 0..1 default slider is exactly at the 0.50 midpoint.
 	for name, v := range map[string]float64{
 		"WaterAmount": p.WaterAmount, "MountainAmount": p.MountainAmount, "MountainHeight": p.MountainHeight,
-		"FeatureScale": p.FeatureScale, "TreeAmount": p.TreeAmount, "CityAmount": p.CityAmount,
+		"FeatureScale": p.FeatureScale, "TreeAmount": p.Vegetation, "CityAmount": p.CityAmount,
 		"RoadAmount": p.RoadAmount, "Humidity": p.Humidity, "WreckAmount": p.WreckAmount, "EconomyRichness": p.EconomyRichness,
 	} {
 		if v != 0.50 {
@@ -1412,7 +1412,7 @@ func TestMidpointCalibration050(t *testing.T) {
 	}
 	t.Logf("0.50 midpoint stats: water=%.1f%%, impassable=%.1f%%, sheerCliffs=%.2f%%, road=%d, gravel=%d, concrete=%d, obs=%v, trees=%d, wrecks=%d",
 		waterFrac*100, 100*float64(impassableCells)/float64(totalCells), sheerFrac*100,
-		surfCounts[SurfRoad], surfCounts[SurfDirtRoad], surfCounts[SurfConcrete],
+		surfCounts[SurfRoad], surfCounts[SurfGravelRoad], surfCounts[SurfConcrete],
 		obsCounts, len(pkg.Meta.Trees), len(pkg.Meta.BattleWrecks))
 }
 
@@ -1731,14 +1731,14 @@ func TestNoRoadsCutAcrossLakes(t *testing.T) {
 				}
 			}
 			// Check that no road cell sits surrounded on both left/right by deep lake water (a lake-damming causeway).
-			// Specifically, verify zero SurfRoad/SurfDirtRoad cells inside any broad deep water basin (width > 42u).
+			// Specifically, verify zero SurfRoad/SurfGravelRoad cells inside any broad deep water basin (width > 42u).
 			sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
 			W := pkg.Meta.Width
 			badCells := 0
 			for cy := 6; cy < sh-6; cy++ {
 				for cx := 6; cx < sw-6; cx++ {
 					s := pkg.Surfaces[cy*sw+cx]
-					if s != SurfRoad && s != SurfDirtRoad {
+					if s != SurfRoad && s != SurfGravelRoad {
 						continue
 					}
 					deepWaterNear := 0
@@ -2007,7 +2007,7 @@ func TestHydrologyAndShorelineProperties(t *testing.T) {
 				wy := float64(cy*2 + 1)
 				for cx := cx0; cx <= cx1; cx++ {
 					s := tf.Surfaces[cy*sw+cx]
-					if s == SurfWater || s == SurfRoad || s == SurfDirtRoad || s == SurfConcrete {
+					if s == SurfWater || s == SurfRoad || s == SurfGravelRoad || s == SurfConcrete {
 						continue
 					}
 					touchesWater := tf.Surfaces[cy*sw+cx-1] == SurfWater || tf.Surfaces[cy*sw+cx+1] == SurfWater ||

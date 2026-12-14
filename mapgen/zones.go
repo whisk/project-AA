@@ -113,6 +113,9 @@ func buildMacroSkeleton(p GenerateParams, rng *splitMixRNG) macroSkeleton {
 	scale := p.FeatureScale // 0..1
 
 	style := p.WaterStyle
+	if style == "estuary" {
+		style = "mixed"
+	}
 	if style == "" || style == "auto" {
 		if p.WaterAmount <= 0.04 {
 			style = "none"

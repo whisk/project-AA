@@ -33,11 +33,14 @@ func main() {
 }
 
 func run() (exitCode int) {
-	mapFlag := flag.String("map", "phase2_main", "built-in map name (phase2_main, phase2_flagship, phase1_huge, phase1_main, phase1_tiny), 'random' (or 'random:preset[:biome]'), or path to map package dir / sketch .txt")
-	presetFlag := flag.String("preset", "medium", "preset for -map random: small (512x512) | medium (1024x1024) | large (1536x1536) | huge (2048x1536)")
-	biomeFlag := flag.String("biome", "abandoned_earth", "biome for -map random: abandoned_earth | temperate | desert | arctic | volcanic")
+	mapFlag := flag.String("map", "phase2_main", "built-in map name (phase2_main, phase2_flagship, phase1_huge, phase1_main, phase1_tiny), 'random' (or 'random:preset[:biome[:generator]][?k=v]'), or path to map package dir / sketch .txt")
+	mapgenFlag := flag.String("mapgen", "", "shortcut for -map-generator (geomorph | classic); implies random map when -map is omitted")
+	presetFlag := flag.String("preset", "", "deprecated alias for -map-preset (small | medium | large | huge)")
+	biomeFlag := flag.String("biome", "", "deprecated alias for -map-biome (abandoned_earth | temperate | desert | arctic | volcanic)")
 	symmetryFlag := flag.String("symmetry", "", "deprecated (graph-balanced procedural generation is now always used)")
-	seedFlag := flag.Int64("seed", 42, "seed (used for simulation, raw sketches, and -map random; auto-randomized for -map random if omitted)")
+	seedFlag := flag.Int64("seed", 42, "seed (used for simulation, raw sketches, and random maps; auto-randomized for random maps if omitted)")
+	mapParams := mapgen.DefaultGenerateParams("medium", "abandoned_earth", 42)
+	mapParams.BindFlags(flag.CommandLine, "map-")
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
 	isolinesFlag := flag.String("isolines", "1x", "terrain isoline density: 1x (rare, default) | 2x (dense) | off (none)")
@@ -64,12 +67,29 @@ func run() (exitCode int) {
 	statsIntervalFlag := flag.Int("stats-interval", 0, "in -headless mode, print periodic match stats every N ticks (e.g. 1800 = 60s)")
 	flag.Parse()
 
-	seedExplicit := false
+	visited := make(map[string]bool)
+	anyMapGenFlag := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "seed" {
-			seedExplicit = true
+		visited[f.Name] = true
+		if f.Name == "mapgen" || strings.HasPrefix(f.Name, "map-") {
+			anyMapGenFlag = true
 		}
 	})
+	seedExplicit := visited["seed"]
+	mapSeedExplicit := visited["map-seed"]
+	if *mapgenFlag != "" {
+		mapParams.Generator = *mapgenFlag
+	}
+	if visited["preset"] && !visited["map-preset"] {
+		mapParams.Preset = *presetFlag
+	}
+	if visited["biome"] && !visited["map-biome"] {
+		mapParams.Biome = *biomeFlag
+	}
+	// Passing -mapgen or any -map-* flag without an explicit -map implies random map generation!
+	if !visited["map"] && anyMapGenFlag && *replayFlag == "" {
+		*mapFlag = "random"
+	}
 
 	var replayDump *telemetry.SessionDump
 	if *replayFlag != "" {
@@ -138,34 +158,41 @@ func run() (exitCode int) {
 			return nw, err
 		}
 	} else {
-		if isRandomMapSpec(*mapFlag) && !seedExplicit && replayDump == nil {
-			// Pick a fresh positive seed so repeated `./rts -map random` runs give new maps every time.
-			s := time.Now().UnixNano() % 1_000_000_000
-			if s <= 0 {
-				s = 1
+		if isRandomMapSpec(*mapFlag) && replayDump == nil {
+			if mapSeedExplicit {
+				if !seedExplicit {
+					*seedFlag = mapParams.Seed
+				}
+			} else if seedExplicit {
+				mapParams.Seed = *seedFlag
+			} else {
+				// Pick a fresh positive seed so repeated `./rts -map random` runs give new maps every time.
+				s := time.Now().UnixNano() % 1_000_000_000
+				if s <= 0 {
+					s = 1
+				}
+				*seedFlag = s
+				mapParams.Seed = s
 			}
-			*seedFlag = s
+		} else if replayDump != nil {
+			mapParams.Seed = *seedFlag
 		}
-		pkg, err := loadMap(*mapFlag, *seedFlag, *presetFlag, *biomeFlag, *symmetryFlag, gd)
+		pkg, err := loadMap(*mapFlag, *seedFlag, mapParams, *symmetryFlag, gd)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "load map %q: %v\n", *mapFlag, err)
 			return 1
 		}
 		mapHash = pkg.HeightmapHash()
 		if isRandomMapSpec(*mapFlag) && replayDump == nil {
-			fmt.Printf("generated random map: %s (%dx%d, biome=%s, sectors=%d, factories=%d [B:%v C:%v R:%v], trees=%d, wrecks=%d, fairness=%v, seed=%d, hash=%s)\n",
-				pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, pkg.Meta.Biome,
+			fmt.Printf("generated random map: %s (%dx%d, generator=%v, biome=%s, sectors=%d, factories=%d [B:%v C:%v R:%v], bridges=%d, trees=%d, wrecks=%d, fairness=%v, seed=%d, hash=%s)\n",
+				pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, pkg.Meta.Parameters["generator"], pkg.Meta.Biome,
 				len(pkg.Meta.Sectors), len(pkg.Meta.Factories),
 				pkg.Meta.Parameters["blueFactories"], pkg.Meta.Parameters["contestedFactories"], pkg.Meta.Parameters["redFactories"],
-				len(pkg.Meta.Trees), len(pkg.Meta.BattleWrecks), pkg.Meta.Parameters["fairnessScore"], *seedFlag, mapHash[:12])
-			fmt.Printf("map params: water=%v(%v) mtn=%v/h=%v scale=%v trees=%v cities=%v roads=%v humid=%v wrecks=%v rich=%v\n",
-				pkg.Meta.Parameters["waterAmount"], pkg.Meta.Parameters["waterStyle"],
-				pkg.Meta.Parameters["mountainAmount"], pkg.Meta.Parameters["mountainHeight"],
-				pkg.Meta.Parameters["featureScale"], pkg.Meta.Parameters["treeAmount"],
-				pkg.Meta.Parameters["cityAmount"], pkg.Meta.Parameters["roadAmount"],
-				pkg.Meta.Parameters["humidity"], pkg.Meta.Parameters["wreckAmount"],
-				pkg.Meta.Parameters["economyRichness"])
-			fmt.Printf("replay this exact map with: ./rts -map %s -seed %d\n", pkg.Meta.Name, *seedFlag)
+				len(pkg.Meta.Bridges), len(pkg.Meta.Trees), len(pkg.Meta.BattleWrecks), pkg.Meta.Parameters["fairnessScore"], mapParams.Seed, mapHash[:12])
+			if tele, ok := pkg.Meta.Parameters["mapgenTelemetry"].(mapgen.MapgenTelemetry); ok {
+				fmt.Println(tele.FormatSummaryLine())
+			}
+			fmt.Printf("replay this exact map with: ./rts -map '%s' -seed %d\n", pkg.Meta.Name, mapParams.Seed)
 		}
 		ter := terrain.New(pkg, gd)
 		mapName = pkg.Meta.Name
@@ -530,35 +557,50 @@ func parsePhysBackend(name string) (phys.Factory, error) {
 
 func isRandomMapSpec(spec string) bool {
 	low := strings.ToLower(strings.TrimSpace(spec))
-	return low == "random" || strings.HasPrefix(low, "random:")
+	return low == "random" || strings.HasPrefix(low, "random:") || strings.HasPrefix(low, "random?")
 }
 
-func generateRandomMap(spec string, seed int64, presetFlag, biomeFlag, _ string, gd *data.GameData) (*mapfmt.MapPackage, error) {
-	preset := strings.ToLower(strings.TrimSpace(presetFlag))
-	biome := strings.ToLower(strings.TrimSpace(biomeFlag))
+func generateRandomMap(spec string, baseParams mapgen.GenerateParams, gd *data.GameData) (*mapfmt.MapPackage, error) {
+	params := baseParams
 
-	// Allow compact spec syntax `random[:preset[:biome]]` (also used by -replay).
-	low := strings.ToLower(strings.TrimSpace(spec))
+	// Allow compact spec syntax `random[:preset[:biome[:generator]]][?k=v&...]` (also used by -replay).
+	trimmed := strings.TrimSpace(spec)
+	query := ""
+	if qIdx := strings.IndexByte(trimmed, '?'); qIdx >= 0 {
+		query = trimmed[qIdx+1:]
+		trimmed = trimmed[:qIdx]
+	}
+	low := strings.ToLower(trimmed)
 	if strings.HasPrefix(low, "random:") {
 		parts := strings.Split(low[len("random:"):], ":")
 		if len(parts) >= 1 && parts[0] != "" {
-			preset = parts[0]
+			params.Preset = parts[0]
 		}
 		if len(parts) >= 2 && parts[1] != "" {
-			biome = parts[1]
+			params.Biome = parts[1]
+		}
+		if len(parts) >= 3 && parts[2] != "" {
+			params.Generator = parts[2]
 		}
 	}
-	if preset == "" {
-		preset = "medium"
+	if query != "" {
+		if err := params.ApplySpecQuery(query); err != nil {
+			return nil, err
+		}
 	}
-	if biome == "" {
-		biome = "abandoned_earth"
+	if params.Preset == "" {
+		params.Preset = "medium"
+	}
+	if params.Biome == "" {
+		params.Biome = "abandoned_earth"
+	}
+	if params.Generator == "" {
+		params.Generator = "geomorph"
 	}
 
-	canonicalName := fmt.Sprintf("random:%s:%s", preset, biome)
-	params := mapgen.DefaultGenerateParams(preset, biome, seed)
+	canonicalName := params.CanonicalSpec()
 	params.Name = canonicalName
-	cfg := mapgen.DefaultRefineConfig(canonicalName, seed)
+	cfg := mapgen.DefaultRefineConfig(canonicalName, params.Seed)
 	cfg.LevelHeight = gd.Physics.HeightLevelUnits
 	cfg.WaterLevel = gd.Physics.WaterLevel
 	cfg.GentleMaxSlope = gd.Physics.GentleMaxSlope
@@ -576,10 +618,10 @@ func generateRandomMap(spec string, seed int64, presetFlag, biomeFlag, _ string,
 	return pkg, nil
 }
 
-func loadMap(spec string, seed int64, presetFlag, biomeFlag, symmetryFlag string, gd *data.GameData) (*mapfmt.MapPackage, error) {
+func loadMap(spec string, seed int64, mapParams mapgen.GenerateParams, _ string, gd *data.GameData) (*mapfmt.MapPackage, error) {
 	// 0. Procedural on-the-fly random map generation
 	if isRandomMapSpec(spec) {
-		return generateRandomMap(spec, seed, presetFlag, biomeFlag, symmetryFlag, gd)
+		return generateRandomMap(spec, mapParams, gd)
 	}
 
 	// 1. Check disk path first (directory = map package, file = sketch .txt)
@@ -679,6 +721,7 @@ func buildTelemetryMapSummary(ter *terrain.Terrain, mapHash string) *telemetry.M
 		ObstacleCount:         len(ter.Meta.Obstacles),
 		BattleWreckCount:      len(ter.Meta.BattleWrecks),
 		AbandonedVehicleCount: len(ter.Meta.AbandonedVehicles),
+		Mapgen:                ter.Meta.Parameters["mapgenTelemetry"],
 	}
 	hqs := append([]mapfmt.HQSpec(nil), ter.Meta.HQs...)
 	sort.Slice(hqs, func(i, j int) bool { return hqs[i].Player < hqs[j].Player })

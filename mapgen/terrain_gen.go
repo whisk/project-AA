@@ -984,7 +984,7 @@ func paintOverlookRamps(tf *terrainFields, W, H int, waterLevel float64) {
 							continue
 						}
 						if float64(tf.Heights[clampInt(ny*2+1, 0, H-1)*W+clampInt(nx*2+1, 0, W-1)]) >= waterLevel+0.3 {
-							tf.Surfaces[idx] = SurfDirtRoad
+							tf.Surfaces[idx] = SurfGravelRoad
 						}
 					}
 				}
@@ -1595,7 +1595,7 @@ func paintVisibleFords(tf *terrainFields, rn *roadNetwork, W, H int, waterLevel 
 				pt := pWater.Lerp(pInland, t)
 				cx, cy := clampInt(int(pt.X)/2, 0, sw-1), clampInt(int(pt.Y)/2, 0, sh-1)
 				radCells := 3
-				surf := SurfDirtRoad
+				surf := SurfGravelRoad
 				if pt.Dist(fd.Pos) > pShore.Dist(fd.Pos) {
 					radCells = 2
 				}

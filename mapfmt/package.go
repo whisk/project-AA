@@ -43,22 +43,34 @@ type TreeSpec struct {
 	Pos          vec.Vec2 `json:"pos"`
 	TrunkRadius  float64  `json:"trunkRadius"`
 	CanopyHeight float64  `json:"canopyHeight"`
+	Species      string   `json:"species,omitempty"` // "" = auto, or "pine" | "oak" | "cypress" | "willow" | "birch" | "snag"
 }
 
-// BridgeSegmentSpec describes one destructible segment of a bridge (Phase 2).
+// BridgeSegmentSpec describes one destructible segment of a bridge.
 type BridgeSegmentSpec struct {
-	ID    int      `json:"id"`
-	Pos   vec.Vec2 `json:"pos"`
-	Angle float64  `json:"angle"`
-	Width float64  `json:"width"`
+	ID        int      `json:"id"`
+	Pos       vec.Vec2 `json:"pos"`
+	Angle     float64  `json:"angle"`
+	Length    float64  `json:"length,omitempty"`    // span length along bridge axis (defaults to 9.0)
+	Width     float64  `json:"width"`               // clear drivable deck width
+	DeckZ0    float64  `json:"deckZ0,omitempty"`    // deck elevation at segment start (-Length/2)
+	DeckZ1    float64  `json:"deckZ1,omitempty"`    // deck elevation at segment end (+Length/2)
+	HP        float64  `json:"hp,omitempty"`        // optional segment HP override
+	Destroyed bool     `json:"destroyed,omitempty"` // true for pre-collapsed ancient ruined bridge spans
 }
 
-// BridgeSpec describes a bridge spanning water or lava (Phase 2).
+// BridgeSpec describes a 3D segmented bridge spanning water, lava, or a ravine.
 type BridgeSpec struct {
-	ID       int                 `json:"id"`
-	Narrow   bool                `json:"narrow"`
-	Width    float64             `json:"width"`
-	Segments []BridgeSegmentSpec `json:"segments"`
+	ID         int                 `json:"id"`
+	Style      string              `json:"style,omitempty"` // "highway" (20u concrete viaduct) | "country" (16u steel-truss)
+	Narrow     bool                `json:"narrow,omitempty"`
+	Width      float64             `json:"width"`
+	StartPos   vec.Vec2            `json:"startPos,omitempty"`
+	EndPos     vec.Vec2            `json:"endPos,omitempty"`
+	DeckZStart float64             `json:"deckZStart,omitempty"`
+	DeckZEnd   float64             `json:"deckZEnd,omitempty"`
+	CrownZ     float64             `json:"crownZ,omitempty"`
+	Segments   []BridgeSegmentSpec `json:"segments"`
 }
 
 // SectorSpec describes one territory sector.

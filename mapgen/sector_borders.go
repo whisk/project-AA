@@ -490,7 +490,7 @@ func newBorderEnv(
 				env.cellCliff[idx] = true
 				continue
 			}
-			if sf == SurfRoad || sf == SurfDirtRoad {
+			if sf == SurfRoad || sf == SurfGravelRoad {
 				env.cellRoad[idx] = true
 				continue
 			}

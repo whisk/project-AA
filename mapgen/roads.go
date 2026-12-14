@@ -290,7 +290,7 @@ func paintFlaredRoadJunctions(zp *zonePartition, tf *terrainFields, rn *roadNetw
 			continue
 		}
 
-		apronSurf := SurfDirtRoad
+		apronSurf := SurfGravelRoad
 		apronR := 8.5
 		if tier1Deg >= 1 {
 			apronSurf = SurfRoad
@@ -1338,7 +1338,7 @@ func paintRoadSpline(surfaces []uint8, roadMask []uint8, sw, sh int, sp roadSpli
 	paintHalfW := 5.6 // ~11.2u straight asphalt highway
 	clearHalfW := 9.4 // shoulder kept free of buildings/trees
 	if sp.Tier == 2 {
-		surfID = SurfDirtRoad
+		surfID = SurfGravelRoad
 		paintHalfW = 4.8 // ~9.6u high-contrast pale crushed-limestone gravel road (clearly readable in vegetation!)
 		clearHalfW = 9.0
 	}

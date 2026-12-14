@@ -50,9 +50,9 @@ This is a single-player game first. Multiplayer is a distant maybe, and if it co
 ## Layout
  
 ```
-cmd/rts/            main, flags (-seed, -map, -scene, -sandbox, -static, -phys, -input, -screenshot, -ticks, -headless, -ai-vs-ai, -difficulty)
+cmd/rts/            main, flags (-seed, -map, -mapgen, -map-*, -scene, -sandbox, -static, -phys, -input, -screenshot, -ticks, -headless, -ai-vs-ai, -difficulty)
 cmd/tourney/        headless AI-vs-AI tournaments for tuning
-cmd/mapgen/         generate, refine, import, coarsen and preview maps
+cmd/mapgen/         generate, compare, refine, import, coarsen and preview maps
 cmd/physbench/      the milestone 2 physics spike and benchmarks
 vec/                small float64 vector helpers
 data/               embedding, loading and validating data/files/ (defs only, no logic)
@@ -98,7 +98,7 @@ data/files/         units.json, weapons.json, surfaces.json, obstacles.json, phy
   - **gentle:** full speed
   - **steep:** drivable but slow; uphill speed falls with slope, through the gravity force
   - **cliff:** above `maxSlope`, impassable when driving up; you can still fall or be pushed off
-- **Surface layer:** a grid of surface types at 2-unit cells: ground (the biome's base), road, dirt_road, mud (hand-authored sketches/biomes; omitted on procedural `abandoned_earth`), marsh, swamp, sand, snow, rock (bare stone on steep slopes & rocky beaches), rubble, concrete, scorched, water, and lava.
+- **Surface layer:** a grid of surface types at 2-unit cells: ground (the biome's base), road, gravel_road, mud (hand-authored sketches/biomes; omitted on procedural `abandoned_earth`), marsh, swamp, sand, snow, rock (bare stone on steep slopes & rocky beaches), scree (cliff talus, dry gullies & stony shorelines), forest_floor (mossy woodland loam), rubble, concrete, scorched, water, and lava.
 - **Biomes** (`abandoned_earth` default, plus temperate, desert, arctic, volcanic, Z-style) set the palette, base surface, and generator/refiner profiles.
 - **Surfaces** are defined in `data/files/surfaces.json`. Each one has a speed multiplier per size class, ground friction (low friction means longer slides after pushes and blasts), surface roughness (driving chassis suspension bobbing), damage per second, a passability flag, and render colours. Starting values:
   - **Road:** x1.3 speed for all classes, smooth (`roughness` 0.08).
@@ -108,10 +108,10 @@ data/files/         units.json, weapons.json, surfaces.json, obstacles.json, phy
   - **Rubble:** x0.7, high roughness (1.0), left behind by destroyed ruins and walls.
   - **Water:** depth-based (`WaterLevel - bedHeight` vs each unit's `wadeDepth` in `units.json`). Units can wade across shallow water/fords (`depth <= wadeDepth`) with hydrodynamic drag; over-depth water floods the engine over ~3 s, stalling the unit into an intact submerged wreck resting on the riverbed. Plunging into water cushions fall speed, and water blasts throw up spray plumes with damped impulse.
   - **Lava:** impassable for pathfinding. A body that ends up in it (pushed, blasted, falling off a bridge) takes 300 HP/s, and no wreck is left. Lava glows.
-- **Bridges:** each bridge is a chain of segments, every segment a static body with HP.
-  - A destroyed segment drops: the cells under it become the water, lava or gap below, and bodies on it fall (physics).
+- **Bridges:** each bridge is a chain of destructible 3D segments (`highway` 20u concrete viaducts and `country` 16u steel-truss bridges, both `XL`-passable, plus pre-collapsed ruined spans), every segment with HP and continuous flowing water underneath. Units cannot pass underneath bridges (lateral parapet/underpass sealing in `NavGrid` and physics).
+  - A destroyed segment drops: the cells under it become the water, lava or gap below, and bodies on it fall (physics) while `NavGrid`/`HPA*` and the minimap refresh locally.
   - Engineers rebuild a segment, drawing flow (cost per segment in `economy.json`).
-  - Bridge width decides which size classes can cross: narrow (5.5 units, S/M only) and wide (14 units, all classes up to XL), enforced both physically and as an explicit size-class filter on bridge cells.
+  - Bridge width decides which size classes can cross: narrow (5.5 units, S/M only) and wide (14–20 units, all classes up to XL), enforced both physically and as an explicit size-class filter on bridge cells.
 - **Occluder raster:** a grid at 2-unit cells storing solid occluder height (terrain height plus rock formations, ruins and walls) separately from tree-canopy height (`+6` to `+14` units). Line-of-sight checks (fog, targeting) march over this raster: solid occluders block rays immediately, while canopy cells accumulate forest traversal distance so units inside or at a forest edge can see out without treating adjacent trees as solid walls. Updated locally when an obstacle is destroyed or a tree falls.
 - **Passability:** for pathfinding, a navigation grid at 2-unit cells with a **clearance map**: for each cell, the distance from the cell centre to the boundary of the nearest impassable cell or obstacle (cliff slope, water deeper than the class `wadeDepth`, lava, static obstacles, destroyed bridge segments), rather than centre-to-centre distance. A size class can use a cell only if the clearance is at least its radius. Trees count as passable for L/XL (they crush them) and as a high-cost blocker for S/M. The grid also maintains **connected-component IDs per size class** so unreachable goals fail or snap to the nearest reachable cell in `O(1)`, and pathfinding uses a **deterministic FIFO per-tick search budget** (ordered by request ID) so burst repathing on 1024x1024–2048x2048 maps stays within the tick budget. Clearance and components are rebuilt locally when the terrain changes (a bridge falls or is rebuilt, trees are flattened, an obstacle is destroyed, a building appears), and affected units repath.
 - **Rendering, and how height reads from straight above.** Vertical cliff faces are invisible from directly overhead, so height has to come from other cues:
@@ -328,10 +328,10 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
 - Alert events are emitted by the sim as a per-player event list for each tick. The client only displays them, and the AI's belief state receives its own events filtered through fog.
 ## Maps: sketch, refine, generate, import
  
-Every map produces one standard **map package**. Hand-made and imported maps go through the **coarse sketch → refiner** pipeline, while procedural match maps synthesize directly at native `1u` resolution through the **Graph-First watershed generator** (and any map package can still be coarsened back into an editable sketch):
+Every map produces one standard **map package**. Hand-made and imported maps go through the **coarse sketch → refiner** pipeline, while procedural match maps synthesize directly at native `1u` resolution through either the default **`geomorph` (FastScape geomorphology)** generator or the frozen **`classic` (Graph-First watershed)** generator (and any map package can still be coarsened back into an editable sketch):
 
 ```
-direct Graph-First generator ----------------------------\
+direct generator (geomorph | classic) -------------------\
 hand-made sketch  ---+--> coarse sketch --> refiner ------+--> map package
 imported RTS map  --/        (editable)                   /
 ```
@@ -382,15 +382,16 @@ markers                    # cell coordinates
    - equal HQ-to-HQ path lengths per class when symmetric
    - clearance around flags, HQs and factories, none of them in a hazard
    Problems are reported with sketch-cell coordinates, so the sketch is easy to fix.
-### Procedural generation (Direct Graph-First watershed generator)
-Seeded, deterministic, and balanced via real-terrain fairness scoring rather than rigid `rot180` symmetry. It generates maps directly at native `1u` height / `2u` surface resolution across presets (`small` 512×512, `medium` 1024×1024, `large` 1536×1536, `huge` 2048×1536):
-1. **Elevation-first macro relief (`16u` coarse grid):** basin tilt, mountain massifs, connected foothill aprons and navigable saddles.
-2. **Watershed hydrology:** valley-routed rivers (scaling up to ~4× wider on huge maps), acute downstream Y-confluences with flared mouths and discharge widening, asymmetric meanders (cut-banks & point-bars), mid-river eyots, detached crescent oxbows, natural mix of drainage-connected lakes and spring-fed ponds, and long valley-guided creeks.
-3. **Cadastral zone graph & balance tournament:** mostly H/V convex polygonal zones (`3–25`) with clean river-aligned borders, paired HQs, strict factory half/type parity, and a parallel candidate tournament evaluated on real-terrain HPA*/Dijkstra path costs.
-4. **Unified moisture & distinct beaches:** coherent moisture field separating dry sand from wet marsh/swamp (no mud in `abandoned_earth`), coherent per-lake shore archetypes (`marsh`, `sand`, `rock`) that never mix on the same lake, and occasional sandy/rocky river reaches on average humidity.
-5. **Single-bridge road network:** strict lake keepout, single-crossing river harmony (no double-bridge meander clips or bank grazing), straight Tier-1 highways with dry causeways ("dams" until 3D bridges are added), wiggly Tier-2 gravel roads with wet splash fords over shallow creeks.
-6. **Settlements, battle remnants & reclaiming flora:** sparse empty/outpost/town variety (1–8 buildings aligned to street frontages and plazas with XL vehicle spacing), occasional hidden woodland enclaves, rusty wrecks & battle scars at tactical chokepoints/overlooks, destructible ruins/rocks/trees/bushes, coastal boulders, riparian groves, and swamp hummock clustering.
-Parameters: preset/size, biome (`abandoned_earth`), seed, `ZoneCount` (3–25), `WaterAmount`, `WaterStyle` (`auto`/`rivers`/`lakes`/`mixed`), `MountainAmount`, `MountainHeight`, `FeatureScale`, `TreeAmount`, `CityAmount`, `RoadAmount`, `Humidity`, `WreckAmount`, `EconomyRichness`, plus optional factory, vehicle, and artifact counts.
+### Procedural generation (`geomorph` default + `classic` frozen)
+Seeded, deterministic, and balanced via real-terrain Dijkstra fairness scoring rather than rigid `rot180` symmetry. Both generators share only `abandoned_earth` surface/obstacle IDs, `GenerateParams`, `*mapfmt.MapPackage`, and `Validate`, and synthesize directly at native `1u` height / `2u` surface resolution across presets (`small` 512×512, `medium` 1024×1024, `large` 1536×1536, `huge` 2048×1536) within `5–15 s` on Apple Silicon:
+- **`geomorph` (default, Geography-First FastScape engine):**
+  1. **4u tectonics & FastScape erosion:** tectonic uplift belts, cuesta scarps, caprock strata, optional `"estuary"` coastal embayment, Priority-Flood depression routing, implicit $\mathcal{O}(N)$ FastScape stream-power incision + hillslope sediment fill (`Erosion` orthogonal to post-erosion `MountainHeight` relief normalization).
+  2. **Emergent dendritic hydrology:** 3-order stream tree ($W \propto A^{0.44}$), floodplain meanders, contour basin lakes with 4 coherent per-lake shore identities (`sandy`, `grassy`, `swampy`, `rocky`), detached C-shaped oxbows, mid-river eyots, occasional large playable bifurcated river-trunk islands, and braided estuary distributaries.
+  3. **Geography-first zones & fairness tournament:** river-snapped staggered H/V BSP sectors (`3–25`), symmetry-scored opposing HQs, road-graph distance-matched paired neutral factories, and a two-tier parallel candidate tournament audited on real-terrain travel times.
+  4. **`1u` terrain & physical TWI soils:** Catmull-Rom `4u → 1u` upsampling + analytical `UberFBM2D` crags + fluvial terraces, exact $\text{TWI}$/sediment soil classification, nonlinear `RockAmount` (`0.50` = normal temperate ~3–6% scree/rock; `0.85–1.0` = rugged karst), `Humidity <= 0.10` true arid desert mode, and strict dry/wet separation.
+  5. **Roads, 3D bridges, settlements & flora *(city planning & bridges currently WIP for next polish pass)*:** branch-aware `4u` A\* roads, acute `< 50°` T-junction merges, orthogonal town crossroads, `XL`-passable annular ring roundabouts, 3D destructible segmented bridges (`highway` 20u concrete viaducts & `country` 16u steel-truss bridges, plus collapsed spans + automatic `XL` gravel bypass fords at `WreckAmount = 1.0`), 1–3 off-map highway stubs, multi-building town/factory compounds, terrain-adaptive secluded enclaves (50% no road / 30% gravel spur / 20% asphalt spur), 6-species habitat-matched trees + `forest_floor` + 3D `reeds` + climate bushes, and 3-point calibrated `WreckAmount` battlegrounds.
+- **`classic` (frozen baseline):** retains the original Graph-First watershed pipeline for side-by-side comparison (`mapgen compare` / `./rts -mapgen classic`).
+- **Uniform 1:1 Parameters (`GenerateParams` ↔ `-kebab-case` in `cmd/mapgen` ↔ `-map-kebab-case` in `./rts`):** `Generator` (`geomorph`/`classic`; `-mapgen` shortcut in `./rts`), `Preset`, `Width`, `Height`, `Biome` (`abandoned_earth`), `Seed`, `ZoneCount` (3–25), `WaterAmount`, `WaterStyle` (`auto`/`rivers`/`lakes`/`mixed`/`estuary`), `MountainAmount`, `MountainHeight`, `Erosion`, `RockAmount`, `FeatureScale`, `Vegetation`, `CityAmount`, `RoadAmount`, `Humidity`, `WreckAmount`, `EconomyRichness`, `FactoryCount`, `PowerupCount` (~60% paired vehicles + ~40% artifact spots), and `CandidateBudget`. Both generators emit structured `MapgenTelemetry` into `map.json`, startup logs, `.rts-logs/latest.json`, and `mapgen compare`.
  
 ### Importing existing RTS maps
 - **From a heightmap** (Warzone 2100 via its maptools JSON export, BAR/Spring map archives, any grayscale PNG):
@@ -400,11 +401,13 @@ Parameters: preset/size, biome (`abandoned_earth`), seed, `ZoneCount` (3–25), 
 - Imported maps record their source and licence in `map.json`.
 ### CLI and game integration
 ```
-mapgen generate -preset medium -biome arctic -seed 42 [-out-sketch s.txt] -out data/files/maps/name/
+mapgen generate -generator geomorph|classic -preset medium -seed 42 [uniform flags...] -out data/files/maps/name/
+mapgen compare  -preset medium -seed 42 [uniform flags...] -out compare.png [-out-dir dir/]
 mapgen refine   sketch.txt [-seed 7] -out data/files/maps/name/
 mapgen import   height.png --to sketch|base [-cell 16] [-water 0.12] -out ...
 mapgen coarsen  data/files/maps/name/ -out sketch.txt        # any map back to an editable sketch
 mapgen preview  data/files/maps/name/|sketch.txt -out preview.png
+./rts -mapgen geomorph -map-preset medium -map-water-style estuary -seed 42
 ```
 - The preview PNG shows height bands, cliffs, water, roads, forests, obstacles, sectors and flags, plus validation problems.
 - **In the game,** the setup screen offers: generate (preset or custom size, biome, seed, Regenerate button), open a sketch, or open a saved map package. All of them show a preview first.
@@ -498,10 +501,10 @@ The smallest version that still feels like this game: territory, flow economy an
 5. **Sectors, economy, factories, turrets *(done)*:** isolated `sim/capture` and `sim/econ` packages, flags and capture (4u radius, 3s capture, contested pause, leave reset, direct flip), flow economy (`300/1000`, `+8/s` home / `+4/s` sector, proportional slowdown in ascending ID order), HQs & indestructible sector factories with queues (max 5), repeat toggle & rally points, contextual factory popup, thin top bar HUD with embedded OFL Chakra Petch font, Phase 1 `Build Turret` (`B`) placement ghost with `gun_turret` 3D mesh (10%→100% flow construction, 1.5× exposed damage + 2.5s build stall on hit, max 3/sector), HQ destruction win overlay, terrain-draped border-post striped sector boundaries (no terrain tinting), and default `1024×1024` `phase1_huge` match map.
 6. **Basic AI and a full match *(done)*:** swappable `ai.Player` interface (`ai/player.go`, including `ScriptPlayer`), deterministic scripted baseline AI (`ai/basic`, data-driven via `data/files/ai.json`: fixed Phase 1 mix, nearest-flag expansion prioritizing factories, perimeter turrets, proportional HQ/factory defense, coordinated `attackArmyValue` waves), interactive top-right Phase 1 minimap (`client/minimap.go`: terrain/cliffs/water, dynamic sector tint & striped borders, flags, structures, class-sized unit dots, pitch-aware camera rect, left-drag pan, right-click move/rally, `M` size cycle), `-headless` / `-ai-vs-ai` / `-no-ai` CLI flags, per-tick deterministic pointer caches in `sim` (`BenchmarkWorldStep_150Units50Wrecks` ~3.1 ms/tick), and full AI/script determinism tests. **Then stop, and play it for a while.**
 ### Phase 2: terrain variety, maps and units (~30-50 h)
-- **Maps:** the full refiner (roads, all surfaces, all obstacle zones, bridges), the procedural layout (`mapgen generate` with presets up to 2048x2048), importers (`mapgen import --to sketch|base`), `mapgen coarsen`, and a full-size default map of 1536 x 1536 or 2048 x 1536 with about 20 sectors. *(Per-map scenario `rules` — asymmetric spawns, abandoned vehicles, win conditions, economy/roster overrides — already shipped.)*
-- **Surfaces:** roads, mud, sand, snow (low friction), rubble, lava, biomes.
-- **Obstacles:** trees (blocking, cover, crushing, falling, vision), ruins and buildings, walls and fences, tank traps *(destructible rocks, rolling boulders, and glacis boulder sweeping already shipped)*.
-- **Destructible bridges** (rebuilding comes in phase 3).
+- **Maps:** the full refiner (roads, all surfaces, all obstacle zones, bridges), dual procedural generators (`geomorph` FastScape default + `classic` frozen, `mapgen generate`, `mapgen compare`, uniform `-map-*` / `-mapgen` CLI flags, structured telemetry, presets up to 2048x1536), importers (`mapgen import --to sketch|base`), `mapgen coarsen`, and a full-size default map of 1536 x 1536 or 2048 x 1536 with about 20 sectors. *(Geoformation/hydrology, `scree`/`forest_floor`/`gravel_road`, 6-species flora + 3D `reeds`, and core 3D destructible bridges are shipped as WIP; city/street planning and bridge placement/visual polish remain queued for the next iteration. Per-map scenario `rules` — asymmetric spawns, abandoned vehicles, win conditions, economy/roster overrides — already shipped.)*
+- **Surfaces:** roads, gravel roads, scree, forest floor, marsh, swamp, mud (legacy sketches), sand, snow (low friction), rubble, lava, biomes.
+- **Obstacles:** 6-species trees (blocking, cover, crushing, falling, vision), bushes (temperate & arid), 3D waterside reeds, ruins and buildings, walls and fences, tank traps *(destructible rocks, rolling boulders, and glacis boulder sweeping already shipped)*.
+- **Destructible bridges:** 3D segmented concrete highway viaducts & steel-truss country bridges with continuous water underneath, strict no-underpass sealing, force-fire destruction, collapse physics, and dynamic `NavGrid`/HPA\* updates *(core shipped as WIP; bridge placement/approach/visual polish next; engineer rebuilding comes in Phase 3)*.
 - **New units and defences:** super-heavy tank (XL, overrun), heavy cannon *(Scout buggy with anti-soft MG bullets, compact Battle/Assault tank rebalance, Artillery, and Gun turret already shipped)*.
 - **Combat rules:** escalation unlocks *(50/50 hull+turret directional armor with configurable arcs, per-map abandoned vehicles, and escalation gating hooks already shipped)*.
 - **Smart units:** group speed matching, chokepoint queueing, size-aware split routing *(target scoring with overkill avoidance, Fire/Move stances & leashes, Patrol, defensive front-facing & 360° combat maneuvering, and lateral/high-ground LOF repositioning already shipped; friendly-fire hold intentionally omitted)*.

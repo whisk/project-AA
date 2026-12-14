@@ -4,8 +4,10 @@ import (
 	"flag"
 	"fmt"
 	"image"
+	"image/color"
+	"image/draw"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +28,11 @@ func main() {
 	case "generate":
 		if err := runGenerate(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "mapgen generate: %v\n", err)
+			os.Exit(1)
+		}
+	case "compare":
+		if err := runCompare(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "mapgen compare: %v\n", err)
 			os.Exit(1)
 		}
 	case "refine":
@@ -57,7 +64,8 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  mapgen generate -preset small|medium|large|huge [-biome abandoned_earth] [-zones N] [-water 0.50] [-water-style auto|rivers|lakes|mixed] [-mountains 0.50] [-mountain-height 0.50] [-scale 0.50] [-trees 0.50] [-cities 0.50] [-roads 0.50] [-humidity 0.50] [-wrecks 0.50] [-richness 0.50] [-seed 42] -out data/files/maps/name/
+  mapgen generate -generator geomorph|classic -preset small|medium|large|huge [-biome abandoned_earth] [-zone-count N] [-water-amount 0.50] [-water-style auto|rivers|lakes|mixed|estuary] [-mountain-amount 0.50] [-mountain-height 0.50] [-erosion 0.50] [-rock-amount 0.50] [-feature-scale 0.50] [-vegetation 0.50] [-city-amount 0.50] [-road-amount 0.50] [-humidity 0.50] [-wreck-amount 0.50] [-economy-richness 0.50] [-powerup-count -1] [-seed 42] -out data/files/maps/name/
+  mapgen compare  [-preset medium] [-seed 42] [any generate flags...] -out compare.png [-out-dir dir/]
   mapgen refine   sketch.txt [-seed 7] [-name map] -out data/files/maps/name/
   mapgen import   height.png --to sketch|base [-cell 16] [-water 0.12] [-biome abandoned_earth] [-source ...] [-license ...] -out ...
   mapgen coarsen  data/files/maps/name/ [-cell 0] -out sketch.txt
@@ -108,28 +116,8 @@ func extractPositional(args []string, valueFlags map[string]bool) (string, []str
 
 func runGenerate(args []string) error {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
-	preset := fs.String("preset", "medium", "preset: small, medium, large, huge")
-	biome := fs.String("biome", "abandoned_earth", "biome: abandoned_earth (default), temperate, desert, arctic, volcanic")
-	seed := fs.Int64("seed", 42, "deterministic RNG seed")
-	name := fs.String("name", "", "map name (defaults to output directory name)")
-	width := fs.Int("width", 0, "optional width override in world units (256..2048)")
-	height := fs.Int("height", 0, "optional height override in world units (256..2048)")
-	zones := fs.Int("zones", 0, "total zone count 3..25 incl. 2 flagless HQ homes (0 = preset default)")
-	water := fs.Float64("water", 0.50, "water coverage 0..1 (0 = dry land)")
-	waterStyle := fs.String("water-style", "auto", "water style: auto, rivers, lakes, mixed")
-	mountains := fs.Float64("mountains", 0.50, "mountain/hill coverage 0..1")
-	mtnHeight := fs.Float64("mountain-height", 0.50, "mountain vertical height & steepness 0..1 (>=0.45 yields impassable peaks)")
-	scale := fs.Float64("scale", 0.50, "feature patch scale 0..1 (0 = scattered, 1 = broad contiguous)")
-	trees := fs.Float64("trees", 0.50, "tree, bush & overgrowth amount 0..1")
-	cities := fs.Float64("cities", 0.50, "ruined city & building compound amount 0..1")
-	roads := fs.Float64("roads", 0.50, "road network density & quality 0..1")
-	humidity := fs.Float64("humidity", 0.50, "humidity 0..1 (0 = sand, 0.5 = green grass, 1 = marshes)")
-	wrecks := fs.Float64("wrecks", 0.50, "historical battle scar, wreck & ruin degradation amount 0..1")
-	richness := fs.Float64("richness", 0.50, "economy richness 0..1 (scales factories, claimable vehicles & artifact slots)")
-	factories := fs.Int("factories", 0, "explicit neutral factory count override (0 = auto)")
-	vehicles := fs.Int("vehicles", -1, "explicit capturable vehicle count override (-1 = auto)")
-	artifacts := fs.Int("artifacts", -1, "explicit artifact POI spot count override (-1 = auto)")
-	candidates := fs.Int("candidates", 0, "parallel candidate budget (0 = auto tournament, 1 = single fast)")
+	params := mapgen.DefaultGenerateParams("medium", "abandoned_earth", 42)
+	params.BindFlags(fs, "")
 	outDir := fs.String("out", "", "output map package directory")
 	outPreview := fs.String("preview", "", "optional path to also render a diagnostic PNG preview")
 
@@ -140,32 +128,13 @@ func runGenerate(args []string) error {
 		return fmt.Errorf("must specify -out directory")
 	}
 
-	mapName := *name
+	mapName := params.Name
 	if mapName == "" {
 		mapName = filepath.Base(filepath.Clean(*outDir))
 	}
-	params := mapgen.DefaultGenerateParams(*preset, *biome, *seed)
 	params.Name = mapName
-	params.Width = *width
-	params.Height = *height
-	params.ZoneCount = *zones
-	params.WaterAmount = *water
-	params.WaterStyle = *waterStyle
-	params.MountainAmount = *mountains
-	params.MountainHeight = *mtnHeight
-	params.FeatureScale = *scale
-	params.TreeAmount = *trees
-	params.CityAmount = *cities
-	params.RoadAmount = *roads
-	params.Humidity = *humidity
-	params.WreckAmount = *wrecks
-	params.EconomyRichness = *richness
-	params.FactoryCount = *factories
-	params.CapturableVehicles = *vehicles
-	params.ArtifactCount = *artifacts
-	params.CandidateBudget = *candidates
 
-	cfg, err := loadBaseConfig(mapName, *seed)
+	cfg, err := loadBaseConfig(mapName, params.Seed)
 	if err != nil {
 		return err
 	}
@@ -183,13 +152,120 @@ func runGenerate(args []string) error {
 			return err
 		}
 	}
-	fmt.Printf("generated %s in %s (%dx%d, biome=%s, %d zones, %d factories, %d obstacles, %d trees, %d vehicles, %d wrecks, hash=%s)\n",
-		*outDir, elapsed.Round(time.Millisecond), pkg.Meta.Width, pkg.Meta.Height, pkg.Meta.Biome,
-		len(pkg.Meta.Sectors), len(pkg.Meta.Factories), len(pkg.Meta.Obstacles), len(pkg.Meta.Trees),
+	fmt.Printf("generated %s in %s (%dx%d, generator=%s, biome=%s, %d zones, %d factories, %d bridges, %d obstacles, %d trees, %d vehicles, %d wrecks, hash=%s)\n",
+		*outDir, elapsed.Round(time.Millisecond), pkg.Meta.Width, pkg.Meta.Height, params.Generator, pkg.Meta.Biome,
+		len(pkg.Meta.Sectors), len(pkg.Meta.Factories), len(pkg.Meta.Bridges), len(pkg.Meta.Obstacles), len(pkg.Meta.Trees),
 		len(pkg.Meta.AbandonedVehicles), len(pkg.Meta.BattleWrecks), pkg.HeightmapHash()[:12])
+	if tele, ok := pkg.Meta.Parameters["mapgenTelemetry"].(mapgen.MapgenTelemetry); ok {
+		fmt.Println(" ", tele.FormatSummaryLine())
+	}
 	for _, iss := range issues {
 		fmt.Println(" ", iss)
 	}
+	return nil
+}
+
+func runCompare(args []string) error {
+	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
+	params := mapgen.DefaultGenerateParams("medium", "abandoned_earth", 42)
+	params.BindFlags(fs, "")
+	outPNG := fs.String("out", "compare.png", "output side-by-side comparison PNG (left=classic, right=geomorph)")
+	outDir := fs.String("out-dir", "", "optional directory to also write classic/ and geomorph/ map packages")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	pClassic := params
+	pClassic.Generator = "classic"
+	pClassic.Name = fmt.Sprintf("classic_%s_%d", pClassic.Preset, pClassic.Seed)
+
+	pGeomorph := params
+	pGeomorph.Generator = "geomorph"
+	pGeomorph.Name = fmt.Sprintf("geomorph_%s_%d", pGeomorph.Preset, pGeomorph.Seed)
+
+	cfgClassic, err := loadBaseConfig(pClassic.Name, pClassic.Seed)
+	if err != nil {
+		return err
+	}
+	cfgGeomorph, err := loadBaseConfig(pGeomorph.Name, pGeomorph.Seed)
+	if err != nil {
+		return err
+	}
+
+	pkgC, issC, err := mapgen.GenerateMap(pClassic, cfgClassic)
+	if err != nil {
+		return fmt.Errorf("classic: %w", err)
+	}
+	pkgG, issG, err := mapgen.GenerateMap(pGeomorph, cfgGeomorph)
+	if err != nil {
+		return fmt.Errorf("geomorph: %w", err)
+	}
+
+	if *outDir != "" {
+		if err := mapfmt.WritePackage(filepath.Join(*outDir, "classic"), pkgC); err != nil {
+			return err
+		}
+		if err := mapfmt.WritePackage(filepath.Join(*outDir, "geomorph"), pkgG); err != nil {
+			return err
+		}
+	}
+
+	// Render both previews side-by-side (left = classic, right = geomorph) with a 12px dark divider bar.
+	imgC := mapgen.RenderPreview(pkgC, issC, cfgClassic)
+	imgG := mapgen.RenderPreview(pkgG, issG, cfgGeomorph)
+	const gap = 12
+	bC, bG := imgC.Bounds(), imgG.Bounds()
+	outW := bC.Dx() + gap + bG.Dx()
+	outH := bC.Dy()
+	if bG.Dy() > outH {
+		outH = bG.Dy()
+	}
+	canvas := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	draw.Draw(canvas, canvas.Bounds(), &image.Uniform{color.RGBA{22, 26, 30, 255}}, image.Point{}, draw.Src)
+	draw.Draw(canvas, image.Rect(0, 0, bC.Dx(), bC.Dy()), imgC, bC.Min, draw.Src)
+	draw.Draw(canvas, image.Rect(bC.Dx()+gap, 0, bC.Dx()+gap+bG.Dx(), bG.Dy()), imgG, bG.Min, draw.Src)
+
+	if dir := filepath.Dir(*outPNG); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	f, err := os.Create(*outPNG)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := png.Encode(f, canvas); err != nil {
+		return err
+	}
+
+	// Print structured telemetry comparison table.
+	teleC, _ := pkgC.Meta.Parameters["mapgenTelemetry"].(mapgen.MapgenTelemetry)
+	teleG, _ := pkgG.Meta.Parameters["mapgenTelemetry"].(mapgen.MapgenTelemetry)
+	fmt.Printf("Saved side-by-side comparison (left=classic, right=geomorph): %s\n", *outPNG)
+	fmt.Printf("%-24s | %-20s | %-20s\n", "Metric", "classic", "geomorph")
+	fmt.Printf("%-24s-+-%-20s-+-%-20s\n", strings.Repeat("-", 24), strings.Repeat("-", 20), strings.Repeat("-", 20))
+	fmt.Printf("%-24s | %8.1f ms          | %8.1f ms\n", "Total time", teleC.Timings.TotalMS, teleG.Timings.TotalMS)
+	fmt.Printf("%-24s | %8.3f             | %8.3f\n", "Fairness score", teleC.Fairness.Score, teleG.Fairness.Score)
+	fmt.Printf("%-24s | B:%d C:%d R:%d          | B:%d C:%d R:%d\n", "Factories (B/C/R)",
+		teleC.Fairness.BlueFactories, teleC.Fairness.ContestedFactories, teleC.Fairness.RedFactories,
+		teleG.Fairness.BlueFactories, teleG.Fairness.ContestedFactories, teleG.Fairness.RedFactories)
+	fmt.Printf("%-24s | %8d             | %8d\n", "Validation errors", teleC.Timings.ValidationErrs, teleG.Timings.ValidationErrs)
+	fmt.Printf("%-24s | %7.1f%%             | %7.1f%%\n", "Water %", teleC.Landscape.WaterPct, teleG.Landscape.WaterPct)
+	fmt.Printf("%-24s | %7.1f%%             | %7.1f%%\n", "Impassable slope %", teleC.Landscape.ImpassablePct, teleG.Landscape.ImpassablePct)
+	fmt.Printf("%-24s | %7.1f%%             | %7.1f%%\n", "Scree %", teleC.Landscape.SurfacePct["scree"], teleG.Landscape.SurfacePct["scree"])
+	fmt.Printf("%-24s | %7.1f%%             | %7.1f%%\n", "Forest floor %", teleC.Landscape.SurfacePct["forest_floor"], teleG.Landscape.SurfacePct["forest_floor"])
+	fmt.Printf("%-24s | %4d (%d ruined)      | %4d (%d ruined)\n", "3D Bridges", teleC.Features.BridgesTotal, teleC.Features.BridgesRuined, teleG.Features.BridgesTotal, teleG.Features.BridgesRuined)
+	fmt.Printf("%-24s | %8d             | %8d\n", "Roundabouts", teleC.Features.Roundabouts, teleG.Features.Roundabouts)
+	fmt.Printf("%-24s | %d / %d / %d        | %d / %d / %d\n", "Bld (intact/ruin/fnd)",
+		teleC.Features.BuildingsIntact, teleC.Features.BuildingsRuined, teleC.Features.Foundations,
+		teleG.Features.BuildingsIntact, teleG.Features.BuildingsRuined, teleG.Features.Foundations)
+	fmt.Printf("%-24s | %d / %d / %d / %d   | %d / %d / %d / %d\n", "Trees/Bush/Reed/Rock",
+		teleC.Features.TreesTotal, teleC.Features.Bushes, teleC.Features.Reeds, teleC.Features.Rocks,
+		teleG.Features.TreesTotal, teleG.Features.Bushes, teleG.Features.Reeds, teleG.Features.Rocks)
+	fmt.Printf("%-24s | %8d             | %8d\n", "Battle wrecks", teleC.Features.BattleWrecks, teleG.Features.BattleWrecks)
+	fmt.Printf("%-24s | %8d             | %8d\n", "Hidden enclaves", teleC.Features.HiddenEnclaves, teleG.Features.HiddenEnclaves)
 	return nil
 }
 

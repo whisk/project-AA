@@ -16,7 +16,7 @@ func TestAbandonedEarthMapDestructiblePropsAndWrecks(t *testing.T) {
 	p := mapgen.DefaultGenerateParams("medium", "abandoned_earth", 42)
 	p.CityAmount = 0.75
 	p.WreckAmount = 0.80
-	p.TreeAmount = 0.55
+	p.Vegetation = 0.55
 	p.MountainAmount = 0.50
 	p.CandidateBudget = 2
 

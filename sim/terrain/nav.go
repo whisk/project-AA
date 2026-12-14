@@ -159,6 +159,7 @@ type NavGrid struct {
 
 	BaseBlocked     []bool             // true on vehicle cliff slopes or lava (terrain-intrinsic blockers for S..XL)
 	FootBaseBlocked []bool             // true on steep foot-cliff slopes (> robotMaxSlope) or lava (terrain blockers for XS)
+	BridgeNarrow    []bool             // true on intact legacy narrow bridge decks (blocks L/XL classes)
 	CellSlope       []float32          // max terrain slope across the 2x2 heightmap pixels in each cell
 	CliffProx       []float32          // Euclidean distance (world units) to nearest vehicle cliff/lava cell
 	FootCliffProx   []float32          // Euclidean distance (world units) to nearest foot cliff/lava cell
@@ -196,6 +197,7 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 		Rows:            rows,
 		BaseBlocked:     make([]bool, n),
 		FootBaseBlocked: make([]bool, n),
+		BridgeNarrow:    make([]bool, n),
 		CellSlope:       make([]float32, n),
 		CliffProx:       make([]float32, n),
 		FootCliffProx:   make([]float32, n),
@@ -383,6 +385,10 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 			}
 		}
 	}
+	// Pass 1c: Apply 3D bridge decks (drivable over deep water/cliffs) and strict no-underpass flank barriers.
+	if len(ter.Bridges) > 0 {
+		ng.applyBridgeCellsInWindow(0, 0, cols-1, rows-1)
+	}
 	// Precompute exact Euclidean distance from every cell to the nearest cliff/lava cell
 	// so MoveCost can apply a smooth cliff-brink repulsion skirt without per-tick cost.
 	computeBoundaryClearanceInto(ng.BaseBlocked, cols, rows, float64(NavCellSize), ng.CliffProx)
@@ -446,8 +452,9 @@ func (ng *NavGrid) RebuildAll() {
 		wadeMax := float32(ng.ClassWadeDepth[ci] * 0.88)
 		om := ng.ObstacleMask[ci]
 		bb := ng.baseBlockedForClass(ci)
+		blockNarrow := ci == NavL || ci == NavXL || ci == NavLWheeled
 		for i := 0; i < n; i++ {
-			impassable[i] = bb[i] || om[i] > 0 || ng.WaterDepth[i] > wadeMax
+			impassable[i] = bb[i] || om[i] > 0 || ng.WaterDepth[i] > wadeMax || (blockNarrow && ng.BridgeNarrow[i])
 		}
 		computeBoundaryClearanceInto(impassable, ng.Cols, ng.Rows, float64(NavCellSize), ng.Clearance[ci])
 		ng.rebuildComponents(ci)
@@ -502,17 +509,172 @@ func (ng *NavGrid) UpdateStaticObstacles(minX, minY, maxX, maxY float64, activeS
 		wadeMax := float32(ng.ClassWadeDepth[ci] * 0.88)
 		om := ng.ObstacleMask[ci]
 		bb := ng.baseBlockedForClass(ci)
+		blockNarrow := ci == NavL || ci == NavXL || ci == NavLWheeled
 		for ly := 0; ly < wh; ly++ {
 			gy := wr0 + ly
 			for lx := 0; lx < ww; lx++ {
 				gx := wc0 + lx
 				gi := gy*ng.Cols + gx
-				subImp[ly*ww+lx] = bb[gi] || om[gi] > 0 || ng.WaterDepth[gi] > wadeMax
+				subImp[ly*ww+lx] = bb[gi] || om[gi] > 0 || ng.WaterDepth[gi] > wadeMax || (blockNarrow && ng.BridgeNarrow[gi])
 			}
 		}
 		computeLocalClearanceInto(subImp, ww, wh, wc0, wr0, ng.Cols, ng.Rows, float64(NavCellSize), subClr)
 
 		// Copy inner valid core back into ng.Clearance[ci]
+		innerPad := int(math.Ceil(ng.ClassRadii[ci]/float64(NavCellSize))) + 2
+		ic0 := clampInt(c0-innerPad, wc0, wc1)
+		ic1 := clampInt(c1+innerPad, wc0, wc1)
+		ir0 := clampInt(r0-innerPad, wr0, wr1)
+		ir1 := clampInt(r1+innerPad, wr0, wr1)
+		for gy := ir0; gy <= ir1; gy++ {
+			ly := gy - wr0
+			for gx := ic0; gx <= ic1; gx++ {
+				lx := gx - wc0
+				ng.Clearance[ci][gy*ng.Cols+gx] = subClr[ly*ww+lx]
+			}
+		}
+		ng.updateComponentsLocal(ci, ic0, ir0, ic1, ir1)
+	}
+	ng.Version++
+}
+
+// applyBridgeCellsInWindow stamps intact bridge deck passability, narrow-bridge filters,
+// lateral no-underpass flank barriers, and collapsed bridge gaps across [c0..c1] x [r0..r1].
+func (ng *NavGrid) applyBridgeCellsInWindow(c0, r0, c1, r1 int) {
+	ter := ng.Ter
+	if ter == nil || len(ter.Bridges) == 0 {
+		return
+	}
+	cs := float64(NavCellSize)
+	for cy := r0; cy <= r1; cy++ {
+		wy := float64(cy)*cs + cs*0.5
+		row := cy * ng.Cols
+		for cx := c0; cx <= c1; cx++ {
+			wx := float64(cx)*cs + cs*0.5
+			idx := row + cx
+			onDeck, narrow, inBarrier, inGap := ter.BridgeNavInfoAt(wx, wy)
+			if onDeck {
+				ng.BaseBlocked[idx] = false
+				ng.FootBaseBlocked[idx] = false
+				ng.WaterDepth[idx] = 0
+				ng.CellSlope[idx] = 0.06
+				ng.BridgeNarrow[idx] = narrow
+			} else if inBarrier || inGap {
+				ng.BaseBlocked[idx] = true
+				ng.FootBaseBlocked[idx] = true
+				ng.BridgeNarrow[idx] = false
+			} else {
+				ng.BridgeNarrow[idx] = false
+			}
+		}
+	}
+}
+
+// RefreshBridgeRegion recomputes terrain passability, bridge deck/barrier overlays, local
+// clearance, and connected components after a bridge segment collapses or is rebuilt.
+func (ng *NavGrid) RefreshBridgeRegion(minX, minY, maxX, maxY float64) {
+	ter := ng.Ter
+	if ter == nil {
+		return
+	}
+	gd := ter.GameData
+	c0 := clampInt(int(math.Floor(minX/float64(NavCellSize)))-2, 0, ng.Cols-1)
+	c1 := clampInt(int(math.Ceil(maxX/float64(NavCellSize)))+2, 0, ng.Cols-1)
+	r0 := clampInt(int(math.Floor(minY/float64(NavCellSize)))-2, 0, ng.Rows-1)
+	r1 := clampInt(int(math.Ceil(maxY/float64(NavCellSize)))+2, 0, ng.Rows-1)
+
+	hardMaxSlope := gd.Physics.MaxSlope * 1.05
+	navMaxSlope := gd.Physics.MaxSlope * 0.92
+	footHardMaxSlope := gd.Physics.EffectiveRobotMaxSlope() * 1.05
+	footNavMaxSlope := gd.Physics.EffectiveRobotMaxSlope() * 0.92
+	wl := ter.WaterLevel
+
+	for cy := r0; cy <= r1; cy++ {
+		py0 := cy * NavCellSize
+		row := cy * ng.Cols
+		for cx := c0; cx <= c1; cx++ {
+			px0 := cx * NavCellSize
+			idx := row + cx
+			ng.BaseBlocked[idx] = false
+			ng.FootBaseBlocked[idx] = false
+			ng.BridgeNarrow[idx] = false
+
+			wxCenter := float64(px0) + float64(NavCellSize)*0.5
+			wyCenter := float64(py0) + float64(NavCellSize)*0.5
+			surfID := ter.Surfaces[clampInt(cy, 0, ter.SurfRows-1)*ter.SurfCols+clampInt(cx, 0, ter.SurfCols-1)]
+			if int(surfID) < len(gd.Surfaces.ByID) && gd.Surfaces.ByID[surfID].Name == "lava" {
+				ng.BaseBlocked[idx] = true
+				ng.FootBaseBlocked[idx] = true
+				ng.WaterDepth[idx] = 0
+				continue
+			}
+			_ = wxCenter
+			_ = wyCenter
+			maxSl := 0.0
+			maxDep := 0.0
+			for dy := 0; dy < NavCellSize; dy++ {
+				wy := clampInt(py0+dy, 0, ter.Height-1)
+				for dx := 0; dx < NavCellSize; dx++ {
+					wx := clampInt(px0+dx, 0, ter.Width-1)
+					h0 := float64(ter.Heights[wy*ter.Width+wx])
+					if dep := wl - h0; dep > maxDep {
+						maxDep = dep
+					}
+					if wx+1 < ter.Width {
+						if dh := math.Abs(float64(ter.Heights[wy*ter.Width+(wx+1)]) - h0); dh > maxSl {
+							maxSl = dh
+						}
+					}
+					if wy+1 < ter.Height {
+						if dh := math.Abs(float64(ter.Heights[(wy+1)*ter.Width+wx]) - h0); dh > maxSl {
+							maxSl = dh
+						}
+					}
+				}
+			}
+			ng.CellSlope[idx] = float32(maxSl)
+			ng.WaterDepth[idx] = float32(maxDep)
+			if maxSl > navMaxSlope || maxSl > hardMaxSlope {
+				ng.BaseBlocked[idx] = true
+			}
+			if maxSl > footNavMaxSlope || maxSl > footHardMaxSlope {
+				ng.FootBaseBlocked[idx] = true
+			}
+		}
+	}
+	ng.applyBridgeCellsInWindow(c0, r0, c1, r1)
+
+	maxRad := 0.0
+	for ci := 0; ci < numClasses; ci++ {
+		if ng.ClassRadii[ci] > maxRad {
+			maxRad = ng.ClassRadii[ci]
+		}
+	}
+	pad := int(math.Ceil(maxRad/float64(NavCellSize))) + 5
+	wc0 := clampInt(c0-pad, 0, ng.Cols-1)
+	wc1 := clampInt(c1+pad, 0, ng.Cols-1)
+	wr0 := clampInt(r0-pad, 0, ng.Rows-1)
+	wr1 := clampInt(r1+pad, 0, ng.Rows-1)
+	ww := wc1 - wc0 + 1
+	wh := wr1 - wr0 + 1
+	subImp := make([]bool, ww*wh)
+	subClr := make([]float32, ww*wh)
+
+	for ci := 0; ci < numClasses; ci++ {
+		wadeMax := float32(ng.ClassWadeDepth[ci] * 0.88)
+		om := ng.ObstacleMask[ci]
+		bb := ng.baseBlockedForClass(ci)
+		blockNarrow := ci == NavL || ci == NavXL || ci == NavLWheeled
+		for ly := 0; ly < wh; ly++ {
+			gy := wr0 + ly
+			for lx := 0; lx < ww; lx++ {
+				gx := wc0 + lx
+				gi := gy*ng.Cols + gx
+				subImp[ly*ww+lx] = bb[gi] || om[gi] > 0 || ng.WaterDepth[gi] > wadeMax || (blockNarrow && ng.BridgeNarrow[gi])
+			}
+		}
+		computeLocalClearanceInto(subImp, ww, wh, wc0, wr0, ng.Cols, ng.Rows, float64(NavCellSize), subClr)
+
 		innerPad := int(math.Ceil(ng.ClassRadii[ci]/float64(NavCellSize))) + 2
 		ic0 := clampInt(c0-innerPad, wc0, wc1)
 		ic1 := clampInt(c1+innerPad, wc0, wc1)

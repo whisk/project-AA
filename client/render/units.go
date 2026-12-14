@@ -339,7 +339,7 @@ func RustyPalette() (hull [3]float32, accent [3]float32) {
 
 func isLiteralVertexObstacle(pk sim.PartKind) bool {
 	switch pk {
-	case sim.PartBuilding, sim.PartRuin, sim.PartFoundation, sim.PartBush,
+	case sim.PartBuilding, sim.PartRuin, sim.PartFoundation, sim.PartBush, sim.PartReeds,
 		sim.PartTree, sim.PartTreeFallen, sim.PartWall, sim.PartFence, sim.PartTankTrap,
 		sim.PartFuelTank, sim.PartRadioMast, sim.PartCargoProp:
 		return true
@@ -726,9 +726,36 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			}
 		}
 
+	case sim.PartReeds:
+		if reeds := ur.meshes["reeds"]; reeds != nil {
+			mesh := reeds.Variants[it.ShapeVariant%models.NumReedVariants]
+			if mesh.VertexCount == 0 {
+				mesh = reeds.HullIntact
+			}
+			if mesh.VertexCount > 0 {
+				r := math.Max(0.8, it.Radius) * scale
+				h := it.Height * scale
+				if h <= 0.2 {
+					h = 2.2 * scale
+				}
+				th := it.Z
+				if ter != nil {
+					th = meshSurfaceHeightAt(ter, it.Pos.X, it.Pos.Y)
+				}
+				fwd2 := vec.FromAngle(it.Angle)
+				right2 := fwd2.Perp()
+				sway := math.Sin(ur.animTime*2.3+float64(it.ID)*1.3) * 0.055
+				fwd := vec.V3(fwd2.X, 0, fwd2.Y)
+				up := vec.V3(sway, 1.0, sway*0.7)
+				right := vec.V3(right2.X, 0, right2.Y)
+				origin := vec.V3(it.Pos.X, th-0.04, it.Pos.Y)
+				rl.DrawMesh(mesh, mat, BasisMatrixScaled3(origin, fwd, up, right, r*2.0, h, r*2.0))
+			}
+		}
+
 	case sim.PartTree:
 		if tree := ur.meshes["tree"]; tree != nil {
-			mesh := tree.Variants[it.ShapeVariant%3]
+			mesh := tree.Variants[it.ShapeVariant%models.NumTreeVariants]
 			if mesh.VertexCount == 0 {
 				mesh = tree.HullIntact
 			}
@@ -773,7 +800,7 @@ func (ur *UnitRenderer) drawItemMeshes(ter *terrain.Terrain, it *UnitRenderItem,
 			if tree.HullWreck.VertexCount > 0 {
 				rl.DrawMesh(tree.HullWreck, mat, BasisMatrixScaled3(stumpOrig, fwd, up0, right, canopyXZ, h, canopyXZ))
 			}
-			mesh := tree.Variants[it.ShapeVariant%3]
+			mesh := tree.Variants[it.ShapeVariant%models.NumTreeVariants]
 			if mesh.VertexCount == 0 {
 				mesh = tree.HullIntact
 			}
@@ -1088,8 +1115,16 @@ func meshSurfaceHeightAt(ter *terrain.Terrain, wx, wz float64) float64 {
 	h10 := vSample(x1, z0)
 	h01 := vSample(x0, z1)
 	h11 := vSample(x1, z1)
+	var h float64
 	if tx+tz <= 1.0 {
-		return h00 + tx*(h10-h00) + tz*(h01-h00)
+		h = h00 + tx*(h10-h00) + tz*(h01-h00)
+	} else {
+		h = h11 + (1.0-tx)*(h01-h11) + (1.0-tz)*(h10-h11)
 	}
-	return h11 + (1.0-tx)*(h01-h11) + (1.0-tz)*(h10-h11)
+	if len(ter.Bridges) > 0 {
+		if deckZ, _, _, _, ok := ter.BridgeDeckAt(wx, wz); ok && deckZ > h {
+			return deckZ
+		}
+	}
+	return h
 }

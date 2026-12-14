@@ -281,6 +281,7 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 		disableCombat: cfg.DisableCombat,
 		winner:        -1,
 	}
+	w.initBridges()
 	w.spawnMapObstacles()
 	w.spawnMapStructures()
 	w.initNavigation()
@@ -747,10 +748,10 @@ func (w *World) Explode(pos vec.Vec2, radius, maxImpulse, upwardRatio, maxDamage
 			}
 		}
 	}
-	// Also apply blast damage to non-rigid static foliage (PartBush has BodyID == 0 so vehicles drive through smoothly).
+	// Also apply blast damage to non-rigid static foliage (PartBush/PartReeds have BodyID == 0 so vehicles drive through smoothly).
 	for _, id := range w.order {
 		u := w.units[id]
-		if u == nil || u.PartKind != PartBush || u.HP <= 0 || u.Indestructible {
+		if u == nil || (u.PartKind != PartBush && u.PartKind != PartReeds) || u.HP <= 0 || u.Indestructible {
 			continue
 		}
 		d := u.Pos.Dist(pos)
@@ -762,6 +763,8 @@ func (w *World) Explode(pos vec.Vec2, radius, maxImpulse, upwardRatio, maxDamage
 			u.lastBreakCause = BreakExternalBlast
 		}
 	}
+	// Also damage any intact 3D bridge segments inside the blast radius.
+	w.DamageBridgeAt(pos, radius, maxDamage)
 }
 
 // ClearUnits removes all dynamic units, wrecks, detached parts, loose boulders, and scrap shards,

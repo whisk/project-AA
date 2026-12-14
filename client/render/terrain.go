@@ -600,8 +600,8 @@ func buildChunkMesh(ter *terrain.Terrain, x0, y0, x1, y1, step int) meshBuf {
 			if wx > x1 {
 				wx = x1
 			}
-			hVal := ter.HeightAt(float64(wx), float64(wy))
-			n := ter.NormalAt(float64(wx), float64(wy))
+			hVal := ter.RawHeightAt(float64(wx), float64(wy))
+			n := ter.RawNormalAt(float64(wx), float64(wy))
 
 			// Sim (X, Y, Z_up) -> Raylib (X, Y_up=Z, Z=Y)
 			gridPos[gi] = [3]float32{float32(wx), float32(hVal), float32(wy)}
@@ -683,18 +683,20 @@ const (
 	surfRubble
 	surfWater
 	surfLava
-	surfDirtRoad
+	surfGravelRoad
 	surfMarsh
 	surfConcrete
 	surfScorched
 	surfSwamp
+	surfScree
+	surfForestFloor
 )
 
 type albedoPalette struct {
-	colors      [16][3]float64
-	kinds       [16]surfaceKind
-	isSlopeBase [16]bool
-	isManmade   [16]bool
+	colors      [32][3]float64
+	kinds       [32]surfaceKind
+	isSlopeBase [32]bool
+	isManmade   [32]bool
 	baseRGB     [3]float64
 	roadRGB     [3]float64
 	rockRGB     [3]float64
@@ -738,8 +740,8 @@ func surfaceKindFromName(name string) surfaceKind {
 		return surfWater
 	case "lava":
 		return surfLava
-	case "dirt_road":
-		return surfDirtRoad
+	case "gravel_road", "dirt_road":
+		return surfGravelRoad
 	case "marsh":
 		return surfMarsh
 	case "concrete":
@@ -748,6 +750,10 @@ func surfaceKindFromName(name string) surfaceKind {
 		return surfScorched
 	case "swamp":
 		return surfSwamp
+	case "scree":
+		return surfScree
+	case "forest_floor":
+		return surfForestFloor
 	default:
 		return surfGround
 	}
@@ -1022,7 +1028,7 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 		switch k {
 		case surfRoad:
 			roadW = 1.0
-		case surfDirtRoad:
+		case surfGravelRoad:
 			dirtRoadW = 1.0
 		case surfConcrete:
 			concW = 1.0
@@ -1032,6 +1038,8 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 			sandW = 1.0
 		case surfRock:
 			rockW = 1.0
+		case surfScree:
+			rockW = 0.85
 		}
 	} else {
 		// Accumulate bilinear weights across up to 4 unique surfaces (zero allocations)
@@ -1196,7 +1204,7 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 			switch k {
 			case surfRoad:
 				roadW += w
-			case surfDirtRoad:
+			case surfGravelRoad:
 				dirtRoadW += w
 			case surfConcrete:
 				concW += w
@@ -1206,13 +1214,15 @@ func evalAlbedoTexel(ter *terrain.Terrain, pal *albedoPalette, tx, ty int, wx, w
 				sandW += w
 			case surfRock:
 				rockW += w
+			case surfScree:
+				rockW += w * 0.85
 			}
 		}
 		sandW *= dryShoreFade
 		rockW *= dryShoreFade
 	}
 
-	// 3. Crisp surface-edge shoulders/verges along road, dirt_road, and concrete borders
+	// 3. Crisp surface-edge shoulders/verges along road, gravel_road, and concrete borders
 	if roadW > 0.18 && roadW < 0.72 {
 		curb := vec.Smoothstep(0.20, 0.40, roadW) * (1.0 - vec.Smoothstep(0.48, 0.68, roadW))
 		gravel := hashNoise(tx, ty)*6.0 + valueNoise2D(wx*1.8, wy*1.8, 211)*4.0
@@ -1361,25 +1371,31 @@ func evalSurfaceColor(
 			b -= crack * 0.95
 		}
 
-	case surfDirtRoad:
-		// Warm earthy packed-gravel grain + compacted darker wheel ruts + broad dusty variation
-		gravel := fine*7.0 + valueNoise2D(wx*1.4, wy*1.4, 901)*5.5
-		broad := valueNoise2D(wx*0.16, wy*0.16, 903) * 7.5
+	case surfGravelRoad:
+		// Weathered crushed-stone gravel track with fine limestone/slate grit, compacted tire lanes,
+		// and subtle reclaiming grass tufts sprouting along the center crown & verges (no bare mud/dirt).
+		pebA := hash2D(int(math.Floor(wx*2.2)), int(math.Floor(wy*2.2)), 904)
+		gravel := fine*6.5 + pebA*5.5 + valueNoise2D(wx*1.5, wy*1.5, 901)*4.8
+		broad := valueNoise2D(wx*0.18, wy*0.18, 903) * 6.5
 		r = base[0] + gravel + broad
-		g = base[1] + gravel*0.9 + broad*0.85
-		b = base[2] + gravel*0.75 + broad*0.65
+		g = base[1] + gravel*0.98 + broad*0.95
+		b = base[2] + gravel*0.92 + broad*0.88
 
 		if weight > 0.62 {
 			rutZone := vec.Smoothstep(0.62, 0.76, weight) * (1.0 - vec.Smoothstep(0.88, 0.99, weight))
 			rutMod := 0.65 + 0.35*valueNoise2D(wx*0.32, wy*0.32, 902)
-			r -= rutZone * rutMod * 14.0
-			g -= rutZone * rutMod * 12.5
-			b -= rutZone * rutMod * 10.0
-			if weight > 0.94 {
-				crown := vec.Smoothstep(0.94, 1.0, weight) * 5.0
-				r += crown
-				g += crown * 0.9
-				b += crown * 0.6
+			r -= rutZone * rutMod * 11.0
+			g -= rutZone * rutMod * 10.5
+			b -= rutZone * rutMod * 9.5
+			if weight > 0.92 {
+				// Subtle reclaiming grass wisps along the weathered center crown of old gravel roads.
+				crownTuft := valueNoise2D(wx*1.35, wy*1.35, 905)
+				if crownTuft > 0.18 {
+					ct := vec.Smoothstep(0.92, 1.0, weight) * vec.Smoothstep(0.18, 0.72, crownTuft) * 0.42
+					r = vec.Lerp(r, pal.baseRGB[0]+8.0, ct)
+					g = vec.Lerp(g, pal.baseRGB[1]+10.0, ct)
+					b = vec.Lerp(b, pal.baseRGB[2]+4.0, ct)
+				}
 			}
 		}
 
@@ -1479,6 +1495,51 @@ func evalSurfaceColor(
 
 	case surfRock:
 		r, g, b = evalRockColor(pal, base, tx, ty, wx, wy, hVal)
+
+	case surfScree:
+		// Loose angular mountain talus, dry gully cobble & stony beach shingle (multi-tone stone pebbles + grit).
+		jx := valueNoise2D(wx*0.75, wy*0.75, 1401) * 0.42
+		jy := valueNoise2D(wx*0.75, wy*0.75, 1402) * 0.42
+		cobA := hash2D(int(math.Floor(wx*1.75+jx)), int(math.Floor(wy*1.75+jy)), 1403)
+		cobB := hash2D(int(math.Floor((wx-wy)*1.35)), int(math.Floor((wx+wy)*1.35)), 1404)
+		broad := valueNoise2D(wx*0.16, wy*0.16, 1405) * 9.0
+		stone := (cobA*0.62 + cobB*0.38) * 20.0
+		r = base[0] + broad + stone + fine*7.0
+		g = base[1] + broad*0.98 + stone*0.98 + fine*6.8
+		b = base[2] + broad*0.94 + stone*0.95 + fine*6.5
+		if cobA > 0.60 {
+			// Sunlit pale limestone/quartz shingle pebble
+			r += 11.0
+			g += 10.5
+			b += 8.5
+		} else if cobB < -0.58 {
+			// Cool shadow gap between loose cobbles
+			r -= 16.0
+			g -= 15.5
+			b -= 14.0
+		}
+
+	case surfForestFloor:
+		// Rich mossy woodland loam, fallen leaf/pine-needle litter & dappled canopy humus.
+		canopyShade := valueNoise2D(wx*0.12, wy*0.12, 1501) * 9.5
+		humus := valueNoise2D(wx*0.42, wy*0.42, 1502) * 6.5
+		litter := valueNoise2D(wx*1.95, wy*1.95, 1503)
+		r = base[0] + canopyShade*0.85 + humus*0.95 + fine*4.5
+		g = base[1] + canopyShade*1.05 + humus*0.85 + fine*5.0
+		b = base[2] + canopyShade*0.65 + humus*0.60 + fine*3.2
+		if litter > 0.28 {
+			// Warm russet-ochre fallen leaf / pine needle flecks
+			lt := vec.Smoothstep(0.28, 0.80, litter)
+			r += 15.0 * lt
+			g += 7.5 * lt
+			b -= 3.0 * lt
+		} else if litter < -0.25 {
+			// Rich dark-green woodland moss patch
+			mt := vec.Smoothstep(-0.25, -0.78, litter)
+			r -= 8.0 * mt
+			g += 11.0 * mt
+			b -= 3.5 * mt
+		}
 
 	case surfRubble:
 		// High-contrast chunky angular masonry/stone scatter + dusty mortar speckles

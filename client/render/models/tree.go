@@ -22,11 +22,48 @@ func init() {
 	})
 }
 
+const (
+	NumTreeVariants = 6
+
+	TreeVarPine    = 0
+	TreeVarOak     = 1
+	TreeVarCypress = 2
+	TreeVarWillow  = 3
+	TreeVarBirch   = 4
+	TreeVarSnag    = 5
+)
+
+// TreeVariantFromSpecies maps a mapfmt.TreeSpec.Species string to a mesh variant index.
+func TreeVariantFromSpecies(species string, fallbackIdx int) uint8 {
+	switch species {
+	case "pine":
+		return TreeVarPine
+	case "oak":
+		return TreeVarOak
+	case "cypress":
+		return TreeVarCypress
+	case "willow":
+		return TreeVarWillow
+	case "birch":
+		return TreeVarBirch
+	case "snag":
+		return TreeVarSnag
+	default:
+		if fallbackIdx < 0 {
+			fallbackIdx = -fallbackIdx
+		}
+		return uint8(fallbackIdx % 3)
+	}
+}
+
 func buildTreeMeshes() ModelMeshes {
 	var m ModelMeshes
-	m.Variants[0] = buildTreePine()
-	m.Variants[1] = buildTreeOak()
-	m.Variants[2] = buildTreeCypress()
+	m.Variants[TreeVarPine] = buildTreePine()
+	m.Variants[TreeVarOak] = buildTreeOak()
+	m.Variants[TreeVarCypress] = buildTreeCypress()
+	m.Variants[TreeVarWillow] = buildTreeWillow()
+	m.Variants[TreeVarBirch] = buildTreeBirch()
+	m.Variants[TreeVarSnag] = buildTreeSnag()
 	m.HullIntact = buildTreePine() // distinct GPU upload for fallback callers
 	m.HullWreck = buildTreeStump()
 	m.StaticBuilding = true
@@ -102,6 +139,87 @@ func buildTreeCypress() rl.Mesh {
 	// Secondary slightly shorter asymmetric side spire
 	mb.AddCylinder(0.12, 0.20, 0.50, 0.09, 0.22, 0.14, 6, cypressDark)
 	mb.AddCylinder(0.12, 0.46, 0.76, 0.09, 0.15, 0.02, 6, cypressLight)
+	return mb.Upload()
+}
+
+// buildTreeWillow builds Variant 3: riparian weeping willow (leaning gnarled trunk with
+// wide cascading pendulous sage/pale-olive foliage curtains draping toward the water).
+func buildTreeWillow() rl.Mesh {
+	barkDark := rl.NewColor(84, 64, 42, 0)
+	barkMid := rl.NewColor(102, 78, 52, 0)
+	drapeDeep := rl.NewColor(64, 102, 54, 0)
+	drapeSage := rl.NewColor(88, 126, 68, 0)
+	drapeSun := rl.NewColor(110, 144, 78, 0)
+
+	var mb MeshBuilder
+	// Flared root buttress & slightly leaning trunk
+	mb.AddCylinder(0.0, -0.05, 0.12, 0.0, 0.20, 0.15, 7, barkDark)
+	mb.AddCylinder(0.02, 0.10, 0.46, 0.01, 0.15, 0.11, 6, barkMid)
+	// Upper spreading crown dome
+	mb.AddCylinder(0.03, 0.46, 0.74, 0.02, 0.36, 0.44, 8, drapeDeep)
+	mb.AddCylinder(0.03, 0.72, 0.98, 0.02, 0.42, 0.16, 8, drapeSun)
+	// 6 cascading pendulous foliage drapes hanging downward around the perimeter
+	for i := 0; i < 6; i++ {
+		ang := float64(i)*(math.Pi/3.0) + 0.24
+		cx := 0.03 + math.Cos(ang)*0.30
+		cz := 0.02 + math.Sin(ang)*0.30
+		dropBot := 0.18 + float64(i%2)*0.07
+		col := drapeSage
+		if i%2 == 1 {
+			col = drapeDeep
+		}
+		mb.AddCylinder(cx, dropBot, 0.68, cz, 0.16, 0.13, 6, col)
+		mb.AddCylinder(cx, 0.64, 0.84, cz, 0.14, 0.06, 6, drapeSun)
+	}
+	return mb.Upload()
+}
+
+// buildTreeBirch builds Variant 4: silver birch (slender chalk-white trunk with dark horizontal
+// bark bands and airy bright yellow-green leaf clusters for woodland edges & clearings).
+func buildTreeBirch() rl.Mesh {
+	barkWhite := rl.NewColor(214, 212, 202, 0)
+	barkBand := rl.NewColor(56, 52, 48, 0)
+	leafMid := rl.NewColor(84, 134, 52, 0)
+	leafBright := rl.NewColor(112, 156, 62, 0)
+	leafSun := rl.NewColor(138, 172, 74, 0)
+
+	var mb MeshBuilder
+	// Dark root base + tall slender white trunk with crisp dark lenticel bands
+	mb.AddCylinder(0, -0.04, 0.10, 0, 0.14, 0.11, 6, barkBand)
+	mb.AddCylinder(0, 0.08, 0.56, 0, 0.105, 0.075, 6, barkWhite)
+	mb.AddCylinder(0, 0.22, 0.26, 0, 0.102, 0.100, 6, barkBand)
+	mb.AddCylinder(0, 0.39, 0.425, 0, 0.090, 0.088, 6, barkBand)
+	// Secondary slim fork
+	mb.AddCylinder(0.06, 0.42, 0.70, -0.04, 0.055, 0.035, 5, barkWhite)
+
+	addAiryPuff := func(cx, yBot, yMid, yTop, cz, rMid, rCap float64, cBot, cTop rl.Color) {
+		mb.AddCylinder(cx, yBot, yMid, cz, rMid*0.60, rMid, 7, cBot)
+		mb.AddCylinder(cx, yMid, yTop, cz, rMid, rCap, 7, cTop)
+	}
+	addAiryPuff(-0.02, 0.54, 0.78, 1.00, 0.02, 0.26, 0.08, leafMid, leafSun)
+	addAiryPuff(0.16, 0.48, 0.68, 0.88, -0.09, 0.21, 0.07, leafMid, leafBright)
+	addAiryPuff(-0.15, 0.44, 0.62, 0.80, 0.11, 0.19, 0.07, leafMid, leafBright)
+	addAiryPuff(0.08, 0.42, 0.58, 0.74, 0.14, 0.18, 0.06, leafBright, leafSun)
+	return mb.Upload()
+}
+
+// buildTreeSnag builds Variant 5: weathered leafless dead snag tree (twisted grey-brown trunk
+// with bare forked limbs for deep swamps, ancient battlegrounds & dry desert washes).
+func buildTreeSnag() rl.Mesh {
+	woodDark := rl.NewColor(78, 72, 64, 0)
+	woodMid := rl.NewColor(104, 96, 86, 0)
+	woodBleach := rl.NewColor(134, 126, 114, 0)
+
+	var mb MeshBuilder
+	// Flared dead roots & gnarled leaning main trunk
+	mb.AddCylinder(0, -0.05, 0.14, 0, 0.19, 0.13, 6, woodDark)
+	mb.AddCylinder(0.01, 0.12, 0.54, -0.01, 0.13, 0.085, 6, woodMid)
+	mb.AddCylinder(0.04, 0.50, 0.88, -0.02, 0.085, 0.032, 5, woodBleach)
+	// Asymmetric dead forked boughs (angled tapered boxes)
+	mb.AddTaperedBox(-0.14, 0.42, 0.74, 0.08, 0.09, 0.08, 0.028, 0.025, woodMid)
+	mb.AddTaperedBox(0.16, 0.52, 0.82, -0.09, 0.08, 0.07, 0.024, 0.022, woodBleach)
+	mb.AddTaperedBox(-0.07, 0.62, 0.94, -0.13, 0.06, 0.06, 0.020, 0.018, woodBleach)
+	mb.AddTaperedBox(0.12, 0.34, 0.52, 0.14, 0.07, 0.07, 0.026, 0.024, woodDark)
 	return mb.Upload()
 }
 

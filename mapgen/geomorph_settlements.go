@@ -1,0 +1,1001 @@
+package mapgen
+
+import (
+	"fmt"
+	"math"
+	"sort"
+
+	"github.com/whisk/project-aa/mapfmt"
+	"github.com/whisk/project-aa/vec"
+)
+
+// gmFootprintSpec defines one of the 9 non-residential commercial/industrial archetypes matching models/building.go.
+type gmFootprintSpec struct {
+	variant int
+	hw, hh  float64
+	bHeight float64
+	rHeight float64
+	fHeight float64
+}
+
+var gmBuildingFootprints = []gmFootprintSpec{
+	{0, 6.2, 4.6, 9.4, 6.8, 1.15},  // 0: Precast Concrete Office Block
+	{1, 7.3, 4.9, 8.6, 6.2, 1.10},  // 1: Wide-Span Industrial Hangar
+	{2, 6.9, 5.0, 9.0, 6.5, 1.15},  // 2: Sawtooth Factory Plant
+	{3, 5.4, 4.7, 13.6, 9.0, 1.20}, // 3: Tall Commercial / Research Office Slab
+	{4, 6.5, 4.8, 9.6, 6.6, 1.05},  // 4: Construction Yard / Concrete Gantry Frame
+	{5, 2.6, 2.2, 3.6, 2.6, 0.75},  // 5: Guard Booth / Utility Kiosk
+	{6, 9.8, 3.8, 7.4, 5.4, 1.05},  // 6: Long Logistics Warehouse / Freight Hall
+	{7, 7.0, 6.6, 9.6, 6.8, 1.15},  // 7: L-Shaped Industrial Wing / Admin Complex
+	{8, 7.2, 7.2, 10.4, 7.2, 1.15}, // 8: Cross-Shaped (+) Research / Command Facility
+}
+
+// gmBox2D is an oriented 2D footprint box used for strict XL clearance checking in "geomorph".
+type gmBox2D struct {
+	Center vec.Vec2
+	HalfW  float64
+	HalfH  float64
+	Angle  float64
+}
+
+func (b gmBox2D) radius() float64 {
+	return math.Hypot(b.HalfW, b.HalfH)
+}
+
+func (b gmBox2D) poly() []vec.Vec2 {
+	return makeRectPoly(b.Center, b.HalfW, b.HalfH, b.Angle)
+}
+
+func (b gmBox2D) overlaps(other gmBox2D, pad float64) bool {
+	if b.Center.DistSq(other.Center) > (b.radius()+other.radius()+pad)*(b.radius()+other.radius()+pad) {
+		return false
+	}
+	// SAT check on the 4 axes of b and other.
+	checkAxes := func(axBox gmBox2D) bool {
+		c, s := math.Cos(axBox.Angle), math.Sin(axBox.Angle)
+		axes := [2]vec.Vec2{{X: c, Y: s}, {X: -s, Y: c}}
+		for _, ax := range axes {
+			proj := func(box gmBox2D) float64 {
+				bc, bs := math.Cos(box.Angle), math.Sin(box.Angle)
+				u := vec.V2(bc, bs)
+				v := vec.V2(-bs, bc)
+				return math.Abs(u.Dot(ax))*box.HalfW + math.Abs(v.Dot(ax))*box.HalfH
+			}
+			dist := math.Abs(other.Center.Sub(b.Center).Dot(ax))
+			if dist > proj(b)+proj(other)+pad {
+				return false
+			}
+		}
+		return true
+	}
+	return checkAxes(b) && checkAxes(other)
+}
+
+// gmEnclave records one terrain-adaptive hidden/secluded compound (1-3 abandoned buildings).
+type gmEnclave struct {
+	Center     vec.Vec2
+	ZoneID     int
+	RoadAccess string // "none" (~50%), "gravel" (~30%), "asphalt" (~20%)
+	OnIsland   bool
+}
+
+// gmSettlements holds all placed HQs, factories, sector flags, buildings/ruins/foundations,
+// protected aprons, secluded enclaves, and metadata-only artifact spots for Stage 8.
+type gmSettlements struct {
+	HQs            []mapfmt.HQSpec
+	Factories      []mapfmt.FactorySpec
+	Sectors        []mapfmt.SectorSpec
+	Obstacles      []mapfmt.ObstacleSpec
+	Spots          map[string]vec.Vec2
+	Protected      []gmBox2D
+	BuildingBoxes  []gmBox2D
+	Enclaves       []gmEnclave
+	NextObsID      int
+	BuildingsCount int
+	RuinsCount     int
+	FoundCount     int
+	EnclaveNone    int
+	EnclaveGravel  int
+	EnclaveAsphalt int
+}
+
+// buildGeomorphSettlements executes Stage 8 of the standalone "geomorph" generator:
+//   - Places opposing HQs, paired neutral factories (each framed by 2-5 adjacent industrial buildings),
+//     concrete/weathered-asphalt plazas aligned to orthogonal town crossroads, and sector flags
+//   - Calibrates building degradation exactly to WreckAmount (0.0 -> 100% intact, 0.5 -> ~25% ruined,
+//     1.0 -> 100% non-factory buildings collapsed to ruins/foundations)
+//   - Enforces >= 14.5u XL vehicle clearance between every building pair and clear of roundabouts/bridges
+//   - Places terrain-adaptive secluded hidden spots (woods, rocks, deserts, playable river islands) with
+//     the 50% no-road / 30% gravel spur / 20% asphalt spur distribution and boosted powerup/artifact priority.
+func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, rn *gmRoadNetwork, p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *gmSettlements {
+	st := &gmSettlements{
+		Sectors:   make([]mapfmt.SectorSpec, len(zl.Zones)),
+		Spots:     make(map[string]vec.Vec2),
+		NextObsID: 1,
+	}
+
+	// Build quick lookup for roundabouts & crossroad axes by zone.
+	rbByZone := make(map[int]gmRoundabout)
+	for _, rb := range rn.Roundabouts {
+		rbByZone[rb.ZoneID] = rb
+		// Protect the entire roundabout carriageway from buildings!
+		st.Protected = append(st.Protected, gmBox2D{
+			Center: rb.Center,
+			HalfW:  rb.OuterR + 4.0,
+			HalfH:  rb.OuterR + 4.0,
+			Angle:  0,
+		})
+	}
+	crByZone := make(map[int]gmCrossroad)
+	for _, cr := range rn.Crossroads {
+		crByZone[cr.ZoneID] = cr
+	}
+
+	// Protect every bridge abutment and deck corridor from buildings and flags.
+	for _, br := range rn.Bridges {
+		mid := br.StartPos.Lerp(br.EndPos, 0.5)
+		span := br.StartPos.Sub(br.EndPos)
+		ang := math.Atan2(span.Y, span.X)
+		st.Protected = append(st.Protected, gmBox2D{
+			Center: mid,
+			HalfW:  span.Len()*0.5 + 16.0,
+			HalfH:  br.Width*0.5 + 10.0,
+			Angle:  ang,
+		})
+	}
+
+	mapCenter := vec.V2(float64(gt.W)*0.5, float64(gt.H)*0.5)
+	nextFacID := 1
+
+	// Helper: verifies a building/structure box sits on dry gentle ground, inside the map,
+	// clear of bridges/roundabouts/water/roads, and >= 14.5u clear of existing structures.
+	canPlaceBox := func(box gmBox2D, allowOnRoad bool, minSpacing float64) bool {
+		r := box.radius()
+		if box.Center.X < r+16 || box.Center.X > float64(gt.W)-r-16 ||
+			box.Center.Y < r+16 || box.Center.Y > float64(gt.H)-r-16 {
+			return false
+		}
+		for _, prot := range st.Protected {
+			if box.overlaps(prot, 3.0) {
+				return false
+			}
+		}
+		for _, eb := range st.BuildingBoxes {
+			if box.overlaps(eb, minSpacing) {
+				return false
+			}
+		}
+		// Sample center + 4 corners + 4 mid-edges for water, bridge, road, and cliff slope.
+		poly := box.poly()
+		pts := make([]vec.Vec2, 0, 9)
+		pts = append(pts, box.Center)
+		for i := 0; i < 4; i++ {
+			pts = append(pts, poly[i], poly[i].Lerp(poly[(i+1)%4], 0.5))
+		}
+		hMin, hMax := 1e9, -1e9
+		for _, pt := range pts {
+			sx := clampInt(int(pt.X)/2, 0, gt.SW-1)
+			sy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
+			idx := sy*gt.SW + sx
+			if rn.BridgeMask2u[idx] {
+				return false
+			}
+			surf := gt.Surfaces[idx]
+			if surf == SurfWater || surf == SurfLava {
+				return false
+			}
+			if !allowOnRoad && (rn.RoadMask2u[idx] == 1 || rn.RoadMask2u[idx] == 2 || rn.RoadMask2u[idx] == 3) {
+				return false
+			}
+			h := gt.sampleHeight1u(pt.X, pt.Y)
+			if h < gt.WaterLevel+0.55 {
+				return false
+			}
+			if h < hMin {
+				hMin = h
+			}
+			if h > hMax {
+				hMax = h
+			}
+			if gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(pt.X), int(pt.Y), 2) > cfg.MaxSlope*0.72 {
+				return false
+			}
+		}
+		// Avoid extreme drop across a single building footprint.
+		return hMax-hMin <= 2.4
+	}
+
+	// Helper: stamps a gentle level foundation pad & weathered concrete/asphalt apron under a structure.
+	paintBuildingPad := func(box gmBox2D, obsType string) {
+		targetH := math.Max(gt.WaterLevel+0.85, gt.sampleHeight1u(box.Center.X, box.Center.Y))
+		r := box.radius() + 6.0
+		x0 := clampInt(int(box.Center.X-r), 0, gt.W-1)
+		x1 := clampInt(int(box.Center.X+r), 0, gt.W-1)
+		y0 := clampInt(int(box.Center.Y-r), 0, gt.H-1)
+		y1 := clampInt(int(box.Center.Y+r), 0, gt.H-1)
+		c, s := math.Cos(-box.Angle), math.Sin(-box.Angle)
+		for y := y0; y <= y1; y++ {
+			row := y * gt.W
+			for x := x0; x <= x1; x++ {
+				dx := float64(x) - box.Center.X
+				dy := float64(y) - box.Center.Y
+				lx := math.Abs(dx*c - dy*s)
+				ly := math.Abs(dx*s + dy*c)
+				if lx > box.HalfW+5.5 || ly > box.HalfH+5.5 {
+					continue
+				}
+				cur := float64(gt.Heights[row+x])
+				if cur < gt.WaterLevel-0.15 {
+					continue
+				}
+				wx := 1.0 - vec.Smoothstep(box.HalfW+0.5, box.HalfW+5.5, lx)
+				wy := 1.0 - vec.Smoothstep(box.HalfH+0.5, box.HalfH+5.5, ly)
+				w := wx * wy
+				if w > 0.01 {
+					gt.Heights[row+x] = float32(vec.Lerp(cur, targetH, w*0.88))
+				}
+			}
+		}
+		// Paint concrete/rubble apron on 2u surfaces.
+		cx0 := clampInt(x0/2, 0, gt.SW-1)
+		cx1 := clampInt(x1/2, 0, gt.SW-1)
+		cy0 := clampInt(y0/2, 0, gt.SH-1)
+		cy1 := clampInt(y1/2, 0, gt.SH-1)
+		for cy := cy0; cy <= cy1; cy++ {
+			wy := float64(cy*2) + 1.0
+			for cx := cx0; cx <= cx1; cx++ {
+				wx := float64(cx*2) + 1.0
+				idx := cy*gt.SW + cx
+				if gt.Surfaces[idx] == SurfWater || rn.BridgeMask2u[idx] || rn.RoadMask2u[idx] == 1 {
+					continue
+				}
+				dx := wx - box.Center.X
+				dy := wy - box.Center.Y
+				lx := math.Abs(dx*c - dy*s)
+				ly := math.Abs(dx*s + dy*c)
+				if lx <= box.HalfW+2.2 && ly <= box.HalfH+2.2 {
+					if obsType == "foundation" || (obsType == "ruin" && (cx+cy)%3 == 0) {
+						gt.Surfaces[idx] = SurfRubble
+					} else {
+						gt.Surfaces[idx] = SurfConcrete
+					}
+				}
+			}
+		}
+	}
+
+	// Exact WreckAmount building degradation classifier:
+	//   WreckAmount <= 0.02 -> 100% intact "building"
+	//   WreckAmount == 0.50 -> ~24% ruined/foundation, ~76% intact "building"
+	//   WreckAmount >= 0.95 -> 100% non-factory buildings collapsed to "ruin" / "foundation"!
+	pickBuildingStage := func() string {
+		if p.WreckAmount <= 0.02 {
+			return "building"
+		}
+		if p.WreckAmount >= 0.95 {
+			if rng.Float64() < 0.36 {
+				return "foundation"
+			}
+			return "ruin"
+		}
+		// Smooth curve passing through ~0.24 at WreckAmount=0.50 and approaching 1.0 at 0.95.
+		ruinProb := 0.24 * math.Pow(p.WreckAmount/0.50, 1.45)
+		if p.WreckAmount > 0.50 {
+			t := (p.WreckAmount - 0.50) / 0.45
+			ruinProb = vec.Lerp(0.24, 1.0, t*t*(3.0-2.0*t))
+		}
+		if rng.Float64() >= ruinProb {
+			return "building"
+		}
+		foundShare := vec.Lerp(0.18, 0.38, p.WreckAmount)
+		if rng.Float64() < foundShare {
+			return "foundation"
+		}
+		return "ruin"
+	}
+
+	// --- 1. Place HQs, Factories, Town Plazas, Buildings, and Sector Flags per Zone ---
+	for zi, z := range zl.Zones {
+		hub := z.HubPos
+		axisAng := 0.0
+		if cr, ok := crByZone[zi]; ok {
+			axisAng = cr.AxisAngle
+		}
+		_, hasRoundabout := rbByZone[zi]
+		dirCenter := mapCenter.Sub(hub)
+		if dirCenter.LenSq() < 1.0 {
+			dirCenter = vec.V2(1, 0)
+		} else {
+			dirCenter = dirCenter.Norm()
+		}
+
+		// Determine how many buildings belong in this zone (natural mix: empty 0, small 1-2, town 3-8!).
+		targetBuildings := 0
+		if z.HomePlayer >= 0 {
+			// Home HQ compounds have 1-3 adjacent support buildings at CityAmount=0.5.
+			targetBuildings = int(math.Round(vec.Lerp(0.0, 3.5, p.CityAmount)))
+		} else if z.HasFactory {
+			// Factory compounds are multi-building industrial clusters (2-5 adjacent buildings around the plaza).
+			targetBuildings = clampInt(int(math.Round(vec.Lerp(1.0, 5.5, p.CityAmount))), 1, 6)
+		} else if p.CityAmount > 0.04 {
+			roll := rng.Float64()
+			emptyProb := vec.Clamp(0.46-0.42*p.CityAmount, 0.05, 0.72)
+			outpostProb := emptyProb + 0.32
+			if roll < emptyProb {
+				targetBuildings = 0 // empty wilderness/rural zone
+			} else if roll < outpostProb {
+				targetBuildings = 1 + rng.Intn(2) // 1-2 building outpost
+			} else {
+				maxB := clampInt(int(math.Round(vec.Lerp(2.0, 8.0, p.CityAmount))), 2, 8)
+				minB := minInt(3, maxB)
+				targetBuildings = minB + rng.Intn(maxB-minB+1)
+			}
+		}
+
+		// Paint concrete or weathered-asphalt plaza around factory/multi-building hubs (skipping roundabouts).
+		if !hasRoundabout && (z.HasFactory || z.HomePlayer >= 0 || targetBuildings >= 3) {
+			plazaR := 20.0
+			if z.HasFactory || targetBuildings >= 5 {
+				plazaR = 26.0
+			}
+			plazaSurf := uint8(SurfConcrete)
+			if !z.HasFactory && rng.Float64() < 0.40 {
+				plazaSurf = SurfRoad // weathered asphalt yard
+			}
+			gmPaintTownPlaza(gt, rn, hub, plazaR, axisAng, plazaSurf, p.Vegetation, rng)
+		}
+
+		// 1A. Seat HQ or Factory with a wide clear 22u rollout apron.
+		var facPos vec.Vec2
+		if z.HomePlayer >= 0 {
+			hqPos := gmFindDryPadNear(hub, dirCenter.Scale(-1), 6.0, 32.0, z.Poly, gt, rn, st, cfg, 9.0, rng)
+			hqBox := gmBox2D{Center: hqPos, HalfW: 9.0, HalfH: 9.0, Angle: axisAng}
+			apronDir := hub.Sub(hqPos)
+			if apronDir.LenSq() < 1.0 {
+				apronDir = dirCenter
+			} else {
+				apronDir = apronDir.Norm()
+			}
+			apronBox := gmBox2D{Center: hqPos.Add(apronDir.Scale(15.0)), HalfW: 11.5, HalfH: 11.5, Angle: axisAng}
+			paintBuildingPad(hqBox, "building")
+			st.BuildingBoxes = append(st.BuildingBoxes, hqBox)
+			st.Protected = append(st.Protected, hqBox, apronBox)
+			st.HQs = append(st.HQs, mapfmt.HQSpec{
+				Player:   z.HomePlayer,
+				SectorID: zi,
+				Pos:      hqPos,
+			})
+		} else if z.HasFactory {
+			minR := 10.0
+			if hasRoundabout {
+				minR = 32.0
+			}
+			facPos = gmFindDryPadNear(hub, dirCenter.Scale(-1), minR, 44.0, z.Poly, gt, rn, st, cfg, 8.5, rng)
+			facBox := gmBox2D{Center: facPos, HalfW: 8.0, HalfH: 8.0, Angle: axisAng}
+			apronDir := hub.Sub(facPos)
+			if apronDir.LenSq() < 1.0 {
+				apronDir = dirCenter
+			} else {
+				apronDir = apronDir.Norm()
+			}
+			apronBox := gmBox2D{Center: facPos.Add(apronDir.Scale(14.5)), HalfW: 11.5, HalfH: 11.5, Angle: axisAng}
+			paintBuildingPad(facBox, "building")
+			st.BuildingBoxes = append(st.BuildingBoxes, facBox)
+			st.Protected = append(st.Protected, facBox, apronBox)
+			st.Factories = append(st.Factories, mapfmt.FactorySpec{
+				ID:       nextFacID,
+				Kind:     z.FactoryKind,
+				SectorID: zi,
+				Pos:      facPos,
+			})
+			nextFacID++
+		}
+
+		// 1B. Place non-residential industrial/office buildings on an orthogonal street grid around the hub
+		// (pitch 31.5u guarantees >= 14.5u XL vehicle alleys between every adjacent structure pair!).
+		if targetBuildings > 0 {
+			type slot struct {
+				pos   vec.Vec2
+				angle float64
+				dist  float64
+			}
+			var slots []slot
+			u := vec.V2(math.Cos(axisAng), math.Sin(axisAng))
+			v := vec.V2(-math.Sin(axisAng), math.Cos(axisAng))
+			pitch := 31.5
+			baseOrigin := hub
+			if z.HasFactory {
+				baseOrigin = facPos.Lerp(hub, 0.45)
+			}
+			for gy := -2; gy <= 2; gy++ {
+				for gx := -2; gx <= 2; gx++ {
+					if gx == 0 && gy == 0 {
+						continue
+					}
+					// Offset off the central crossroad axes by half-pitch so buildings frame the streets cleanly!
+					ox := (float64(gx) + 0.5*gmSignNZ(gx)) * pitch * 0.72
+					oy := (float64(gy) + 0.5*gmSignNZ(gy)) * pitch * 0.72
+					pt := baseOrigin.Add(u.Scale(ox)).Add(v.Scale(oy))
+					if hasRoundabout && pt.Dist(hub) < 34.0 {
+						continue
+					}
+					if !gmPointInPoly(pt, z.Poly) {
+						continue
+					}
+					bAng := axisAng
+					if rng.Float64() < 0.35 {
+						bAng += math.Pi * 0.5
+					}
+					slots = append(slots, slot{
+						pos:   pt,
+						angle: bAng,
+						dist:  pt.Dist(baseOrigin) + rng.Range(-6.0, 6.0),
+					})
+				}
+			}
+			sort.Slice(slots, func(i, j int) bool { return slots[i].dist < slots[j].dist })
+
+			placed := 0
+			for _, sl := range slots {
+				if placed >= targetBuildings {
+					break
+				}
+				// Choose industrial/office archetype biased to factories around factory plazas.
+				var fp gmFootprintSpec
+				if z.HasFactory && placed < 2 {
+					indChoices := []int{1, 2, 4, 6}
+					fp = gmBuildingFootprints[indChoices[rng.Intn(len(indChoices))]]
+				} else {
+					fp = gmBuildingFootprints[rng.Intn(len(gmBuildingFootprints))]
+				}
+				hw := fp.hw * rng.Range(0.94, 1.05)
+				hh := fp.hh * rng.Range(0.94, 1.05)
+				cand := gmBox2D{
+					Center: sl.pos.Add(vec.V2(rng.Range(-1.5, 1.5), rng.Range(-1.5, 1.5))),
+					HalfW:  hw,
+					HalfH:  hh,
+					Angle:  sl.angle,
+				}
+				if !canPlaceBox(cand, false, 14.5) {
+					continue
+				}
+				obsType := pickBuildingStage()
+				bHeight := fp.bHeight
+				switch obsType {
+				case "ruin":
+					bHeight = fp.rHeight
+					st.RuinsCount++
+				case "foundation":
+					bHeight = fp.fHeight
+					st.FoundCount++
+				default:
+					st.BuildingsCount++
+				}
+				paintBuildingPad(cand, obsType)
+				st.BuildingBoxes = append(st.BuildingBoxes, cand)
+				st.Obstacles = append(st.Obstacles, mapfmt.ObstacleSpec{
+					ID:       st.NextObsID,
+					Type:     obsType,
+					Variant:  fp.variant,
+					Pos:      cand.Center,
+					Rotation: cand.Angle,
+					Scale:    math.Max(hw, hh),
+					Height:   bHeight * rng.Range(0.92, 1.08),
+					Polygon:  cand.poly(),
+				})
+				st.NextObsID++
+				placed++
+			}
+		}
+
+		// 1C. Place sector Flag for all non-HQ zones with clear capture pad.
+		hasFlag := z.HomePlayer < 0
+		flagPos := hub
+		if hasFlag {
+			minR := 8.0
+			if hasRoundabout {
+				minR = 29.0
+			}
+			flagPos = gmFindDryPadNear(hub, dirCenter, minR, 42.0, z.Poly, gt, rn, st, cfg, 6.0, rng)
+			st.Protected = append(st.Protected, gmBox2D{
+				Center: flagPos,
+				HalfW:  8.0,
+				HalfH:  8.0,
+				Angle:  0,
+			})
+			gmFlattenTerracePad(gt.Heights, gt.W, gt.H, flagPos, 6.5, 13.0, gt.WaterLevel+0.8)
+		}
+
+		income := cfg.SectorIncome
+		if z.HomePlayer >= 0 {
+			income = cfg.HomeSectorIncome
+		}
+		st.Sectors[zi] = mapfmt.SectorSpec{
+			ID:          zi,
+			Name:        z.Name,
+			HomePlayer:  z.HomePlayer,
+			HasFlag:     hasFlag,
+			FlagPos:     flagPos,
+			CenterPos:   z.HubPos,
+			HasFactory:  z.HasFactory,
+			FactoryKind: z.FactoryKind,
+			FactoryPos:  facPos,
+			Income:      income,
+		}
+	}
+
+	// --- 2. Terrain-Adaptive Secluded / Hidden Enclaves (50% no road, 30% gravel spur, 20% asphalt spur) ---
+	st.placeHiddenEnclaves(gh, zl, gt, rn, p, cfg, canPlaceBox, paintBuildingPad, pickBuildingStage, rng)
+
+	// --- 3. Metadata-Only Artifact Spots (from ResolvePowerupSplit, prioritizing hidden enclaves!) ---
+	_, targetArtifacts := ResolvePowerupSplit(p)
+	if targetArtifacts > 0 {
+		st.placeArtifactSpots(zl, gt, rn, targetArtifacts, cfg, rng)
+	}
+
+	// Always order HQs deterministically by Player [0, 1].
+	sort.Slice(st.HQs, func(i, j int) bool { return st.HQs[i].Player < st.HQs[j].Player })
+
+	return st
+}
+
+// placeHiddenEnclaves places 1-2 balanced pairs (or 1 central/island enclave on small maps) of
+// secluded 1-3 building compounds away from arterial hubs, adapting naturally to forest, rock,
+// desert, or playable river-trunk islands, with the exact 50/30/20 road-access mix!
+func (st *gmSettlements) placeHiddenEnclaves(
+	gh *geomorphHydro,
+	zl *gmZoneLayout,
+	gt *gmTerrain,
+	rn *gmRoadNetwork,
+	p GenerateParams,
+	cfg RefineConfig,
+	canPlaceBox func(gmBox2D, bool, float64) bool,
+	paintBuildingPad func(gmBox2D, string),
+	pickBuildingStage func() string,
+	rng *splitMixRNG,
+) {
+	if p.CityAmount < 0.08 && p.PowerupCount == 0 {
+		return
+	}
+	W, H := float64(gt.W), float64(gt.H)
+	wantPairs := 1
+	if gt.W*gt.H >= 1536*1536 {
+		wantPairs = 2
+	}
+
+	// Helper: roll the 50% no road / 30% gravel spur / 20% asphalt spur distribution.
+	rollAccess := func() string {
+		r := rng.Float64()
+		if r < 0.50 {
+			return "none"
+		}
+		if r < 0.80 {
+			return "gravel"
+		}
+		return "asphalt"
+	}
+
+	// Helper: stamps 1-3 abandoned structures at a secluded center and optional spur road.
+	spawnEnclave := func(center vec.Vec2, access string, onIsland bool) bool {
+		// Find owning zone.
+		zID := gmFindZoneAt(zl, center)
+		nBld := 1 + rng.Intn(3) // 1-3 buildings
+		ang := rng.Range(0, math.Pi)
+		u := vec.V2(math.Cos(ang), math.Sin(ang))
+		v := vec.V2(-math.Sin(ang), math.Cos(ang))
+		offsets := [3]vec.Vec2{
+			{X: 0, Y: 0},
+			u.Scale(25.0).Add(v.Scale(4.0)),
+			u.Scale(-12.0).Add(v.Scale(24.0)),
+		}
+		placed := 0
+		for i := 0; i < nBld; i++ {
+			choices := []int{0, 1, 4, 5, 6}
+			fp := gmBuildingFootprints[choices[rng.Intn(len(choices))]]
+			cand := gmBox2D{
+				Center: center.Add(offsets[i]),
+				HalfW:  fp.hw * 0.92,
+				HalfH:  fp.hh * 0.92,
+				Angle:  ang + float64(i%2)*math.Pi*0.5,
+			}
+			if !canPlaceBox(cand, false, 14.5) {
+				continue
+			}
+			obsType := pickBuildingStage()
+			bHeight := fp.bHeight
+			switch obsType {
+			case "ruin":
+				bHeight = fp.rHeight
+				st.RuinsCount++
+			case "foundation":
+				bHeight = fp.fHeight
+				st.FoundCount++
+			default:
+				st.BuildingsCount++
+			}
+			paintBuildingPad(cand, obsType)
+			st.BuildingBoxes = append(st.BuildingBoxes, cand)
+			st.Obstacles = append(st.Obstacles, mapfmt.ObstacleSpec{
+				ID:       st.NextObsID,
+				Type:     obsType,
+				Variant:  fp.variant,
+				Pos:      cand.Center,
+				Rotation: cand.Angle,
+				Scale:    math.Max(cand.HalfW, cand.HalfH),
+				Height:   bHeight,
+				Polygon:  cand.poly(),
+			})
+			st.NextObsID++
+			placed++
+		}
+		if placed == 0 {
+			return false
+		}
+
+		// Optional gravel (30%) or asphalt (20%) service spur connecting cleanly at a T-junction.
+		if (access == "gravel" || access == "asphalt") && !onIsland {
+			if targetPt, ok := gmNearestRoadPoint(rn, center, 260.0); ok && gmChordMostlyDry(center, targetPt, gt) {
+				surf := uint8(SurfGravelRoad)
+				halfW := 4.8
+				maskVal := uint8(2)
+				if access == "asphalt" {
+					surf = SurfRoad
+					halfW = 6.2
+					maskVal = 1
+				}
+				// Slight bend for gravel spurs, straight chord for asphalt service spurs.
+				pts := []vec.Vec2{center, targetPt}
+				if access == "gravel" {
+					mid := center.Lerp(targetPt, 0.5)
+					dir := targetPt.Sub(center).Norm()
+					perp := vec.V2(-dir.Y, dir.X)
+					mid = mid.Add(perp.Scale(rng.Range(-14.0, 14.0)))
+					pts = gmFilletPolyline([]vec.Vec2{center, mid, targetPt}, 12.0, 4)
+				}
+				pts = gmResamplePolyline(pts, 4.0)
+				rn.Roads = append(rn.Roads, gmRoadPath{
+					Tier:    int(maskVal),
+					Points:  pts,
+					HalfW:   halfW,
+					Surface: surf,
+					IsSpur:  true,
+				})
+				// Paint spur onto gt.Surfaces (dry cells only).
+				for i := 0; i+1 < len(pts); i++ {
+					a, b := pts[i], pts[i+1]
+					cx0 := clampInt(int(math.Min(a.X, b.X)-halfW-2)/2, 0, gt.SW-1)
+					cx1 := clampInt(int(math.Max(a.X, b.X)+halfW+2)/2, 0, gt.SW-1)
+					cy0 := clampInt(int(math.Min(a.Y, b.Y)-halfW-2)/2, 0, gt.SH-1)
+					cy1 := clampInt(int(math.Max(a.Y, b.Y)+halfW+2)/2, 0, gt.SH-1)
+					for cy := cy0; cy <= cy1; cy++ {
+						wy := float64(cy*2) + 1.0
+						for cx := cx0; cx <= cx1; cx++ {
+							idx := cy*gt.SW + cx
+							if gt.Surfaces[idx] == SurfWater || rn.BridgeMask2u[idx] {
+								continue
+							}
+							wx := float64(cx*2) + 1.0
+							if gt.sampleHeight1u(wx, wy) < gt.WaterLevel+0.10 {
+								continue
+							}
+							if d, _ := gmDistPointToSegT(vec.V2(wx, wy), a, b); d <= halfW {
+								if surf == SurfRoad || gt.Surfaces[idx] != SurfRoad {
+									gt.Surfaces[idx] = surf
+								}
+								if rn.RoadMask2u[idx] == 0 {
+									rn.RoadMask2u[idx] = maskVal
+								}
+							}
+						}
+					}
+				}
+			} else {
+				access = "none"
+			}
+		}
+
+		st.Enclaves = append(st.Enclaves, gmEnclave{
+			Center:     center,
+			ZoneID:     zID,
+			RoadAccess: access,
+			OnIsland:   onIsland,
+		})
+		switch access {
+		case "none":
+			st.EnclaveNone++
+		case "gravel":
+			st.EnclaveGravel++
+		case "asphalt":
+			st.EnclaveAsphalt++
+		}
+		return true
+	}
+
+	// First: if a large playable river-trunk island exists, seed a secluded outpost on it!
+	for _, isl := range gh.Islands {
+		if isl.Playable && isl.HalfLen >= 42.0 && rng.Float64() < 0.75 {
+			spawnEnclave(isl.Center, "none", true)
+			break
+		}
+	}
+
+	// Find candidate secluded pockets away from hubs & roads across opposing flank halves.
+	hq0 := zl.Zones[zl.HQ0].HubPos
+	hq1 := zl.Zones[zl.HQ1].HubPos
+	axis := hq1.Sub(hq0)
+	if axis.LenSq() < 1.0 {
+		axis = vec.V2(1, 0)
+	} else {
+		axis = axis.Norm()
+	}
+	midAxis := hq0.Lerp(hq1, 0.5)
+
+	isSecludedDry := func(pt vec.Vec2) bool {
+		if pt.X < 64 || pt.X > W-64 || pt.Y < 64 || pt.Y > H-64 {
+			return false
+		}
+		sx := clampInt(int(pt.X)/2, 0, gt.SW-1)
+		sy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
+		idx := sy*gt.SW + sx
+		if gt.Surfaces[idx] == SurfWater || gt.WaterDist[idx] < 14.0 || rn.RoadMask2u[idx] != 0 {
+			return false
+		}
+		if gt.sampleHeight1u(pt.X, pt.Y) < gt.WaterLevel+0.80 {
+			return false
+		}
+		if gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(pt.X), int(pt.Y), 5) > cfg.MaxSlope*0.60 {
+			return false
+		}
+		for _, z := range zl.Zones {
+			if pt.Dist(z.HubPos) < 88.0 {
+				return false
+			}
+		}
+		for _, enc := range st.Enclaves {
+			if pt.Dist(enc.Center) < 120.0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	for pair := 0; pair < wantPairs; pair++ {
+		access := rollAccess() // Matched pair shares identical road-access class for fairness!
+		var pA, pB vec.Vec2
+		foundA, foundB := false, false
+		for tries := 0; tries < 90 && !foundA; tries++ {
+			cand := vec.V2(rng.Range(68, W-68), rng.Range(68, H-68))
+			if cand.Sub(midAxis).Dot(axis) > -20.0 {
+				continue
+			}
+			if isSecludedDry(cand) {
+				pA = cand
+				foundA = true
+			}
+		}
+		if !foundA {
+			continue
+		}
+		// Search opposite half near the mirrored counterpart for competitive fairness.
+		mirror := vec.V2(W-pA.X, H-pA.Y)
+		for tries := 0; tries < 90 && !foundB; tries++ {
+			rad := 25.0 + float64(tries)*2.4
+			ang := rng.Range(0, 2*math.Pi)
+			cand := mirror.Add(vec.V2(math.Cos(ang)*rad, math.Sin(ang)*rad))
+			if cand.Sub(midAxis).Dot(axis) < 20.0 {
+				continue
+			}
+			if isSecludedDry(cand) {
+				pB = cand
+				foundB = true
+			}
+		}
+		if foundA && foundB {
+			spawnEnclave(pA, access, false)
+			spawnEnclave(pB, access, false)
+		}
+	}
+}
+
+// placeArtifactSpots places metadata-only Spots["artifact_N"] markers, prioritizing hidden enclaves
+// first and filling remaining quota with quiet scenic terrace/overlook spots.
+func (st *gmSettlements) placeArtifactSpots(zl *gmZoneLayout, gt *gmTerrain, rn *gmRoadNetwork, target int, cfg RefineConfig, rng *splitMixRNG) {
+	placed := 0
+	addSpot := func(pos vec.Vec2) {
+		placed++
+		st.Spots[fmt.Sprintf("artifact_%d", placed)] = pos
+		st.Protected = append(st.Protected, gmBox2D{Center: pos, HalfW: 5.0, HalfH: 5.0})
+	}
+
+	// 1. Seed artifacts inside secluded/hidden enclaves first!
+	for _, enc := range st.Enclaves {
+		if placed >= target {
+			break
+		}
+		spot := gmFindDryPadNear(enc.Center, vec.V2(1, 0), 8.0, 28.0, nil, gt, rn, st, cfg, 4.5, rng)
+		addSpot(spot)
+	}
+
+	// 2. Fill remaining quota across quiet non-HQ zones.
+	for tries := 0; tries < 120 && placed < target; tries++ {
+		zi := rng.Intn(len(zl.Zones))
+		z := zl.Zones[zi]
+		if z.HomePlayer >= 0 {
+			continue
+		}
+		pt := z.HubPos.Add(vec.V2(rng.Range(-95, 95), rng.Range(-95, 95)))
+		if !gmInsideMap(pt, gt.W, gt.H, 42.0) || !gmPointInPoly(pt, z.Poly) {
+			continue
+		}
+		if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, 5.0) {
+			continue
+		}
+		tooClose := false
+		for _, existing := range st.Spots {
+			if existing.Dist(pt) < 85.0 {
+				tooClose = true
+				break
+			}
+		}
+		if tooClose {
+			continue
+		}
+		addSpot(pt)
+	}
+}
+
+// --- Settlement Helpers ---
+
+func gmPaintTownPlaza(gt *gmTerrain, rn *gmRoadNetwork, center vec.Vec2, radius, angle float64, surf uint8, vegetation float64, rng *splitMixRNG) {
+	gmFlattenTerracePad(gt.Heights, gt.W, gt.H, center, radius*0.85, radius+12.0, gt.WaterLevel+0.9)
+	c, s := math.Cos(-angle), math.Sin(-angle)
+	cx0 := clampInt(int(center.X-radius-4)/2, 0, gt.SW-1)
+	cx1 := clampInt(int(center.X+radius+4)/2, 0, gt.SW-1)
+	cy0 := clampInt(int(center.Y-radius-4)/2, 0, gt.SH-1)
+	cy1 := clampInt(int(center.Y+radius+4)/2, 0, gt.SH-1)
+	reclaimProb := vec.Lerp(0.03, 0.24, vegetation)
+	for cy := cy0; cy <= cy1; cy++ {
+		wy := float64(cy*2) + 1.0
+		for cx := cx0; cx <= cx1; cx++ {
+			idx := cy*gt.SW + cx
+			if gt.Surfaces[idx] == SurfWater || rn.BridgeMask2u[idx] || rn.RoadMask2u[idx] == 1 {
+				continue
+			}
+			wx := float64(cx*2) + 1.0
+			if gt.sampleHeight1u(wx, wy) < gt.WaterLevel+0.30 {
+				continue
+			}
+			dx := wx - center.X
+			dy := wy - center.Y
+			lx := math.Abs(dx*c - dy*s)
+			ly := math.Abs(dx*s + dy*c)
+			if lx <= radius && ly <= radius {
+				// Natural abandoned edge weathering: grass/scree reclaims outer rim of old plazas.
+				edge := math.Max(lx, ly) / radius
+				if edge > 0.78 && hash2D(int64(cx), int64(cy), 0x77b1)&0xff < uint64(reclaimProb*255) {
+					continue
+				}
+				gt.Surfaces[idx] = surf
+			}
+		}
+	}
+}
+
+func gmFindDryPadNear(center, prefDir vec.Vec2, minR, maxR float64, poly []vec.Vec2, gt *gmTerrain, rn *gmRoadNetwork, st *gmSettlements, cfg RefineConfig, clearance float64, rng *splitMixRNG) vec.Vec2 {
+	baseAng := math.Atan2(prefDir.Y, prefDir.X)
+	for r := minR; r <= maxR; r += 4.5 {
+		for k := 0; k < 16; k++ {
+			ang := baseAng + float64(k)*(2.0*math.Pi/16.0)
+			if k%2 == 1 {
+				ang = baseAng - float64((k+1)/2)*(2.0*math.Pi/16.0)
+			}
+			pt := center.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
+			if len(poly) >= 3 && !gmPointInPoly(pt, poly) {
+				continue
+			}
+			if gmIsSpotDryAndClear(pt, gt, rn, st, cfg, clearance) {
+				return pt
+			}
+		}
+	}
+	return center
+}
+
+func gmIsSpotDryAndClear(pt vec.Vec2, gt *gmTerrain, rn *gmRoadNetwork, st *gmSettlements, cfg RefineConfig, clearance float64) bool {
+	if !gmInsideMap(pt, gt.W, gt.H, clearance+14.0) {
+		return false
+	}
+	probe := gmBox2D{Center: pt, HalfW: clearance, HalfH: clearance}
+	for _, prot := range st.Protected {
+		if probe.overlaps(prot, 2.5) {
+			return false
+		}
+	}
+	for _, b := range st.BuildingBoxes {
+		if probe.overlaps(b, 6.0) {
+			return false
+		}
+	}
+	// Check 9 points across clearance disc.
+	for dy := -1; dy <= 1; dy++ {
+		for dx := -1; dx <= 1; dx++ {
+			px := pt.X + float64(dx)*clearance*0.75
+			py := pt.Y + float64(dy)*clearance*0.75
+			sx := clampInt(int(px)/2, 0, gt.SW-1)
+			sy := clampInt(int(py)/2, 0, gt.SH-1)
+			idx := sy*gt.SW + sx
+			if gt.Surfaces[idx] == SurfWater || gt.Surfaces[idx] == SurfLava || rn.BridgeMask2u[idx] {
+				return false
+			}
+			if gt.sampleHeight1u(px, py) < gt.WaterLevel+0.48 {
+				return false
+			}
+			if gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(px), int(py), 2) > cfg.MaxSlope*0.72 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func gmNearestRoadPoint(rn *gmRoadNetwork, pt vec.Vec2, maxDist float64) (vec.Vec2, bool) {
+	bestD := maxDist
+	var bestPt vec.Vec2
+	found := false
+	for _, rp := range rn.Roads {
+		if rp.IsSpur {
+			continue
+		}
+		for i := 0; i < len(rp.Points); i += 2 {
+			if d := pt.Dist(rp.Points[i]); d < bestD {
+				bestD = d
+				bestPt = rp.Points[i]
+				found = true
+			}
+		}
+	}
+	return bestPt, found
+}
+
+func gmFindZoneAt(zl *gmZoneLayout, pt vec.Vec2) int {
+	for i, z := range zl.Zones {
+		if gmPointInPoly(pt, z.Poly) {
+			return i
+		}
+	}
+	bestI := 0
+	bestD := math.Inf(1)
+	for i, z := range zl.Zones {
+		if d := pt.DistSq(z.HubPos); d < bestD {
+			bestD = d
+			bestI = i
+		}
+	}
+	return bestI
+}
+
+func gmSignNZ(v int) float64 {
+	if v < 0 {
+		return -1
+	}
+	return 1
+}
+
+// gmPointInPoly runs an even-odd ray-cast test for any simple 2D polygon.
+func gmPointInPoly(p vec.Vec2, poly []vec.Vec2) bool {
+	n := len(poly)
+	if n < 3 {
+		return false
+	}
+	inside := false
+	j := n - 1
+	for i := 0; i < n; i++ {
+		pi, pj := poly[i], poly[j]
+		if ((pi.Y > p.Y) != (pj.Y > p.Y)) &&
+			(p.X < (pj.X-pi.X)*(p.Y-pi.Y)/(pj.Y-pi.Y+1e-12)+pi.X) {
+			inside = !inside
+		}
+		j = i
+	}
+	return inside
+}

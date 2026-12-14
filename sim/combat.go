@@ -1173,6 +1173,8 @@ func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult
 		Radius:  math.Max(1.6, radius*1.35),
 		InWater: inWater,
 	})
+	// Explosive cannon, rocket, and artillery impacts damage intact 3D bridge segments.
+	w.DamageBridgeAt(hit.Pos, math.Max(2.2, radius), p.Damage)
 
 	for _, h := range hits {
 		uid, ok := w.bodyToUnit[h.ID]

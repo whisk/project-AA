@@ -56,11 +56,11 @@ func (w *World) spawnMapObstacles() {
 
 	for _, obs := range w.ter.Meta.Obstacles {
 		switch obs.Type {
-		case "rock", "boulder", "building", "ruin", "foundation", "bush", "wall", "fence", "tank_trap", "fuel_tank", "radio_mast", "cargo_prop":
+		case "rock", "boulder", "building", "ruin", "foundation", "bush", "reeds", "wall", "fence", "tank_trap", "fuel_tank", "radio_mast", "cargo_prop":
 		default:
 			continue
 		}
-		if len(obs.Polygon) < 3 && obs.Type != "tank_trap" && obs.Type != "bush" && obs.Type != "fuel_tank" && obs.Type != "radio_mast" {
+		if len(obs.Polygon) < 3 && obs.Type != "tank_trap" && obs.Type != "bush" && obs.Type != "reeds" && obs.Type != "fuel_tank" && obs.Type != "radio_mast" {
 			continue
 		}
 		local := make([]vec.Vec2, len(obs.Polygon))
@@ -78,24 +78,37 @@ func (w *World) spawnMapObstacles() {
 			}
 		}
 
-		if obs.Type == "bush" {
-			oDef := w.gd.Obstacles.Obstacles["bush"]
+		if obs.Type == "bush" || obs.Type == "reeds" {
+			oDef := w.gd.Obstacles.Obstacles[obs.Type]
 			h := obs.Height
 			if h <= 0 {
 				h = oDef.Height
 				if h <= 0 {
-					h = 1.8
+					if obs.Type == "reeds" {
+						h = 2.2
+					} else {
+						h = 1.8
+					}
 				}
 			}
 			hp := oDef.HP
 			if hp <= 0 {
-				hp = 18
+				if obs.Type == "reeds" {
+					hp = 14
+				} else {
+					hp = 18
+				}
 			}
 			r := obs.Scale
 			if r <= 0.4 {
 				r = 1.65
 			}
 			variant := uint8(obs.ID % 4)
+			partKind := PartBush
+			if obs.Type == "reeds" {
+				variant = uint8(obs.ID % 3)
+				partKind = PartReeds
+			}
 			if obs.Variant > 0 {
 				variant = uint8(obs.Variant)
 			}
@@ -106,11 +119,11 @@ func (w *World) spawnMapObstacles() {
 				ID:           id,
 				BodyID:       0, // zero rigid collision: all vehicles S-XL drive through & crush freely!
 				Kind:         EntityObstacle,
-				TypeKey:      "bush",
+				TypeKey:      obs.Type,
 				Team:         -1,
 				Wreck:        true,
 				Static:       true,
-				PartKind:     PartBush,
+				PartKind:     partKind,
 				BreakTier:    0,
 				ShapeVariant: variant,
 				Height:       h,
@@ -509,7 +522,7 @@ func (w *World) spawnMapObstacles() {
 			Static:       true,
 			PartKind:     PartTree,
 			BreakTier:    0,
-			ShapeVariant: uint8((tr.ID + i) % 3),
+			ShapeVariant: treeSpeciesVariant(tr.Species, tr.ID+i),
 			Height:       h,
 			HP:           baseTreeHP,
 			MaxHP:        baseTreeHP,
@@ -823,7 +836,7 @@ func (w *World) stepObstacleCrushing() {
 			continue
 		}
 		if u.PartKind == PartTree || u.PartKind == PartFence || u.PartKind == PartWall ||
-			u.PartKind == PartFoundation || u.PartKind == PartBush {
+			u.PartKind == PartFoundation || u.PartKind == PartBush || u.PartKind == PartReeds {
 			crushables = append(crushables, u)
 		}
 	}
@@ -850,8 +863,8 @@ func (w *World) stepObstacleCrushing() {
 			if obs.HP <= 0 {
 				continue
 			}
-			// Only tracked L/XL crush trees/fences/walls/foundations; ALL vehicles S..XL (incl. wheeled) crush bushes!
-			if obs.PartKind != PartBush && (uDef.Wheeled || (uDef.Class != "L" && uDef.Class != "XL")) {
+			// Only tracked L/XL crush trees/fences/walls/foundations; ALL vehicles S..XL (incl. wheeled) crush bushes & reeds!
+			if obs.PartKind != PartBush && obs.PartKind != PartReeds && (uDef.Wheeled || (uDef.Class != "L" && uDef.Class != "XL")) {
 				continue
 			}
 			oDef, hasDef := w.gd.Obstacles.Obstacles[obs.TypeKey]
@@ -906,13 +919,13 @@ func (w *World) stepObstacleCrushing() {
 			damp := 0.10
 			if obs.PartKind == PartWall || obs.PartKind == PartFoundation {
 				damp = 0.20
-			} else if obs.PartKind == PartBush {
+			} else if obs.PartKind == PartBush || obs.PartKind == PartReeds {
 				damp = 0.015
 			}
 			if veh.Vel.LenSq() > 0.25 {
 				w.phys.ApplyBodyImpulse(veh.BodyID, veh.Vel.Scale(-veh.Mass*damp))
 			}
-			if obs.PartKind != PartBush {
+			if obs.PartKind != PartBush && obs.PartKind != PartReeds {
 				w.kickRecoilSuspension(veh, veh.Angle, 18.0)
 			}
 		}
@@ -922,5 +935,27 @@ func (w *World) stepObstacleCrushing() {
 		if obs := w.units[oid]; obs != nil && obs.Static {
 			w.breakApart(oid, BreakImpact)
 		}
+	}
+}
+
+func treeSpeciesVariant(species string, fallbackIdx int) uint8 {
+	switch species {
+	case "pine":
+		return 0
+	case "oak":
+		return 1
+	case "cypress":
+		return 2
+	case "willow":
+		return 3
+	case "birch":
+		return 4
+	case "snag":
+		return 5
+	default:
+		if fallbackIdx < 0 {
+			fallbackIdx = -fallbackIdx
+		}
+		return uint8(fallbackIdx % 3)
 	}
 }

@@ -1,0 +1,924 @@
+package mapgen
+
+import (
+	"fmt"
+	"math"
+	"sort"
+
+	"github.com/whisk/project-aa/vec"
+)
+
+// gmZone describes one geography-first territory sector in the standalone "geomorph" generator.
+type gmZone struct {
+	ID          int
+	Name        string
+	Poly        []vec.Vec2 // CCW convex/quasi-convex sector polygon
+	Centroid    vec.Vec2
+	HubPos      vec.Vec2 // naturally flat fluvial terrace / crossroads hub
+	HomePlayer  int      // -1 neutral, 0 Blue HQ, 1 Red HQ
+	HasFactory  bool
+	FactoryKind string // "vehicle" | "robot"
+	HasFlag     bool
+	IsIsland    bool
+}
+
+// gmRoadEdge connects two neighboring zones in the strategic road graph.
+type gmRoadEdge struct {
+	A, B    int
+	Tier    int // 1 = arterial asphalt highway, 2 = gravel_road country track
+	Cost    float64
+	InMST   bool
+}
+
+// gmZoneLayout holds the Geography-First sector partition, paired HQ/factory assignments, and road graph.
+type gmZoneLayout struct {
+	Zones      []gmZone
+	Edges      []gmRoadEdge
+	Adj        [][]int
+	HQ0, HQ1   int
+	MacroScore float64
+}
+
+// buildGeomorphZones partitions the converged 4u landscape into ZoneCount geography-aligned sectors,
+// seats hubs on naturally flat fluvial terraces, assigns opposing HQs & strictly half-/kind-balanced
+// neutral factories, and builds a planar MST + RoadAmount loop graph.
+func buildGeomorphZones(gh *geomorphHydro, p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *gmZoneLayout {
+	W, H := float64(gh.W), float64(gh.H)
+	nZones := clampInt(p.ZoneCount, 3, 25)
+
+	// 1. Build 4u playable-land weight grid (excludes deep open estuary bay water so every zone has dry land!)
+	landW := make([]float64, gh.CW*gh.CH)
+	for i := 0; i < len(landW); i++ {
+		if gh.EstuaryMask[i] > 0.52 {
+			landW[i] = 0.0
+		} else if gh.LakeOwner[i] > 0 {
+			landW[i] = 0.12
+		} else if gh.Elev[i] < gh.WaterLevel-0.25 {
+			landW[i] = 0.15
+		} else {
+			landW[i] = 1.0
+		}
+	}
+
+	// 2. Recursive H/V + river-aware BSP split producing clean staggered polygons (~80%+ H/V borders)
+	root := []vec.Vec2{
+		{X: 0, Y: 0},
+		{X: W, Y: 0},
+		{X: W, Y: H},
+		{X: 0, Y: H},
+	}
+	var prevCutsX, prevCutsY []float64
+	polys := splitGeomorphPolyBSP(root, nZones, gh, landW, &prevCutsX, &prevCutsY, rng)
+
+	// Subtle convexity-preserving interior vertex bevels (~20% of shared non-border corners) so borders stay clean
+	zones := make([]gmZone, len(polys))
+	for i, poly := range polys {
+		c := gmPolyCentroid(poly)
+		hub := findNaturalTerraceHub(poly, c, gh, cfg, rng)
+		zones[i] = gmZone{
+			ID:         i,
+			Name:       fmt.Sprintf("Sector %c", 'A'+(i%26)),
+			Poly:       poly,
+			Centroid:   c,
+			HubPos:     hub,
+			HomePlayer: -1,
+			HasFlag:    true,
+		}
+	}
+
+	// 3. Build zone adjacency graph from shared polygon boundary proximity
+	adj := make([][]int, len(zones))
+	isAdj := make([][]bool, len(zones))
+	for i := range zones {
+		isAdj[i] = make([]bool, len(zones))
+	}
+	for i := 0; i < len(zones); i++ {
+		for j := i + 1; j < len(zones); j++ {
+			if gmPolysTouch(zones[i].Poly, zones[j].Poly, 4.0) {
+				adj[i] = append(adj[i], j)
+				adj[j] = append(adj[j], i)
+				isAdj[i][j] = true
+				isAdj[j][i] = true
+			}
+		}
+	}
+	// Guarantee connected adjacency graph even if floating tolerances missed a corner
+	for i := range zones {
+		if len(adj[i]) == 0 && len(zones) > 1 {
+			bestJ := (i + 1) % len(zones)
+			bestD := math.Inf(1)
+			for j := range zones {
+				if j != i {
+					if d := zones[i].HubPos.Dist(zones[j].HubPos); d < bestD {
+						bestD = d
+						bestJ = j
+					}
+				}
+			}
+			adj[i] = append(adj[i], bestJ)
+			adj[bestJ] = append(adj[bestJ], i)
+		}
+	}
+
+	// 4. Select opposing peripheral HQ zones across balanced elevation/flank axes
+	hq0, hq1 := selectGeomorphHQs(zones, gh, rng)
+	zones[hq0].HomePlayer = 0
+	zones[hq0].HasFlag = false
+	zones[hq0].Name = "Blue HQ"
+	zones[hq1].HomePlayer = 1
+	zones[hq1].HasFlag = false
+	zones[hq1].Name = "Red HQ"
+
+	// 5. Build strategic road graph first so factories pair using TRUE road-graph shortest-path distances!
+	edges := buildGeomorphRoadGraph(zones, adj, hq0, hq1, gh, p, rng)
+
+	// 6. Compute road-graph Dijkstra distances from HQ0 & HQ1 and assign strictly distance-matched factories!
+	gDist0 := gmZoneGraphDijkstra(len(zones), edges, hq0)
+	gDist1 := gmZoneGraphDijkstra(len(zones), edges, hq1)
+	assignGeomorphFactories(zones, hq0, hq1, gDist0, gDist1, p, rng)
+	if p.RoadAmount >= 0.25 {
+		for i := range edges {
+			if edges[i].InMST && (zones[edges[i].A].HasFactory || zones[edges[i].B].HasFactory) {
+				edges[i].Tier = 1
+			}
+		}
+	}
+
+	// 7. Compute Tier-1 macro score (strongly weighting road-graph factory & flag timing parity!)
+	hqDist := zones[hq0].HubPos.Dist(zones[hq1].HubPos)
+	var fac0, fac1, flg0, flg1 []float64
+	for zi, z := range zones {
+		if zi == hq0 || zi == hq1 {
+			continue
+		}
+		d0 := gDist0[zi]
+		d1 := gDist1[zi]
+		flg0 = append(flg0, d0)
+		flg1 = append(flg1, d1)
+		if z.HasFactory {
+			fac0 = append(fac0, d0)
+			fac1 = append(fac1, d1)
+		}
+	}
+	sort.Float64s(fac0)
+	sort.Float64s(fac1)
+	facParity := 1.0
+	if len(fac0) > 0 {
+		var sd, sb, maxR float64
+		for i := range fac0 {
+			diff := math.Abs(fac0[i] - fac1[i])
+			base := 0.5*(fac0[i]+fac1[i]) + 80.0
+			sd += diff
+			sb += base
+			if r := diff / base; r > maxR {
+				maxR = r
+			}
+		}
+		facParity = vec.Clamp(1.0-(sd/sb)*2.8-math.Max(0, maxR-0.12)*1.8, 0, 1)
+	}
+	sort.Float64s(flg0)
+	sort.Float64s(flg1)
+	flgParity := 1.0
+	if len(flg0) > 0 {
+		k := minInt(4, len(flg0))
+		var sd, sb float64
+		for i := 0; i < k; i++ {
+			sd += math.Abs(flg0[i] - flg1[i])
+			sb += 0.5*(flg0[i]+flg1[i]) + 80.0
+		}
+		flgParity = vec.Clamp(1.0-(sd/sb)*2.4, 0, 1)
+	}
+
+	diag := math.Hypot(W, H)
+	hqSepScore := vec.Clamp((hqDist/diag-0.42)/0.38, 0, 1)
+	elevDiff := math.Abs(gmSampleElev4u(gh, zones[hq0].HubPos) - gmSampleElev4u(gh, zones[hq1].HubPos))
+	elevBal := 1.0 - vec.Clamp(elevDiff/12.0, 0, 1)
+	dryHubs := 0
+	for _, z := range zones {
+		if gmSampleElev4u(gh, z.HubPos) > gh.WaterLevel+0.7 {
+			dryHubs++
+		}
+	}
+	hubScore := float64(dryHubs) / float64(maxInt(1, len(zones)))
+	macroScore := 0.56*facParity + 0.16*flgParity + 0.12*hqSepScore + 0.08*elevBal + 0.08*hubScore
+
+	return &gmZoneLayout{
+		Zones:      zones,
+		Edges:      edges,
+		Adj:        adj,
+		HQ0:        hq0,
+		HQ1:        hq1,
+		MacroScore: macroScore,
+	}
+}
+
+func splitGeomorphPolyBSP(
+	poly []vec.Vec2,
+	k int,
+	gh *geomorphHydro,
+	landW []float64,
+	prevCutsX, prevCutsY *[]float64,
+	rng *splitMixRNG,
+) [][]vec.Vec2 {
+	if k <= 1 {
+		return [][]vec.Vec2{poly}
+	}
+	minX, minY, maxX, maxY := gmPolyBBox(poly)
+	bw, bh := maxX-minX, maxY-minY
+	if bw < 24 || bh < 24 {
+		return [][]vec.Vec2{poly}
+	}
+
+	k1 := k / 2
+	k2 := k - k1
+	if k >= 3 && rng.Chance(0.35) && k1 > 1 {
+		k1--
+		k2++
+	}
+	targetFrac := float64(k1) / float64(k)
+
+	// Choose split axis preferring longer dimension (with organic tie-breaking)
+	vert := bw > bh*1.08
+	if math.Abs(bw-bh) <= math.Max(bw, bh)*0.12 {
+		vert = rng.Chance(0.5)
+	}
+
+	// Find coordinate along chosen axis that divides playable land area by targetFrac,
+	// nudging onto any nearby trunk river centerline and staggering away from prior collinear cuts!
+	const bins = 24
+	binW := make([]float64, bins)
+	totalW := 0.0
+	gx0 := clampInt(int(minX/gmCellSize), 0, gh.CW-1)
+	gx1 := clampInt(int(maxX/gmCellSize), 0, gh.CW-1)
+	gy0 := clampInt(int(minY/gmCellSize), 0, gh.CH-1)
+	gy1 := clampInt(int(maxY/gmCellSize), 0, gh.CH-1)
+	for gy := gy0; gy <= gy1; gy++ {
+		wy := (float64(gy) + 0.5) * gmCellSize
+		for gx := gx0; gx <= gx1; gx++ {
+			wx := (float64(gx) + 0.5) * gmCellSize
+			if !pointInConvexPoly(vec.V2(wx, wy), poly) {
+				continue
+			}
+			w := landW[gy*gh.CW+gx]
+			var u float64
+			if vert {
+				u = (wx - minX) / math.Max(1, bw)
+			} else {
+				u = (wy - minY) / math.Max(1, bh)
+			}
+			bi := clampInt(int(u*float64(bins)), 0, bins-1)
+			binW[bi] += w
+			totalW += w
+		}
+	}
+
+	splitFrac := targetFrac
+	if totalW > 1.0 {
+		want := totalW * targetFrac
+		acc := 0.0
+		for bi := 0; bi < bins; bi++ {
+			if acc+binW[bi] >= want {
+				rem := want - acc
+				inBin := 0.5
+				if binW[bi] > 1e-6 {
+					inBin = vec.Clamp(rem/binW[bi], 0, 1)
+				}
+				splitFrac = (float64(bi) + inBin) / float64(bins)
+				break
+			}
+			acc += binW[bi]
+		}
+	}
+	splitFrac = vec.Clamp(splitFrac, 0.26, 0.74)
+
+	var coord float64
+	if vert {
+		coord = minX + bw*splitFrac
+		// Stagger away from prior X cuts to avoid ugly 4-way '+' checkerboard crosses!
+		for _, pc := range *prevCutsX {
+			if math.Abs(coord-pc) < 28.0 {
+				if coord >= pc {
+					coord = math.Min(maxX-bw*0.24, pc+32.0)
+				} else {
+					coord = math.Max(minX+bw*0.24, pc-32.0)
+				}
+			}
+		}
+		// Gently snap onto a nearby trunk river if one runs vertically near coord!
+		coord = snapCutToTrunkRiver(coord, true, minY, maxY, gh, bw*0.14)
+		*prevCutsX = append(*prevCutsX, coord)
+	} else {
+		coord = minY + bh*splitFrac
+		for _, pc := range *prevCutsY {
+			if math.Abs(coord-pc) < 28.0 {
+				if coord >= pc {
+					coord = math.Min(maxY-bh*0.24, pc+32.0)
+				} else {
+					coord = math.Max(minY+bh*0.24, pc-32.0)
+				}
+			}
+		}
+		coord = snapCutToTrunkRiver(coord, false, minX, maxX, gh, bh*0.14)
+		*prevCutsY = append(*prevCutsY, coord)
+	}
+
+	// Keep ~82% strictly crisp H/V; occasionally apply a gentle subtle diagonal angle (~8-15 deg) for variety
+	var pA, pB vec.Vec2
+	tilt := 0.0
+	if rng.Chance(0.18) {
+		tilt = rng.Range(-0.14, 0.14)
+	}
+	if vert {
+		pA = vec.V2(coord-bh*0.5*tilt, minY-10)
+		pB = vec.V2(coord+bh*0.5*tilt, maxY+10)
+	} else {
+		pA = vec.V2(minX-10, coord-bw*0.5*tilt)
+		pB = vec.V2(maxX+10, coord+bw*0.5*tilt)
+	}
+
+	left := clipConvexPolyHalfPlane(poly, pA, pB, true)
+	right := clipConvexPolyHalfPlane(poly, pA, pB, false)
+	if len(left) < 3 || len(right) < 3 {
+		// Safe axis-aligned fallback
+		if vert {
+			pA, pB = vec.V2(coord, minY-10), vec.V2(coord, maxY+10)
+		} else {
+			pA, pB = vec.V2(minX-10, coord), vec.V2(maxX+10, coord)
+		}
+		left = clipConvexPolyHalfPlane(poly, pA, pB, true)
+		right = clipConvexPolyHalfPlane(poly, pA, pB, false)
+		if len(left) < 3 || len(right) < 3 {
+			return [][]vec.Vec2{poly}
+		}
+	}
+
+	out := splitGeomorphPolyBSP(left, k1, gh, landW, prevCutsX, prevCutsY, rng)
+	out = append(out, splitGeomorphPolyBSP(right, k2, gh, landW, prevCutsX, prevCutsY, rng)...)
+	return out
+}
+
+func snapCutToTrunkRiver(coord float64, vert bool, spanMin, spanMax float64, gh *geomorphHydro, maxShift float64) float64 {
+	if len(gh.Rivers) == 0 || maxShift < 8.0 {
+		return coord
+	}
+	var sum float64
+	var cnt int
+	for _, rp := range gh.Rivers[0].Points {
+		if vert {
+			if rp.Y >= spanMin && rp.Y <= spanMax && math.Abs(rp.X-coord) <= maxShift {
+				sum += rp.X
+				cnt++
+			}
+		} else {
+			if rp.X >= spanMin && rp.X <= spanMax && math.Abs(rp.Y-coord) <= maxShift {
+				sum += rp.Y
+				cnt++
+			}
+		}
+	}
+	if cnt >= 4 {
+		return sum / float64(cnt)
+	}
+	return coord
+}
+
+// findNaturalTerraceHub picks the best naturally flat, dry fluvial terrace or gentle bench inside poly.
+func findNaturalTerraceHub(poly []vec.Vec2, centroid vec.Vec2, gh *geomorphHydro, cfg RefineConfig, rng *splitMixRNG) vec.Vec2 {
+	minX, minY, maxX, maxY := gmPolyBBox(poly)
+	margin := 38.0
+	gx0 := clampInt(int(math.Max(margin, minX+18.0)/gmCellSize), 3, gh.CW-4)
+	gx1 := clampInt(int(math.Min(float64(gh.W)-margin, maxX-18.0)/gmCellSize), 3, gh.CW-4)
+	gy0 := clampInt(int(math.Max(margin, minY+18.0)/gmCellSize), 3, gh.CH-4)
+	gy1 := clampInt(int(math.Min(float64(gh.H)-margin, maxY-18.0)/gmCellSize), 3, gh.CH-4)
+
+	bestPos := centroid
+	bestScore := -1e9
+	diag := math.Max(40.0, math.Hypot(maxX-minX, maxY-minY))
+	gentle := cfg.GentleMaxSlope
+	if gentle <= 0 {
+		gentle = 0.30
+	}
+
+	step := 2
+	if (gx1-gx0)*(gy1-gy0) > 2500 {
+		step = 3
+	}
+	for gy := gy0; gy <= gy1; gy += step {
+		wy := (float64(gy) + 0.5) * gmCellSize
+		for gx := gx0; gx <= gx1; gx += step {
+			wx := (float64(gx) + 0.5) * gmCellSize
+			pt := vec.V2(wx, wy)
+			if !pointInConvexPoly(pt, poly) {
+				continue
+			}
+			idx := gy*gh.CW + gx
+			if gh.EstuaryMask[idx] > 0.08 || gh.LakeOwner[idx] > 0 || gh.Elev[idx] < gh.WaterLevel+0.85 {
+				continue
+			}
+			// Must keep clear of river centerlines and lakeshores
+			riverClear := true
+			for _, rv := range gh.Rivers {
+				for k := 0; k < len(rv.Points); k += 2 {
+					if pt.DistSq(rv.Points[k]) < (rv.HalfWidths[k]+28.0)*(rv.HalfWidths[k]+28.0) {
+						riverClear = false
+						break
+					}
+				}
+				if !riverClear {
+					break
+				}
+			}
+			if !riverClear {
+				continue
+			}
+			for _, lk := range gh.Lakes {
+				if pt.Dist(lk.Center) < lk.Radius+22.0 {
+					riverClear = false
+					break
+				}
+			}
+			if !riverClear {
+				continue
+			}
+
+			// Local 4u slope estimate
+			sl := gmSlope4u(gh, gx, gy)
+			if sl > gentle*1.15 {
+				continue
+			}
+			centDist := pt.Dist(centroid) / diag
+			// Strongly prefer naturally flat terraces (low slope, moderate elevation, near centroid)
+			score := (1.0 - sl/math.Max(0.1, gentle)) * 3.0
+			score -= centDist * 2.2
+			score -= gh.Uplift[idx] * 1.4
+			// Slight bonus for sitting near a gentle fluvial valley terrace (sediment > 0.1)
+			score += math.Min(0.6, gh.Sediment[idx]*0.5)
+			score += rng.Range(-0.12, 0.12)
+			if score > bestScore {
+				bestScore = score
+				bestPos = pt
+			}
+		}
+	}
+	bestPos.X = vec.Clamp(bestPos.X, 46, float64(gh.W-46))
+	bestPos.Y = vec.Clamp(bestPos.Y, 46, float64(gh.H-46))
+	return bestPos
+}
+
+func selectGeomorphHQs(zones []gmZone, gh *geomorphHydro, rng *splitMixRNG) (int, int) {
+	if len(zones) < 2 {
+		return 0, 0
+	}
+	W, H := float64(gh.W), float64(gh.H)
+	diag := math.Hypot(W, H)
+	cx, cy := W*0.5, H*0.5
+	tiltPerp := vec.V2(-gh.TiltDir.Y, gh.TiltDir.X)
+
+	bestA, bestB := 0, len(zones)-1
+	bestScore := -1e9
+	for i := 0; i < len(zones); i++ {
+		hi := gmSampleElev4u(gh, zones[i].HubPos)
+		if hi < gh.WaterLevel+0.8 {
+			continue
+		}
+		for j := i + 1; j < len(zones); j++ {
+			hj := gmSampleElev4u(gh, zones[j].HubPos)
+			if hj < gh.WaterLevel+0.8 {
+				continue
+			}
+			d := zones[i].HubPos.Dist(zones[j].HubPos)
+			if d < diag*0.40 {
+				continue
+			}
+			// Favor opposing peripheral zones, balanced elevation, and (on estuary maps) cross-flank parity!
+			mid := zones[i].HubPos.Lerp(zones[j].HubPos, 0.5)
+			midOff := mid.Dist(vec.V2(cx, cy)) / (diag * 0.5)
+			elevPen := math.Abs(hi-hj) * 0.12
+			axis := zones[j].HubPos.Sub(zones[i].HubPos).Norm()
+			crossBonus := math.Abs(axis.Dot(tiltPerp)) * 0.45
+			if gh.WaterStyle == "estuary" {
+				crossBonus *= 2.2 // opposing terrestrial flanks across the estuary watershed!
+			}
+			// Reward HQ pairs whose surrounding neutral zones offer symmetric distance-matched expansion pairs!
+			var bDists, rDists []float64
+			for k := 0; k < len(zones); k++ {
+				if k == i || k == j {
+					continue
+				}
+				dk0 := zones[k].HubPos.Dist(zones[i].HubPos)
+				dk1 := zones[k].HubPos.Dist(zones[j].HubPos)
+				if dk0 < dk1*0.94 {
+					bDists = append(bDists, dk0)
+				} else if dk1 < dk0*0.94 {
+					rDists = append(rDists, dk1)
+				}
+			}
+			sort.Float64s(bDists)
+			sort.Float64s(rDists)
+			pairSym := 0.0
+			m := minInt(3, minInt(len(bDists), len(rDists)))
+			if m > 0 {
+				var sd, sb float64
+				for t := 0; t < m; t++ {
+					sd += math.Abs(bDists[t] - rDists[t])
+					sb += 0.5*(bDists[t]+rDists[t]) + 80.0
+				}
+				pairSym = vec.Clamp(1.0-(sd/sb)*2.8, 0, 1)
+			}
+			sc := (d/diag)*2.8 - midOff*1.0 - elevPen + crossBonus + pairSym*1.6 + rng.Range(-0.06, 0.06)
+			if sc > bestScore {
+				bestScore = sc
+				bestA, bestB = i, j
+			}
+		}
+	}
+	// Deterministic orientation: Blue (HQ0) prefers West/North-West side
+	if zones[bestA].HubPos.X+zones[bestA].HubPos.Y*0.35 > zones[bestB].HubPos.X+zones[bestB].HubPos.Y*0.35 {
+		bestA, bestB = bestB, bestA
+	}
+	return bestA, bestB
+}
+
+func gmZoneGraphDijkstra(n int, edges []gmRoadEdge, start int) []float64 {
+	dist := make([]float64, n)
+	used := make([]bool, n)
+	for i := range dist {
+		dist[i] = 1e9
+	}
+	if start < 0 || start >= n {
+		return dist
+	}
+	dist[start] = 0
+	adj := make([][]gmRoadEdge, n)
+	for _, e := range edges {
+		adj[e.A] = append(adj[e.A], e)
+		adj[e.B] = append(adj[e.B], gmRoadEdge{A: e.B, B: e.A, Cost: e.Cost, Tier: e.Tier, InMST: e.InMST})
+	}
+	for step := 0; step < n; step++ {
+		u := -1
+		best := 1e9
+		for i := 0; i < n; i++ {
+			if !used[i] && dist[i] < best {
+				best = dist[i]
+				u = i
+			}
+		}
+		if u < 0 {
+			break
+		}
+		used[u] = true
+		for _, e := range adj[u] {
+			w := e.Cost
+			if e.Tier == 1 {
+				w *= 0.85
+			}
+			if nd := dist[u] + w; nd < dist[e.B] {
+				dist[e.B] = nd
+			}
+		}
+	}
+	return dist
+}
+
+func assignGeomorphFactories(zones []gmZone, hq0, hq1 int, gDist0, gDist1 []float64, p GenerateParams, rng *splitMixRNG) {
+	neutral := make([]int, 0, len(zones))
+	for i := range zones {
+		if i != hq0 && i != hq1 {
+			neutral = append(neutral, i)
+		}
+	}
+	if len(neutral) == 0 {
+		return
+	}
+	target := p.FactoryCount
+	if target <= 0 {
+		// Calibrated neutral factory count from ZoneCount & EconomyRichness (2 at low, 4 at mid, 6+ at high on medium!)
+		frac := vec.Lerp(0.18, 0.72, p.EconomyRichness)
+		target = int(math.Round(float64(len(neutral)) * frac))
+		target = clampInt(target, 2, minInt(len(neutral), 10))
+		if target > 2 && target%2 == 1 {
+			if p.EconomyRichness >= 0.55 && target+1 <= len(neutral) {
+				target++
+			} else {
+				target--
+			}
+		}
+	}
+	target = clampInt(target, 1, len(neutral))
+
+	var blueSide, redSide, midSide []int
+	for _, zi := range neutral {
+		d0 := gDist0[zi]
+		d1 := gDist1[zi]
+		rel := (d0 - d1) / math.Max(1.0, d0+d1)
+		switch {
+		case rel < -0.06:
+			blueSide = append(blueSide, zi)
+		case rel > 0.06:
+			redSide = append(redSide, zi)
+		default:
+			midSide = append(midSide, zi)
+		}
+	}
+	// Sort each flank by road-graph distance from its own HQ
+	sort.Slice(blueSide, func(i, j int) bool {
+		return gDist0[blueSide[i]] < gDist0[blueSide[j]]
+	})
+	sort.Slice(redSide, func(i, j int) bool {
+		return gDist1[redSide[i]] < gDist1[redSide[j]]
+	})
+
+	pairs := minInt(target/2, minInt(len(blueSide), len(redSide)))
+	placed := 0
+	usedB := make([]bool, len(blueSide))
+	usedR := make([]bool, len(redSide))
+	// Match (blue, red) factory pairs explicitly to minimize BOTH own-HQ & cross-map road-graph distance delta!
+	for k := 0; k < pairs; k++ {
+		bestBI, bestRI := -1, -1
+		bestCost := math.Inf(1)
+		for biIdx, bz := range blueSide {
+			if usedB[biIdx] {
+				continue
+			}
+			dbOwn, dbOpp := gDist0[bz], gDist1[bz]
+			for riIdx, rz := range redSide {
+				if usedR[riIdx] {
+					continue
+				}
+				drOwn, drOpp := gDist1[rz], gDist0[rz]
+				diffOwn := math.Abs(dbOwn - drOwn)
+				diffOpp := math.Abs(dbOpp - drOpp)
+				cost := diffOwn*3.5 + diffOpp*2.2 + 0.12*(dbOwn+drOwn)
+				if cost < bestCost {
+					bestCost = cost
+					bestBI = biIdx
+					bestRI = riIdx
+				}
+			}
+		}
+		if bestBI < 0 || bestRI < 0 {
+			break
+		}
+		usedB[bestBI] = true
+		usedR[bestRI] = true
+		kind := "vehicle"
+		if k%2 == 1 {
+			kind = "robot"
+		} else if k == 0 && pairs == 1 && rng.Chance(0.35) {
+			kind = "robot"
+		}
+		bi := blueSide[bestBI]
+		ri := redSide[bestRI]
+		zones[bi].HasFactory = true
+		zones[bi].FactoryKind = kind
+		zones[ri].HasFactory = true
+		zones[ri].FactoryKind = kind
+		placed += 2
+	}
+	// If odd target or unpaired slots remain, place them strictly in contested central zones!
+	for k := 0; k < len(midSide) && placed < target; k++ {
+		mi := midSide[k]
+		kind := "vehicle"
+		if placed%2 == 1 {
+			kind = "robot"
+		}
+		zones[mi].HasFactory = true
+		zones[mi].FactoryKind = kind
+		placed++
+	}
+}
+
+func buildGeomorphRoadGraph(zones []gmZone, adj [][]int, hq0, hq1 int, gh *geomorphHydro, p GenerateParams, rng *splitMixRNG) []gmRoadEdge {
+	n := len(zones)
+	if n < 2 {
+		return nil
+	}
+	var all []gmRoadEdge
+	for i := 0; i < n; i++ {
+		for _, j := range adj[i] {
+			if j <= i {
+				continue
+			}
+			a, b := zones[i].HubPos, zones[j].HubPos
+			dist := a.Dist(b)
+			// Penalize edges that cross mountains or wide rivers so MST follows valleys & natural passes
+			cost := dist
+			samples := 8
+			for s := 1; s < samples; s++ {
+				pt := a.Lerp(b, float64(s)/float64(samples))
+				gx := clampInt(int(pt.X/gmCellSize), 0, gh.CW-1)
+				gy := clampInt(int(pt.Y/gmCellSize), 0, gh.CH-1)
+				idx := gy*gh.CW + gx
+				if gh.EstuaryMask[idx] > 0.26 || gh.LakeOwner[idx] > 0 {
+					cost += dist * 1.45
+				}
+				if gh.ChannelMask[idx] > 0 {
+					cost += 85.0
+				}
+				if gh.Uplift[idx] > 0.45 {
+					cost += 45.0 * gh.Uplift[idx]
+				}
+			}
+			all = append(all, gmRoadEdge{A: i, B: j, Cost: cost})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Cost < all[j].Cost })
+
+	// Kruskal MST guarantees every zone is reachable by road
+	parent := make([]int, n)
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		if parent[x] != x {
+			parent[x] = find(parent[x])
+		}
+		return parent[x]
+	}
+
+	var chosen []gmRoadEdge
+	var extras []gmRoadEdge
+	for _, e := range all {
+		ra, rb := find(e.A), find(e.B)
+		if ra != rb {
+			parent[ra] = rb
+			e.InMST = true
+			chosen = append(chosen, e)
+		} else {
+			extras = append(extras, e)
+		}
+	}
+
+	// Add RoadAmount loop edges (creating rich strategic flanking corridors & balanced dual river crossings!)
+	maxExtra := int(math.Round(float64(len(extras)) * vec.Lerp(0.18, 0.78, p.RoadAmount)))
+	if maxExtra < 2 && len(extras) >= 2 && p.RoadAmount >= 0.20 {
+		maxExtra = 2
+	}
+	addedExtra := 0
+	for i := 0; i < len(extras) && addedExtra < maxExtra; i++ {
+		// Reject edges that cross an already chosen edge cleanly
+		e := extras[i]
+		crosses := false
+		for _, prev := range chosen {
+			if prev.A == e.A || prev.A == e.B || prev.B == e.A || prev.B == e.B {
+				continue
+			}
+			if segmentsProperlyIntersect(zones[e.A].HubPos, zones[e.B].HubPos, zones[prev.A].HubPos, zones[prev.B].HubPos) {
+				crosses = true
+				break
+			}
+		}
+		if !crosses {
+			chosen = append(chosen, e)
+			addedExtra++
+		}
+	}
+
+	// Classify Tier 1 (paved arterial asphalt highway) vs Tier 2 (gravel_road country track)
+	// HQ & Factory links and main MST trunk strongly prefer Tier 1; outer/extra flanks scale with RoadAmount.
+	pavedProb := vec.Lerp(0.18, 0.92, p.RoadAmount)
+	for i := range chosen {
+		e := &chosen[i]
+		impA := e.A == hq0 || e.A == hq1 || zones[e.A].HasFactory
+		impB := e.B == hq0 || e.B == hq1 || zones[e.B].HasFactory
+		if p.RoadAmount <= 0.08 {
+			e.Tier = 2
+		} else if e.InMST && (impA || impB) && p.RoadAmount >= 0.25 {
+			e.Tier = 1
+		} else if rng.Chance(pavedProb) {
+			e.Tier = 1
+		} else {
+			e.Tier = 2
+		}
+	}
+	return chosen
+}
+
+// --- Geometry & 4u terrain helpers local to geomorph_zones ---
+
+func gmSampleElev4u(gh *geomorphHydro, p vec.Vec2) float64 {
+	gx := clampInt(int(p.X/gmCellSize), 0, gh.CW-1)
+	gy := clampInt(int(p.Y/gmCellSize), 0, gh.CH-1)
+	return gh.Elev[gy*gh.CW+gx]
+}
+
+func gmSlope4u(gh *geomorphHydro, gx, gy int) float64 {
+	x0, x1 := maxInt(0, gx-1), minInt(gh.CW-1, gx+1)
+	y0, y1 := maxInt(0, gy-1), minInt(gh.CH-1, gy+1)
+	dx := float64(maxInt(1, x1-x0)) * gmCellSize
+	dy := float64(maxInt(1, y1-y0)) * gmCellSize
+	gxV := (gh.Elev[gy*gh.CW+x1] - gh.Elev[gy*gh.CW+x0]) / dx
+	gyV := (gh.Elev[y1*gh.CW+gx] - gh.Elev[y0*gh.CW+gx]) / dy
+	return math.Hypot(gxV, gyV)
+}
+
+func gmPolyBBox(poly []vec.Vec2) (minX, minY, maxX, maxY float64) {
+	if len(poly) == 0 {
+		return 0, 0, 0, 0
+	}
+	minX, maxX = poly[0].X, poly[0].X
+	minY, maxY = poly[0].Y, poly[0].Y
+	for _, p := range poly[1:] {
+		if p.X < minX {
+			minX = p.X
+		}
+		if p.X > maxX {
+			maxX = p.X
+		}
+		if p.Y < minY {
+			minY = p.Y
+		}
+		if p.Y > maxY {
+			maxY = p.Y
+		}
+	}
+	return minX, minY, maxX, maxY
+}
+
+func gmPolyCentroid(poly []vec.Vec2) vec.Vec2 {
+	if len(poly) == 0 {
+		return vec.Vec2{}
+	}
+	var sx, sy float64
+	for _, p := range poly {
+		sx += p.X
+		sy += p.Y
+	}
+	inv := 1.0 / float64(len(poly))
+	return vec.V2(sx*inv, sy*inv)
+}
+
+func gmPolysTouch(a, b []vec.Vec2, tol float64) bool {
+	ax0, ay0, ax1, ay1 := gmPolyBBox(a)
+	bx0, by0, bx1, by1 := gmPolyBBox(b)
+	if ax1+tol < bx0 || bx1+tol < ax0 || ay1+tol < by0 || by1+tol < ay0 {
+		return false
+	}
+	tolSq := tol * tol
+	shared := 0
+	for i := 0; i < len(a); i++ {
+		p0, p1 := a[i], a[(i+1)%len(a)]
+		mid := p0.Lerp(p1, 0.5)
+		for j := 0; j < len(b); j++ {
+			q0, q1 := b[j], b[(j+1)%len(b)]
+			if gmPointSegDistSq(mid, q0, q1) <= tolSq {
+				shared++
+				if shared >= 1 && p0.Dist(p1) > 8.0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func gmPointSegDistSq(p, a, b vec.Vec2) float64 {
+	ab := b.Sub(a)
+	l2 := ab.LenSq()
+	if l2 < 1e-8 {
+		return p.DistSq(a)
+	}
+	t := vec.Clamp(p.Sub(a).Dot(ab)/l2, 0, 1)
+	return p.DistSq(a.Add(ab.Scale(t)))
+}
+
+func clipConvexPolyHalfPlane(poly []vec.Vec2, a, b vec.Vec2, keepLeft bool) []vec.Vec2 {
+	if len(poly) == 0 {
+		return nil
+	}
+	ab := b.Sub(a)
+	side := func(p vec.Vec2) float64 {
+		c := ab.X*(p.Y-a.Y) - ab.Y*(p.X-a.X)
+		if keepLeft {
+			return c
+		}
+		return -c
+	}
+	var out []vec.Vec2
+	n := len(poly)
+	for i := 0; i < n; i++ {
+		cur := poly[i]
+		nxt := poly[(i+1)%n]
+		sc, sn := side(cur), side(nxt)
+		if sc >= -1e-6 {
+			out = append(out, cur)
+		}
+		if (sc > 1e-6 && sn < -1e-6) || (sc < -1e-6 && sn > 1e-6) {
+			t := sc / (sc - sn)
+			out = append(out, cur.Lerp(nxt, t))
+		}
+	}
+	return out
+}
+
+func segmentsProperlyIntersect(a, b, c, d vec.Vec2) bool {
+	cross := func(p, q, r vec.Vec2) float64 {
+		return (q.X-p.X)*(r.Y-p.Y) - (q.Y-p.Y)*(r.X-p.X)
+	}
+	d1 := cross(c, d, a)
+	d2 := cross(c, d, b)
+	d3 := cross(a, b, c)
+	d4 := cross(a, b, d)
+	return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+}

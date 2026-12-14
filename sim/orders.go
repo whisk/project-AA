@@ -50,7 +50,7 @@ func (w *World) collectStaticObstacleFootprints() []terrain.ObstacleFootprint {
 	var out []terrain.ObstacleFootprint
 	for _, id := range w.order {
 		u := w.units[id]
-		if !u.Static || (!u.Kind.IsObstacle() && u.Kind != EntityStructure) || u.PartKind == PartBush {
+		if !u.Static || (!u.Kind.IsObstacle() && u.Kind != EntityStructure) || u.PartKind == PartBush || u.PartKind == PartReeds {
 			continue
 		}
 		mask := terrain.AllClassMask
@@ -78,12 +78,14 @@ func (w *World) collectLiveOccluders() ([]terrain.SolidOccluderSpec, []terrain.C
 			continue
 		}
 		if u.PartKind == PartTree {
-			canopies = append(canopies, terrain.CanopyOccluderSpec{
-				Pos:          u.Pos,
-				CanopyRadius: math.Max(2.2, u.Radius*3.2),
-				CanopyHeight: math.Max(6.0, u.Height),
-			})
-		} else if u.PartKind == PartBush {
+			if u.ShapeVariant != 5 { // Dead snag has no leafy canopy stealth
+				canopies = append(canopies, terrain.CanopyOccluderSpec{
+					Pos:          u.Pos,
+					CanopyRadius: math.Max(2.2, u.Radius*3.2),
+					CanopyHeight: math.Max(6.0, u.Height),
+				})
+			}
+		} else if u.PartKind == PartBush || u.PartKind == PartReeds {
 			canopies = append(canopies, terrain.CanopyOccluderSpec{
 				Pos:          u.Pos,
 				CanopyRadius: math.Max(1.9, u.Radius*1.35),

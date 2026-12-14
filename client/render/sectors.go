@@ -220,8 +220,27 @@ func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 
 		var evenMB, oddMB MeshBuilder
 		sampleVert := func(p vec.Vec2) vec.Vec3 {
-			y := math.Max(ter.HeightAt(p.X, p.Y), ter.WaterLevel) + liftY
+			// Sample RawHeightAt so river-centerline borders pass cleanly at water level underneath 3D bridge decks.
+			y := math.Max(ter.RawHeightAt(p.X, p.Y), ter.WaterLevel) + liftY
 			return vec.V3(p.X, y, p.Y)
+		}
+		isOpenEstuaryBay := func(p vec.Vec2) bool {
+			if ter.RawHeightAt(p.X, p.Y) >= ter.WaterLevel-1.25 {
+				return false
+			}
+			const r = 34.0
+			probes := [4]vec.Vec2{
+				{X: p.X + r, Y: p.Y},
+				{X: p.X - r, Y: p.Y},
+				{X: p.X, Y: p.Y + r},
+				{X: p.X, Y: p.Y - r},
+			}
+			for _, q := range probes {
+				if ter.RawHeightAt(q.X, q.Y) >= ter.WaterLevel-0.65 {
+					return false
+				}
+			}
+			return true
 		}
 
 		// Compute true mitered perpendicular offset vectors along the polyline so 90-degree corners
@@ -273,6 +292,10 @@ func buildSectorBorderStrips(ter *terrain.Terrain) []sectorBorderStrip {
 			na, nb := norms[i], norms[i+1]
 			segLen := a.Dist(b)
 			if segLen < 1e-4 {
+				continue
+			}
+			if isOpenEstuaryBay(a.Lerp(b, 0.5)) {
+				cumDist += segLen
 				continue
 			}
 

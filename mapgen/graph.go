@@ -62,8 +62,9 @@ func planZoneGraph(zp *zonePartition, p GenerateParams, rng *splitMixRNG) graphM
 	assignBalancedFactories(zp, hq0, hq1, dist0, dist1, p, rng)
 
 	// 7. Assign balanced claimable vehicle zones and extensible artifact POI zones.
-	vehZones := assignBalancedPOIZones(zp, hq0, hq1, dist0, dist1, resolveCapturableVehicles(p), false, rng)
-	artZones := assignBalancedPOIZones(zp, hq0, hq1, dist0, dist1, resolveArtifactCount(p), true, rng)
+	vehCnt, artCnt := ResolvePowerupSplit(p)
+	vehZones := assignBalancedPOIZones(zp, hq0, hq1, dist0, dist1, vehCnt, false, rng)
+	artZones := assignBalancedPOIZones(zp, hq0, hq1, dist0, dist1, artCnt, true, rng)
 
 	// 8. Name zones tidily.
 	neutralIdx := 1
@@ -524,31 +525,6 @@ func resolveFactoryCount(p GenerateParams, neutralZones int) int {
 		cnt = 2
 	}
 	return clampInt(cnt, 1, neutralZones)
-}
-
-func resolveCapturableVehicles(p GenerateParams) int {
-	if p.CapturableVehicles >= 0 {
-		return p.CapturableVehicles
-	}
-	areaFactor := float64(p.Width*p.Height) / (1024.0 * 1024.0)
-	base := (2.0 + 3.0*math.Sqrt(areaFactor)) * vec.Lerp(0.35, 1.65, p.EconomyRichness)
-	cnt := int(math.Round(base))
-	// Prefer even counts so both sides can contest symmetric vehicle counts, unless very low.
-	if cnt > 1 && cnt%2 == 1 {
-		cnt++
-	}
-	return clampInt(cnt, 0, 16)
-}
-
-func resolveArtifactCount(p GenerateParams) int {
-	if p.ArtifactCount >= 0 {
-		return p.ArtifactCount
-	}
-	if p.EconomyRichness < 0.15 {
-		return 0
-	}
-	base := (1.0 + float64(p.ZoneCount)*0.16) * vec.Lerp(0.4, 1.5, p.EconomyRichness)
-	return clampInt(int(math.Round(base)), 1, 10)
 }
 
 // segmentCrossesRiver returns true if the straight chord a->b crosses any macro river centerline.

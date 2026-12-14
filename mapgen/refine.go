@@ -23,11 +23,13 @@ const (
 	SurfRubble   uint8 = 6
 	SurfWater    uint8 = 7
 	SurfLava     uint8 = 8
-	SurfDirtRoad uint8 = 9
+	SurfGravelRoad uint8 = 9
 	SurfMarsh    uint8 = 10
 	SurfConcrete uint8 = 11
-	SurfScorched uint8 = 12
-	SurfSwamp    uint8 = 13
+	SurfScorched    uint8 = 12
+	SurfSwamp       uint8 = 13
+	SurfScree       uint8 = 14
+	SurfForestFloor uint8 = 15
 )
 
 // RefineConfig configures the sketch-to-map refiner.
@@ -474,7 +476,7 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 				continue
 			}
 			if dirtRoadSurfMask[sIdx] && slope <= cfg.MaxSlope {
-				surfaces[sIdx] = SurfDirtRoad
+				surfaces[sIdx] = SurfGravelRoad
 				continue
 			}
 			if slope > cfg.GentleMaxSlope*1.35 {
@@ -1333,7 +1335,7 @@ func paintRoundedRectSurface(surfaces []uint8, heights []float32, w, h, sw, sh i
 			if sf == SurfWater || sf == SurfLava || sf == SurfRock {
 				continue
 			}
-			if preserveRoads && (sf == SurfRoad || sf == SurfDirtRoad) {
+			if preserveRoads && (sf == SurfRoad || sf == SurfGravelRoad) {
 				continue
 			}
 			wx := float64(cx*mapfmt.SurfaceCellSize) + 1.0
@@ -1490,7 +1492,7 @@ func isNearRoadSurface(surfaces []uint8, sw, sh int, pt vec.Vec2, radius float64
 	for cy := cy0; cy <= cy1; cy++ {
 		for cx := cx0; cx <= cx1; cx++ {
 			sf := surfaces[cy*sw+cx]
-			if sf == SurfRoad || sf == SurfDirtRoad {
+			if sf == SurfRoad || sf == SurfGravelRoad {
 				return true
 			}
 		}
@@ -1907,7 +1909,7 @@ func generateRuins(exp *mapfmt.Sketch, heights []float32, surfaces []uint8, cfg 
 			for cx := cx0; cx <= cx1; cx++ {
 				sIdx := cy*sw + cx
 				sf := surfaces[sIdx]
-				if sf == SurfWater || sf == SurfLava || sf == SurfRoad || sf == SurfDirtRoad || sf == SurfRock {
+				if sf == SurfWater || sf == SurfLava || sf == SurfRoad || sf == SurfGravelRoad || sf == SurfRock {
 					continue
 				}
 				if pointInConvexPoly(vec.V2(float64(cx*mapfmt.SurfaceCellSize)+1.0, wy), poly) {

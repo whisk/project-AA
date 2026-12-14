@@ -38,7 +38,7 @@ func placeHiddenWoodlandEnclaves(
 	cfg RefineConfig,
 	rng *splitMixRNG,
 ) []hiddenEnclave {
-	if p.TreeAmount < 0.08 || p.CityAmount < 0.05 || len(sr.HQs) < 2 {
+	if p.Vegetation < 0.08 || p.CityAmount < 0.05 || len(sr.HQs) < 2 {
 		return nil
 	}
 	W, H := p.Width, p.Height

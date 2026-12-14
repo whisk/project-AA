@@ -36,6 +36,13 @@ func (t *Terrain) traceCliffsAt(thresh float64) []CliffSegment {
 			if px >= w {
 				px = w - 1
 			}
+			// Never emit a terrain cliff wall across an intact 3D bridge deck or abutment ramp.
+			if len(t.Bridges) > 0 {
+				if _, _, _, _, onDeck := t.BridgeDeckAt(float64(px), float64(py)); onDeck {
+					field[gy*gw+gx] = -thresh
+					continue
+				}
+			}
 			// Take max over local vertex + sub-pixel edge/quad steps so sharp 1-pixel ledges
 			// aren't smoothed below thresh by integer central-difference sampling.
 			sl := t.SlopeAt(float64(px), float64(py))

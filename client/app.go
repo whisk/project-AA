@@ -48,6 +48,7 @@ type sceneRenderer struct {
 	tr *render.TerrainRenderer
 	sm *render.ShadowMap
 	ur *render.UnitRenderer
+	br *render.BridgeRenderer
 }
 
 func newSceneRenderer(view sim.View) *sceneRenderer {
@@ -55,7 +56,9 @@ func newSceneRenderer(view sim.View) *sceneRenderer {
 	sm := render.NewShadowMap(render.ShadowMapResolution)
 	ur := render.NewUnitRenderer(tr.SunDir())
 	ur.BindTerrainCue(tr)
-	return &sceneRenderer{tr: tr, sm: sm, ur: ur}
+	br := render.NewBridgeRenderer(tr.SunDir())
+	br.BindTerrainCue(tr)
+	return &sceneRenderer{tr: tr, sm: sm, ur: ur, br: br}
 }
 
 func (sr *sceneRenderer) rebuildTerrain(view sim.View) {
@@ -64,9 +67,11 @@ func (sr *sceneRenderer) rebuildTerrain(view sim.View) {
 	sr.tr = render.NewTerrainRenderer(view)
 	sr.tr.SetContourMode(mode)
 	sr.ur.BindTerrainCue(sr.tr)
+	sr.br.BindTerrainCue(sr.tr)
 }
 
 func (sr *sceneRenderer) unload() {
+	sr.br.Unload()
 	sr.ur.Unload()
 	sr.sm.Unload()
 	sr.tr.Unload()
@@ -86,6 +91,7 @@ func (sr *sceneRenderer) drawShadowPass(
 	sr.ur.SetAnimTime(timeSec)
 	sMinX, sMinY, sMaxX, sMaxY := sr.sm.BeginPass(sr.tr.SunDir(), minX, minY, maxX, maxY, ter.WaterLevel+6.0)
 	sr.tr.DrawShadowPass(view, sr.sm, sMinX, sMinY, sMaxX, sMaxY, orthoHeight, timeSec)
+	sr.br.DrawShadowPass(sr.sm, ter, sMinX, sMinY, sMaxX, sMaxY)
 	if len(items) > 0 {
 		sr.ur.DrawShadowPass(sr.sm, ter, items, sMinX, sMinY, sMaxX, sMaxY)
 	}
@@ -110,6 +116,7 @@ func (sr *sceneRenderer) drawScene3D(
 
 	cam.Begin3D()
 	sr.tr.Draw(view, sr.sm, minX, minY, maxX, maxY, cam.OrthoHeight, animTime)
+	sr.br.Draw(sr.sm, ter, minX, minY, maxX, maxY)
 	if len(items) > 0 {
 		sr.ur.Draw(sr.sm, ter, items, minX, minY, maxX, maxY)
 	}
@@ -498,6 +505,8 @@ func Run(view sim.View, cfg AppConfig) error {
 			}
 			drawUnitStatusBars(snaps, alpha, cam, sel, showAllHP, overlayTeam)
 		}
+		ctrlDown := rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl)
+		drawBridgeStatusBars(ter, cam, hoverPos, hoverOK, ctrlDown || showAllHP)
 		sel.drawBoxSelect2D()
 		overlayMS := float64(time.Since(tOvl).Microseconds()) / 1000.0
 

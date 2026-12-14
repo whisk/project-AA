@@ -69,6 +69,7 @@ type MapSummary struct {
 	AbandonedVehicleCount int              `json:"abandonedVehicleCount,omitempty"`
 	HQs                   []vec.Vec2       `json:"hqs,omitempty"`
 	Factories             []MapFactoryInfo `json:"factories,omitempty"`
+	Mapgen                any              `json:"mapgen,omitempty"`
 }
 
 // SessionMeta captures match identity and termination status.

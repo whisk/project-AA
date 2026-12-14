@@ -339,7 +339,7 @@ func (w *World) breakApart(unitID uint32, cause BreakCause) {
 		return
 	}
 	if u.PartKind.IsRockPart() || u.PartKind == PartBuilding || u.PartKind == PartRuin ||
-		u.PartKind == PartFoundation || u.PartKind == PartBush ||
+		u.PartKind == PartFoundation || u.PartKind == PartBush || u.PartKind == PartReeds ||
 		u.PartKind == PartWall || u.PartKind == PartFence || u.PartKind == PartTankTrap ||
 		u.PartKind == PartFuelTank || u.PartKind == PartRadioMast || u.PartKind == PartCargoProp ||
 		u.Kind == EntityStructure {
@@ -850,8 +850,8 @@ func (w *World) breakApartRock(
 		// Stage 2 -> Cleared rubble: low fundament shatters completely, freeing the NavGrid lane.
 		spawnGravel(4, 0.95)
 
-	case PartBush:
-		// Crushed or blasted shrub scatters a couple tiny non-blocking twigs/shards.
+	case PartBush, PartReeds:
+		// Crushed or blasted shrub/reeds scatter a couple tiny non-blocking twigs/shards.
 		spawnGravel(2, 0.45)
 
 	case PartWall:

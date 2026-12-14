@@ -38,14 +38,34 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 	w, h := pkg.Meta.Width, pkg.Meta.Height
 	cs := float64(mapfmt.SurfaceCellSize)
 
-	// Build impassable cell mask on the 2-unit grid: water, lava, cliffs, static obstacles.
+	// Build impassable cell mask on the 2-unit grid: deep water (>0.46u universal wade depth), lava, cliffs, static obstacles.
+	wl := pkg.Meta.WaterLevel
 	impassable := make([]bool, sw*sh)
 	for cy := 0; cy < sh; cy++ {
 		for cx := 0; cx < sw; cx++ {
 			idx := cy*sw + cx
-			if pkg.Surfaces[idx] == SurfWater || pkg.Surfaces[idx] == SurfLava {
+			if pkg.Surfaces[idx] == SurfLava {
 				impassable[idx] = true
 				continue
+			}
+			if pkg.Surfaces[idx] == SurfWater {
+				// Match sim/terrain/nav.go universal wading depth (scout_buggy 0.55*0.88 = 0.484u):
+				// shallow gravel wading fords (<= 0.46u) are passable for S..XL; deeper water is impassable!
+				x0, y0 := cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize
+				maxDepth := 0.0
+				for dy := 0; dy < 2; dy++ {
+					yy := clampInt(y0+dy, 0, h-1)
+					for dx := 0; dx < 2; dx++ {
+						xx := clampInt(x0+dx, 0, w-1)
+						if d := wl - float64(pkg.Heights[yy*w+xx]); d > maxDepth {
+							maxDepth = d
+						}
+					}
+				}
+				if maxDepth > 0.46 {
+					impassable[idx] = true
+					continue
+				}
 			}
 			// Check the 2x2 heightmap pixels covered by this cell for any cliff-class slope.
 			if cellMaxSlope(pkg.Heights, w, h, cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize) > cfg.MaxSlope {
@@ -54,17 +74,25 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 		}
 	}
 
-	// Bridges span water/lava: cells covered by a bridge segment are passable
-	// (narrow width ~6 -> S/M passable; wide width ~14 -> S/M/L/XL passable).
+	// Bridges span water/lava: cells covered by an intact bridge segment are passable.
 	for _, br := range pkg.Meta.Bridges {
-		halfW := br.Width * 0.5
-		if halfW <= 0 {
-			halfW = 3.0
-		}
 		for _, seg := range br.Segments {
-			halfL := 4.5
-			poly := makeRectPoly(seg.Pos, halfL, halfW, seg.Angle)
-			r := math.Hypot(halfL, halfW) + 2.0
+			if seg.Destroyed {
+				continue
+			}
+			halfW := seg.Width * 0.5
+			if halfW <= 0 {
+				halfW = br.Width * 0.5
+			}
+			if halfW <= 0 {
+				halfW = 3.0
+			}
+			halfL := seg.Length * 0.5
+			if halfL <= 0 {
+				halfL = 4.5
+			}
+			poly := makeRectPoly(seg.Pos, halfL+0.35, halfW, seg.Angle)
+			r := math.Hypot(halfL+0.35, halfW) + 2.0
 			cx0 := clampInt(int(math.Floor(seg.Pos.X-r))/mapfmt.SurfaceCellSize, 0, sw-1)
 			cx1 := clampInt(int(math.Ceil(seg.Pos.X+r))/mapfmt.SurfaceCellSize, 0, sw-1)
 			cy0 := clampInt(int(math.Floor(seg.Pos.Y-r))/mapfmt.SurfaceCellSize, 0, sh-1)
@@ -83,7 +111,7 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 
 	// Rasterize obstacle footprints via bounding boxes instead of scanning all obstacles per cell.
 	for _, obs := range pkg.Meta.Obstacles {
-		if obs.Type == "bush" || len(obs.Polygon) < 3 {
+		if obs.Type == "bush" || obs.Type == "reeds" || len(obs.Polygon) < 3 {
 			continue
 		}
 		minX, maxX := obs.Polygon[0].X, obs.Polygon[0].X

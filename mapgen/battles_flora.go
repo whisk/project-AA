@@ -766,7 +766,7 @@ func populateBattlesAndFlora(
 	//    A) Overgrowth spreading across ruins & crumbled walls!
 	//    B) European countryside hedgerows along selected open H/V zone borders!
 	//    C) Natural woodlands & riparian groves!
-	effTrees := vec.Clamp(p.TreeAmount*prof.TreeScale, 0, 1)
+	effTrees := vec.Clamp(p.Vegetation*prof.TreeScale, 0, 1)
 	if effTrees > 0.02 {
 		treeBuckets := make(map[[2]int][]vec.Vec2, 1024)
 		const tCell = 12.0
@@ -776,7 +776,7 @@ func populateBattlesAndFlora(
 			}
 			cx, cy := clampInt(int(pos.X)/2, 0, sw-1), clampInt(int(pos.Y)/2, 0, sh-1)
 			s := tf.Surfaces[cy*sw+cx]
-			if s == SurfWater || s == SurfLava || s == SurfRoad || s == SurfDirtRoad {
+			if s == SurfWater || s == SurfLava || s == SurfRoad || s == SurfGravelRoad {
 				return false
 			}
 			// Keep open sandy beach strands and stone waterline rims clear so beaches read cleanly.
@@ -911,7 +911,7 @@ func populateBattlesAndFlora(
 				py := gy + rng.Range(-0.42, 0.42)*stride
 				cx, cy := clampInt(int(px)/2, 0, sw-1), clampInt(int(py)/2, 0, sh-1)
 				s := tf.Surfaces[cy*sw+cx]
-				if s == SurfWater || s == SurfRoad || s == SurfDirtRoad || s == SurfConcrete {
+				if s == SurfWater || s == SurfRoad || s == SurfGravelRoad || s == SurfConcrete {
 					continue
 				}
 				n := FBM2D(px*forestFreq, py*forestFreq, forestSeed, 3)
@@ -1265,7 +1265,7 @@ func populateBattlesAndFlora(
 			pt := vec.V2(rng.Range(16, float64(W-16)), rng.Range(16, float64(H-16)))
 			cx, cy := clampInt(int(pt.X)/2, 0, sw-1), clampInt(int(pt.Y)/2, 0, sh-1)
 			s := tf.Surfaces[cy*sw+cx]
-			if s == SurfWater || s == SurfRock || s == SurfSand || s == SurfRoad || s == SurfDirtRoad {
+			if s == SurfWater || s == SurfRock || s == SurfSand || s == SurfRoad || s == SurfGravelRoad {
 				continue
 			}
 			if s == SurfSwamp && FBM2D(pt.X*0.045, pt.Y*0.045, forestSeed+409, 2) < 0.04 {
@@ -1332,7 +1332,7 @@ func stampArtilleryCrater(heights []float32, surfaces []uint8, W, H, sw, sh int,
 		for cx := cx0; cx <= cx1; cx++ {
 			wx := float64(cx*2) + 1.0
 			idx := cy*sw + cx
-			if surfaces[idx] == SurfWater || surfaces[idx] == SurfRoad || surfaces[idx] == SurfDirtRoad {
+			if surfaces[idx] == SurfWater || surfaces[idx] == SurfRoad || surfaces[idx] == SurfGravelRoad {
 				continue
 			}
 			d := math.Hypot(wx-center.X, wy-center.Y)

@@ -8,6 +8,7 @@ import (
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/client/ui"
 	"github.com/whisk/project-aa/sim"
+	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
@@ -239,6 +240,49 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 			tx := float32(gx) + (float32(gw)-sz.X)*0.5
 			ty := float32(gy) + (float32(gh)-sz.Y)*0.5
 			ui.DrawTextBold(groupLbl, tx, ty, grpFontSize, rl.RayWhite)
+		}
+	}
+}
+
+// drawBridgeStatusBars draws compact screen-space HP bars over any damaged intact bridge segment
+// (or over the intact bridge segment under the cursor while holding Ctrl / Alt).
+func drawBridgeStatusBars(ter *terrain.Terrain, cam *Camera, hoverPos vec.Vec3, hoverOK, showHover bool) {
+	if ter == nil || len(ter.Bridges) == 0 || cam == nil {
+		return
+	}
+	rlCam := cam.RaylibCamera()
+	hovB, hovS := -1, -1
+	if hoverOK && showHover {
+		if _, _, bIdx, sIdx, onDeck := ter.BridgeDeckAt(hoverPos.X, hoverPos.Y); onDeck {
+			hovB, hovS = bIdx, sIdx
+		}
+	}
+	for bIdx, bs := range ter.Bridges {
+		for sIdx := range bs.Segments {
+			seg := &bs.Segments[sIdx]
+			if seg.Destroyed || seg.MaxHP <= 0 {
+				continue
+			}
+			damaged := seg.HP < seg.MaxHP-0.5
+			hovered := bIdx == hovB && sIdx == hovS
+			if !damaged && !hovered {
+				continue
+			}
+			z := 0.5*(seg.DeckZ0+seg.DeckZ1) + 1.4
+			sp := rl.GetWorldToScreen(rl.NewVector3(float32(seg.Pos.X), float32(z), float32(seg.Pos.Y)), rlCam)
+			const barW int32 = 34
+			const barH int32 = 5
+			bx := int32(sp.X) - barW/2
+			by := int32(sp.Y) - 8
+			frac := float32(vec.Clamp(seg.HP/seg.MaxHP, 0, 1))
+			fillCol := rl.NewColor(238, 174, 58, 240)
+			if frac < 0.35 {
+				fillCol = rl.NewColor(236, 72, 62, 245)
+			} else if frac > 0.85 {
+				fillCol = rl.NewColor(112, 214, 128, 230)
+			}
+			rl.DrawRectangle(bx-1, by-1, barW+2, barH+2, rl.NewColor(10, 14, 20, 225))
+			rl.DrawRectangle(bx, by, int32(float32(barW)*frac), barH, fillCol)
 		}
 	}
 }

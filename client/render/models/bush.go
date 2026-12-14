@@ -6,7 +6,16 @@ import (
 	rl "github.com/gen2brain/raylib-go/raylib"
 )
 
-const NumBushVariants = 4
+const (
+	NumBushVariants = 6
+
+	BushVarClump       = 0
+	BushVarSprawling   = 1
+	BushVarBramble     = 2
+	BushVarFernTuft    = 3
+	BushVarAridSage    = 4
+	BushVarDesertThorn = 5
+)
 
 func init() {
 	Register(Spec{
@@ -22,10 +31,12 @@ func init() {
 
 func buildBushMeshes() ModelMeshes {
 	var m ModelMeshes
-	m.Variants[0] = buildBushClump()
-	m.Variants[1] = buildBushSprawling()
-	m.Variants[2] = buildBushBramble()
-	m.Variants[3] = buildBushFernTuft()
+	m.Variants[BushVarClump] = buildBushClump()
+	m.Variants[BushVarSprawling] = buildBushSprawling()
+	m.Variants[BushVarBramble] = buildBushBramble()
+	m.Variants[BushVarFernTuft] = buildBushFernTuft()
+	m.Variants[BushVarAridSage] = buildBushAridSage()
+	m.Variants[BushVarDesertThorn] = buildBushDesertThorn()
 	m.HullIntact = buildBushClump()
 	m.NoTracks = true
 	return m
@@ -120,5 +131,48 @@ func buildBushFernTuft() rl.Mesh {
 		}
 		mb.AddTaperedBox(cx, 0.18, topH, cz, 0.14, 0.12, 0.03, 0.03, col)
 	}
+	return mb.Upload()
+}
+
+// Variant 4: Arid sage / steppe scrub cushion (dusty silver-sage & dry olive-ochre tones for low humidity & rocky ridges).
+func buildBushAridSage() rl.Mesh {
+	wood := rl.NewColor(102, 86, 62, 0)
+	sageDark := rl.NewColor(96, 108, 76, 0)
+	sageMid := rl.NewColor(124, 134, 98, 0)
+	sagePale := rl.NewColor(152, 156, 118, 0)
+	ochre := rl.NewColor(160, 142, 92, 0)
+
+	var mb MeshBuilder
+	mb.AddCylinder(0, -0.05, 0.24, 0, 0.13, 0.07, 6, wood)
+	addBushPuff(&mb, 0.00, 0.12, 0.48, 0.86, 0.00, 0.30, 0.10, 7, sageDark, sagePale)
+	addBushPuff(&mb, 0.22, 0.04, 0.32, 0.62, 0.12, 0.24, 0.08, 6, sageDark, sageMid)
+	addBushPuff(&mb, -0.20, 0.04, 0.34, 0.66, -0.14, 0.23, 0.08, 6, sageDark, ochre)
+	addBushPuff(&mb, -0.14, 0.03, 0.28, 0.56, 0.20, 0.20, 0.07, 6, sageMid, sagePale)
+	addBushPuff(&mb, 0.16, 0.03, 0.26, 0.52, -0.18, 0.20, 0.07, 6, sageDark, ochre)
+	return mb.Upload()
+}
+
+// Variant 5: Sun-bleached desert thorn / tumble-brush (exposed dry woody branches + sparse ochre-tan scrub).
+func buildBushDesertThorn() rl.Mesh {
+	twigDark := rl.NewColor(96, 78, 52, 0)
+	twigPale := rl.NewColor(138, 118, 86, 0)
+	scrubDry := rl.NewColor(148, 132, 78, 0)
+	scrubSun := rl.NewColor(174, 156, 98, 0)
+
+	var mb MeshBuilder
+	for i := 0; i < 6; i++ {
+		ang := float64(i)*(math.Pi/3.0) + 0.18
+		r := 0.16 + float64(i%2)*0.10
+		bx := math.Cos(ang) * r
+		bz := math.Sin(ang) * r
+		col := twigDark
+		if i%2 == 1 {
+			col = twigPale
+		}
+		mb.AddTaperedBox(bx, -0.04, 0.56+float64(i%3)*0.12, bz, 0.07, 0.06, 0.02, 0.02, col)
+	}
+	addBushPuff(&mb, 0.00, 0.08, 0.34, 0.64, 0.00, 0.26, 0.08, 6, twigDark, scrubDry)
+	addBushPuff(&mb, 0.18, 0.04, 0.24, 0.48, -0.10, 0.19, 0.06, 6, scrubDry, scrubSun)
+	addBushPuff(&mb, -0.18, 0.04, 0.26, 0.50, 0.12, 0.19, 0.06, 6, twigDark, scrubSun)
 	return mb.Upload()
 }

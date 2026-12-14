@@ -74,7 +74,7 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 				bandLift := vec.Clamp(band*9.0, 0, 45)
 				if surf == SurfRoad || surf == SurfConcrete {
 					bandLift *= 0.30
-				} else if surf == SurfDirtRoad {
+				} else if surf == SurfGravelRoad {
 					bandLift *= 0.45
 				}
 				r += bandLift
@@ -96,8 +96,8 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 				g *= shade
 				b *= shade
 
-				// Contour lines every 3 units (skip on paved roads, dirt roads, and concrete pads so they stay crisp)
-				if surf != SurfRoad && surf != SurfDirtRoad && surf != SurfConcrete {
+				// Contour lines every 3 units (skip on paved roads, gravel roads, and concrete pads so they stay crisp)
+				if surf != SurfRoad && surf != SurfGravelRoad && surf != SurfConcrete {
 					mod := math.Mod(hVal, 3.0)
 					if mod < 0.22 {
 						r *= 0.86
@@ -147,16 +147,33 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 		}
 	}
 
-	// Draw bridges over water/lava
-	bridgeCol := color.RGBA{R: 158, G: 148, B: 132, A: 255}
+	// Draw bridges over water/lava/ravines (intact decks vs. collapsed ruined pier stubs)
+	highwayBridgeCol := color.RGBA{R: 158, G: 156, B: 148, A: 255}
+	countryBridgeCol := color.RGBA{R: 162, G: 132, B: 102, A: 255}
+	ruinedBridgeCol := color.RGBA{R: 88, G: 76, B: 68, A: 255}
 	for _, br := range pkg.Meta.Bridges {
-		halfW := br.Width * 0.5
-		if halfW <= 0 {
-			halfW = 3.0
+		col := highwayBridgeCol
+		if br.Style == "country" {
+			col = countryBridgeCol
 		}
 		for _, seg := range br.Segments {
-			poly := makeRectPoly(seg.Pos, 4.2, halfW, seg.Angle)
-			drawFilledPoly(img, poly, bridgeCol)
+			halfW := seg.Width * 0.5
+			if halfW <= 0 {
+				halfW = br.Width * 0.5
+			}
+			if halfW <= 0 {
+				halfW = 3.0
+			}
+			halfL := seg.Length * 0.5
+			if halfL <= 0 {
+				halfL = 4.2
+			}
+			if seg.Destroyed {
+				drawDisc(img, seg.Pos.X, seg.Pos.Y, 1.8, ruinedBridgeCol)
+				continue
+			}
+			poly := makeRectPoly(seg.Pos, halfL, halfW, seg.Angle)
+			drawFilledPoly(img, poly, col)
 		}
 	}
 
@@ -172,6 +189,8 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 			col = color.RGBA{R: 124, G: 122, B: 114, A: 255}
 		case "bush":
 			col = color.RGBA{R: 58, G: 118, B: 46, A: 255}
+		case "reeds":
+			col = color.RGBA{R: 112, G: 128, B: 64, A: 255}
 		case "wall":
 			col = color.RGBA{R: 186, G: 184, B: 176, A: 255}
 		case "fence":
@@ -277,18 +296,40 @@ func previewSurfaceColor(biome string, surf uint8) (float64, float64, float64) {
 		default:
 			return 96, 98, 102
 		}
-	case SurfDirtRoad:
+	case SurfGravelRoad:
 		switch biome {
 		case "arctic":
-			return 144, 146, 148
+			return 144, 148, 152
 		case "volcanic":
-			return 116, 100, 86
+			return 118, 110, 102
 		case "desert":
-			return 168, 138, 98
+			return 168, 148, 118
 		case "abandoned_earth":
-			return 184, 176, 154
+			return 156, 152, 140
 		default:
-			return 154, 132, 98
+			return 152, 146, 132
+		}
+	case SurfScree:
+		switch biome {
+		case "desert":
+			return 174, 148, 114
+		case "arctic":
+			return 132, 140, 150
+		case "volcanic":
+			return 108, 98, 92
+		default:
+			return 136, 134, 126
+		}
+	case SurfForestFloor:
+		switch biome {
+		case "desert":
+			return 142, 132, 92
+		case "arctic":
+			return 112, 134, 132
+		case "volcanic":
+			return 70, 68, 56
+		default:
+			return 78, 100, 56
 		}
 	case SurfMud:
 		return 96, 78, 56
