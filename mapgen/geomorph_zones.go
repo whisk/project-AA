@@ -211,7 +211,7 @@ func buildGeomorphZones(gh *geomorphHydro, p GenerateParams, cfg RefineConfig, r
 	elevBal := 1.0 - vec.Clamp(elevDiff/10.0, 0, 1)
 	dryHubs := 0
 	for _, z := range zones {
-		if gmSampleElev4u(gh, z.HubPos) > gh.WaterLevel+0.7 {
+		if gmSampleElev4u(gh, z.HubPos) > gh.WaterLevel+0.25 {
 			dryHubs++
 		}
 	}
@@ -439,37 +439,36 @@ func findNaturalTerraceHub(poly []vec.Vec2, centroid vec.Vec2, gh *geomorphHydro
 				continue
 			}
 			idx := gy*gh.CW + gx
-			if gh.EstuaryMask[idx] > 0.08 || gh.LakeOwner[idx] > 0 || gh.Elev[idx] < gh.WaterLevel+0.85 {
+			if gh.EstuaryMask[idx] > 0.08 || gh.LakeOwner[idx] > 0 || gh.Elev[idx] < gh.WaterLevel+0.28 {
 				continue
 			}
-			// Must keep clear of river centerlines, brooks/springs, and lakeshores
+			// Must keep clear of all river channels, springheads, contour lakes, oxbows, and playable-island rings.
+			nearLake := false
+			for dy := -4; dy <= 4 && !nearLake; dy++ {
+				ny := clampInt(gy+dy, 0, gh.CH-1)
+				for dx := -4; dx <= 4; dx++ {
+					nx := clampInt(gx+dx, 0, gh.CW-1)
+					if gh.LakeOwner[ny*gh.CW+nx] > 0 || gh.EstuaryMask[ny*gh.CW+nx] > 0.20 {
+						nearLake = true
+						break
+					}
+				}
+			}
+			if nearLake {
+				continue
+			}
 			riverClear := true
 			for _, rv := range gh.Rivers {
 				for k := 0; k < len(rv.Points); k += 2 {
-					if pt.DistSq(rv.Points[k]) < (rv.HalfWidths[k]+28.0)*(rv.HalfWidths[k]+28.0) {
+					clr := rv.HalfWidths[k] + 26.0
+					if pt.DistSq(rv.Points[k]) < clr*clr {
 						riverClear = false
 						break
 					}
 				}
-				if !riverClear {
-					break
-				}
-			}
-			if !riverClear {
-				continue
-			}
-			for _, br := range gh.Brooks {
-				clr := br.HalfWidth + 26.0
-				clrSq := clr * clr
-				for k := 0; k < len(br.Points); k++ {
-					if pt.DistSq(br.Points[k]) < clrSq {
-						riverClear = false
-						break
-					}
-				}
-				if riverClear && br.HasSpring {
-					sClr := br.HalfWidth*1.8 + 26.0
-					if pt.DistSq(br.SpringPos) < sClr*sClr {
+				if riverClear && rv.HasSpring && len(rv.HalfWidths) > 0 {
+					sClr := rv.HalfWidths[0]*1.8 + 26.0
+					if pt.DistSq(rv.SpringPos) < sClr*sClr {
 						riverClear = false
 					}
 				}
@@ -484,6 +483,28 @@ func findNaturalTerraceHub(poly []vec.Vec2, centroid vec.Vec2, gh *geomorphHydro
 				if pt.Dist(lk.Center) < lk.Radius+22.0 {
 					riverClear = false
 					break
+				}
+			}
+			if !riverClear {
+				continue
+			}
+			for _, ox := range gh.Oxbows {
+				if pt.Dist(ox.Center) < ox.ArcR+ox.TubeHalf+16.0 {
+					riverClear = false
+					break
+				}
+			}
+			if !riverClear {
+				continue
+			}
+			for _, isl := range gh.Islands {
+				if isl.Playable && !isl.IsDelta {
+					chanW := math.Max(14.0, isl.HalfWidth*0.58)
+					ringR := math.Max(isl.HalfLen+chanW*1.65, isl.HalfWidth+chanW*1.55) + 14.0
+					if pt.Dist(isl.Center) < ringR {
+						riverClear = false
+						break
+					}
 				}
 			}
 			if !riverClear {
@@ -509,9 +530,130 @@ func findNaturalTerraceHub(poly []vec.Vec2, centroid vec.Vec2, gh *geomorphHydro
 			}
 		}
 	}
+
+	// Relaxed dry-land fallback: NEVER return an underwater lake/estuary centroid if any dry ground
+	// exists inside poly!
+	if bestScore <= -1e8 {
+		for gy := gy0; gy <= gy1; gy += 2 {
+			wy := (float64(gy) + 0.5) * gmCellSize
+			for gx := gx0; gx <= gx1; gx += 2 {
+				wx := (float64(gx) + 0.5) * gmCellSize
+				pt := vec.V2(wx, wy)
+				if !pointInConvexPoly(pt, poly) {
+					continue
+				}
+				idx := gy*gh.CW + gx
+				if gh.EstuaryMask[idx] > 0.18 || gh.LakeOwner[idx] > 0 || gh.ChannelDepth[idx] > 0.10 || gh.Elev[idx] < gh.WaterLevel+0.15 {
+					continue
+				}
+				sl := gmSlope4u(gh, gx, gy)
+				sc := -sl*2.5 - (pt.Dist(centroid)/diag)*1.5 + math.Min(1.0, gh.Elev[idx]-gh.WaterLevel)*0.4
+				if sc > bestScore {
+					bestScore = sc
+					bestPos = pt
+				}
+			}
+		}
+	}
 	bestPos.X = vec.Clamp(bestPos.X, 46, float64(gh.W-46))
 	bestPos.Y = vec.Clamp(bestPos.Y, 46, float64(gh.H-46))
 	return bestPos
+}
+
+// reconcileGeomorphZoneHubsWithTerrain validates every zone's HubPos against the finalized 1u
+// carved heightmap & 2u surfaces immediately after Stage 5B/6 so Stage 7 roads and Stage 8
+// towns/flags share ONE guaranteed-dry source of truth (zero drowned hubs or bridges to lakes!).
+func reconcileGeomorphZoneHubsWithTerrain(zl *gmZoneLayout, gt *gmTerrain, cfg RefineConfig) {
+	if zl == nil || gt == nil {
+		return
+	}
+	wl := gt.WaterLevel
+	sw, sh := gt.SW, gt.SH
+	maxSl := math.Max(0.35, cfg.MaxSlope)
+
+	isDryHub := func(pt vec.Vec2, minWaterDist float64) bool {
+		if !gmInsideMap(pt, gt.W, gt.H, 24.0) {
+			return false
+		}
+		cx := clampInt(int(pt.X)/2, 0, sw-1)
+		cy := clampInt(int(pt.Y)/2, 0, sh-1)
+		idx := cy*sw + cx
+		if gt.Surfaces[idx] == SurfWater || gt.Surfaces[idx] == SurfLava || gt.LakeMask2u[idx] > 0 {
+			return false
+		}
+		if float64(gt.WaterDist[idx]) < minWaterDist {
+			return false
+		}
+		if gt.sampleHeight1u(pt.X, pt.Y) < wl+0.25 {
+			return false
+		}
+		return gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(pt.X), int(pt.Y), 3) <= maxSl*0.85
+	}
+
+	for zi := range zl.Zones {
+		z := &zl.Zones[zi]
+		if isDryHub(z.HubPos, 8.0) {
+			continue
+		}
+		minX, minY, maxX, maxY := gmPolyBBox(z.Poly)
+		cx0 := clampInt(int(math.Max(28.0, minX+8.0))/2, 1, sw-2)
+		cx1 := clampInt(int(math.Min(float64(gt.W)-28.0, maxX-8.0))/2, 1, sw-2)
+		cy0 := clampInt(int(math.Max(28.0, minY+8.0))/2, 1, sh-2)
+		cy1 := clampInt(int(math.Min(float64(gt.H)-28.0, maxY-8.0))/2, 1, sh-2)
+
+		// Pass 1: clean dry interior spot with generous shoreline clearance; Pass 2: any dry passable spot.
+		bestPos := z.HubPos
+		found := false
+		for pass := 0; pass < 2 && !found; pass++ {
+			minWD := 10.0
+			minRelH := 0.30
+			slLim := maxSl * 0.80
+			if pass == 1 {
+				minWD = 3.0
+				minRelH = 0.15
+				slLim = maxSl
+			}
+			bestScore := -1e9
+			for cy := cy0; cy <= cy1; cy += 2 {
+				wy := float64(cy*2) + 1.0
+				for cx := cx0; cx <= cx1; cx += 2 {
+					wx := float64(cx*2) + 1.0
+					pt := vec.V2(wx, wy)
+					if !pointInConvexPoly(pt, z.Poly) {
+						continue
+					}
+					idx := cy*sw + cx
+					if gt.Surfaces[idx] == SurfWater || gt.Surfaces[idx] == SurfLava || gt.LakeMask2u[idx] > 0 {
+						continue
+					}
+					wd := float64(gt.WaterDist[idx])
+					if wd < minWD {
+						continue
+					}
+					h := gt.sampleHeight1u(wx, wy)
+					if h < wl+minRelH {
+						continue
+					}
+					sl := gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(wx), int(wy), 3)
+					if sl > slLim {
+						continue
+					}
+					sc := math.Min(wd, 28.0)*0.35 - sl*4.0 - pt.Dist(z.HubPos)*0.025
+					if gt.Surfaces[idx] == SurfSwamp || gt.Surfaces[idx] == SurfMarsh {
+						sc -= 3.5
+					}
+					if sc > bestScore {
+						bestScore = sc
+						bestPos = pt
+						found = true
+					}
+				}
+			}
+		}
+		if found {
+			z.HubPos = bestPos
+		}
+	}
 }
 
 // buildGeomorphStage4CostGrid constructs a fast 4u traversal-cost grid directly from
@@ -527,26 +669,7 @@ func buildGeomorphStage4CostGrid(gh *geomorphHydro, p GenerateParams, cfg Refine
 	maxSl := profs[gmMobTracked].MaxSlope
 	slopeSpan := math.Max(0.05, maxSl-gentle)
 
-	// Mark shallow natural fords so Stage 4 recognizes fordable river crossings even on roadless maps.
 	total := gh.CW * gh.CH
-	fordMask := make([]bool, total)
-	for _, fd := range gh.Fords {
-		r := math.Max(fd.HalfWidth, fd.LaneHalfW) + 6.0
-		gx0 := clampInt(int((fd.Pos.X-r)/gmCellSize), 0, gh.CW-1)
-		gx1 := clampInt(int((fd.Pos.X+r)/gmCellSize), 0, gh.CW-1)
-		gy0 := clampInt(int((fd.Pos.Y-r)/gmCellSize), 0, gh.CH-1)
-		gy1 := clampInt(int((fd.Pos.Y+r)/gmCellSize), 0, gh.CH-1)
-		r2 := r * r
-		for gy := gy0; gy <= gy1; gy++ {
-			wy := (float64(gy) + 0.5) * gmCellSize
-			for gx := gx0; gx <= gx1; gx++ {
-				wx := (float64(gx) + 0.5) * gmCellSize
-				if (wx-fd.Pos.X)*(wx-fd.Pos.X)+(wy-fd.Pos.Y)*(wy-fd.Pos.Y) <= r2 {
-					fordMask[gy*gh.CW+gx] = true
-				}
-			}
-		}
-	}
 
 	riverCrossCost := 6.5
 	if p.RoadAmount < 0.15 {
@@ -562,16 +685,15 @@ func buildGeomorphStage4CostGrid(gh *geomorphHydro, p GenerateParams, cfg Refine
 				continue
 			}
 			h := gh.Elev[idx]
-			if fordMask[idx] {
-				cost[idx] = 1.0 / 0.55
-				continue
-			}
-			if gh.ChannelMask[idx] < 0 {
-				cost[idx] = 1.0 / 0.55 // shallow wadeable brook
-				continue
-			}
-			if gh.ChannelMask[idx] > 0 {
-				cost[idx] = riverCrossCost // deep river channel (requires bridge or ford detour)
+			if dep := float64(gh.ChannelDepth[idx]); dep > 0 {
+				if dep <= profs[gmMobWheeled].WadeDepth+0.04 {
+					cost[idx] = 1.0 / 0.55 // universally fordable shallow river reach / riffle
+				} else if dep <= profs[gmMobTracked].WadeDepth {
+					// Intermediate river reach: tracked/robots can wade, wheeled must detour/bridge!
+					cost[idx] = 2.6
+				} else {
+					cost[idx] = riverCrossCost // deep non-passable river channel (requires bridge or ford detour)
+				}
 				continue
 			}
 			if h < gh.WaterLevel-0.48 {
@@ -649,7 +771,7 @@ func selectGeomorphHQs(zones []gmZone, gh *geomorphHydro, cost4u []float64, p Ge
 	cands := make([]hqCand, 0, len(zones))
 	for i, z := range zones {
 		hi := gmSampleElev4u(gh, z.HubPos)
-		if hi < gh.WaterLevel+0.75 {
+		if hi < gh.WaterLevel+0.28 {
 			continue
 		}
 		periph := z.HubPos.Dist(vec.V2(cx, cy)) / (diag * 0.5)

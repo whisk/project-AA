@@ -73,7 +73,6 @@ type MapgenFeatureCounts struct {
 	Zones               int            `json:"zones"`
 	Factories           int            `json:"factories"`
 	Rivers              int            `json:"rivers,omitempty"`
-	Brooks              int            `json:"brooks,omitempty"`
 	Lakes               int            `json:"lakes,omitempty"`
 	PlayableIslands     int            `json:"playableIslands,omitempty"`
 	Eyots               int            `json:"eyots,omitempty"`
@@ -179,8 +178,9 @@ func computeLandscapeStats(pkg *mapfmt.MapPackage, cfg RefineConfig) MapgenLands
 		}
 	}
 
-	// Subsample heightmap (stride 4) for fast O(W*H/16) quantiles + impassable slope %!
+	// Subsample heightmap (stride 4) for fast O(W*H/16) water-relative quantiles + impassable slope %!
 	W, H := pkg.Meta.Width, pkg.Meta.Height
+	wl := pkg.Meta.WaterLevel
 	if len(pkg.Heights) == W*H && W > 2 && H > 2 {
 		samples := make([]float64, 0, (W/4)*(H/4))
 		impCells := 0
@@ -188,7 +188,7 @@ func computeLandscapeStats(pkg *mapfmt.MapPackage, cfg RefineConfig) MapgenLands
 		for y := 2; y < H-2; y += 4 {
 			row := y * W
 			for x := 2; x < W-2; x += 4 {
-				h := float64(pkg.Heights[row+x])
+				h := float64(pkg.Heights[row+x]) - wl
 				samples = append(samples, h)
 				gx := 0.5 * float64(pkg.Heights[row+x+1]-pkg.Heights[row+x-1])
 				gy := 0.5 * float64(pkg.Heights[row+W+x]-pkg.Heights[row-W+x])

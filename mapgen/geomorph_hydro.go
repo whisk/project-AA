@@ -10,7 +10,10 @@ import (
 
 const gmCellSize = 4.0
 
-// gmRiver represents an Order 2+ trunk river or major tributary extracted from the FastScape receiver forest.
+// gmRiver represents any perennial river branch in the unified dendritic drainage network,
+// scaling continuously from narrow passable headwater rivers (W ~ 5-9m, D ~ 0.3-0.5m)
+// through selectively wadeable piedmont rivers (W ~ 10-20m, riffles 0.4-0.9m, pools 1.2-2.0m)
+// up to deep non-passable lowland trunk rivers (W ~ 25-110m, D ~ 2.2-5.8m).
 type gmRiver struct {
 	BranchID       int
 	ParentBranch   int // -1 for main trunk exiting the map
@@ -19,18 +22,10 @@ type gmRiver struct {
 	Depths         []float64
 	Curvatures     []float64
 	IsDistributary bool
-}
-
-// gmBrook represents an Order 1 fordable perennial creek/brook with an upland springhead.
-type gmBrook struct {
-	BranchID     int
-	Points       []vec.Vec2
-	HalfWidth    float64
-	Depth        float64
-	SpringPos    vec.Vec2
-	SpringUphill vec.Vec2
-	HasSpring    bool
-	IsOutlet     bool
+	IsOutlet       bool
+	HasSpring      bool
+	SpringPos      vec.Vec2
+	SpringUphill   vec.Vec2
 }
 
 // gmLake represents a topographic contour basin lake extracted from Priority-Flood depressions.
@@ -87,7 +82,6 @@ type gmConfluence struct {
 	MainHalfW float64
 	TribHalfW float64
 	MainDepth float64
-	IsBrook   bool
 }
 
 // geomorphHydro holds the complete converged 4u tectonic, FastScape, and extracted hydrology state.
@@ -99,22 +93,21 @@ type geomorphHydro struct {
 	WaterStyle string
 	TiltDir    vec.Vec2
 
-	Elev        []float64 // CW * CH converged & MountainHeight-normalized 4u elevations
-	Sediment    []float64 // CW * CH alluvial/colluvial sediment thickness [0..1+]
-	Uplift      []float64 // CW * CH tectonic uplift mask [0..1]
-	FlowArea    []float64 // CW * CH accumulated drainage catchment area
-	Recv        []int32   // CW * CH D8 downhill receiver (-1 = border outlet)
-	GullyMask   []float32 // CW * CH Order-0 dry highland gullies [0..1]
-	EstuaryMask []float32 // CW * CH coastal embayment depression [0..1]
-	LakeOwner   []int16   // CW * CH lake ID (0 = none, 1..N = lake ID)
-	ChannelMask []int16   // CW * CH branchID (>0 = trunk/tributary river, <0 = brook, 0 = dry)
+	Elev         []float64 // CW * CH converged & MountainHeight-normalized 4u elevations
+	Sediment     []float64 // CW * CH alluvial/colluvial sediment thickness [0..1+]
+	Uplift       []float64 // CW * CH tectonic uplift mask [0..1]
+	FlowArea     []float64 // CW * CH accumulated drainage catchment area
+	Recv         []int32   // CW * CH D8 downhill receiver (-1 = border outlet)
+	GullyMask    []float32 // CW * CH Order-0 dry highland gullies [0..1]
+	EstuaryMask  []float32 // CW * CH coastal embayment depression [0..1]
+	LakeOwner    []int16   // CW * CH lake ID (0 = none, 1..N = lake ID)
+	ChannelMask  []int16   // CW * CH river BranchID (>0 = river, 0 = dry)
+	ChannelDepth []float32 // CW * CH physical thalweg water depth (m) for depth-driven Stage 4 mobility
 
 	Rivers      []gmRiver
-	Brooks      []gmBrook
 	Lakes       []gmLake
 	Islands     []gmIsland
 	Oxbows      []gmOxbow
-	Fords       []gmFord
 	Confluences []gmConfluence
 }
 
@@ -161,9 +154,11 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 	n := cw * ch
 	wl := cfg.WaterLevel
 	if wl <= 0 {
-		wl = 2.0
+		wl = geomorphDefaultWaterLevel
 	}
-	baseH := wl + 2.0
+	// Base-level alluvial plain sits just above WaterLevel (+0.45..1.35m) so lowland rivers flow
+	// across flat European floodplains rather than incised trenches; true relief comes from landforms!
+	baseH := wl + 0.45
 
 	// Resolve concrete WaterStyle ("none", "rivers", "lakes", "mixed", "estuary")
 	style := p.WaterStyle
@@ -218,8 +213,9 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 		Recv:        make([]int32, n),
 		GullyMask:   make([]float32, n),
 		EstuaryMask: make([]float32, n),
-		LakeOwner:   make([]int16, n),
-		ChannelMask: make([]int16, n),
+		LakeOwner:    make([]int16, n),
+		ChannelMask:  make([]int16, n),
+		ChannelDepth: make([]float32, n),
 	}
 
 	// --- STAGE 1: Tectonic Macro-Structure, Cuesta Uplift & Caprock Resistance ---
@@ -257,8 +253,9 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 			downProj := (dx*tiltDir.X + dy*tiltDir.Y) / (mapDiag * 0.68)
 			acrossProj := (dx*tiltPerp.X + dy*tiltPerp.Y) / (mapDiag * 0.68)
 
-			// Gentle bowl-like watershed base plane tilted toward the outlet edge
-			bg := baseH + (0.5-downProj)*2.4 + math.Abs(acrossProj)*0.65
+			// Gentle alluvial base-level plane tilted subtly toward the outlet edge (+0.45..1.55m above WaterLevel)
+			// so Priority-Flood D8 drains cleanly without lifting lowland floodplains 4-5m above water!
+			bg := baseH + (0.5-downProj)*0.85 + math.Abs(acrossProj)*0.45
 			baseGrad[idx] = bg
 
 			// Estuary coastal bay depression along +TiltDir border
@@ -332,9 +329,16 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 			u = math.Pow(u, mesaPow)
 		}
 		gh.Uplift[i] = u
-		gh.Elev[i] = baseGrad[i] + u*rawPeakAmp*0.55
+		// Subtle rolling interfluve hills (0.0..1.6m) away from estuary keep flat maps gently undulating
+		// while high-discharge river valleys erode cleanly down to active floodplain base level!
+		interfluve := 0.0
+		if u < 0.05 && gh.EstuaryMask[i] < 0.05 {
+			interfluve = math.Max(0, rawTect[i]-0.35) * vec.Lerp(1.8, 0.7, p.Erosion)
+		}
+		gh.Elev[i] = baseGrad[i] + interfluve + u*rawPeakAmp*0.55
 		if gh.EstuaryMask[i] > 0.05 {
-			gh.Elev[i] = vec.Lerp(gh.Elev[i], wl-2.3, float64(gh.EstuaryMask[i]))
+			estDepth := math.Min(wl-0.35, 4.8)
+			gh.Elev[i] = vec.Lerp(gh.Elev[i], wl-estDepth, float64(gh.EstuaryMask[i]))
 		}
 		// Caprock strata: low Erosion gives hard resistant mesa tops so FastScape carves around plateaus
 		strata := 0.78 + 0.44*(0.5+0.5*FBM2D(wx*0.007, wy*0.007, seedStrata, 2))
@@ -457,7 +461,7 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 				rx:    baseR,
 				ry:    baseR * rng.Range(0.62, 0.92),
 				angle: rng.Range(0, math.Pi),
-				depth: vec.Lerp(2.1, 3.3, p.WaterAmount),
+				depth: math.Min(wl-0.40, vec.Lerp(2.2, 5.2, p.WaterAmount)*rng.Range(0.78, 1.15)),
 			})
 		}
 	}
@@ -563,12 +567,13 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 				}
 				idx := gy*cw + gx
 				if gh.EstuaryMask[idx] > 0.35 {
-					gh.Elev[idx] = wl - 2.3*float64(gh.EstuaryMask[idx])
-				} else if gh.Uplift[idx] < 0.05 && gh.Elev[idx] > wl+0.45 {
+					estDepth := math.Min(wl-0.35, 4.8)
+					gh.Elev[idx] = wl - estDepth*float64(gh.EstuaryMask[idx])
+				} else if gh.Uplift[idx] < 0.05 && gh.Elev[idx] > wl+0.42 {
 					wx, wy := (float64(gx)+0.5)*gmCellSize, (float64(gy)+0.5)*gmCellSize
 					downProj := ((wx-cxMid)*tiltDir.X + (wy-cyMid)*tiltDir.Y) / (mapDiag * 0.5)
 					if downProj > 0.22 {
-						gh.Elev[idx] = wl + 0.38
+						gh.Elev[idx] = wl + 0.34
 					}
 				}
 			}
@@ -607,9 +612,9 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 			c := kf[i] * dt * math.Pow(gh.FlowArea[i], 0.45) / dist
 			oldH := gh.Elev[i]
 			newH := (oldH + gh.Uplift[i]*upliftStep + c*gh.Elev[r]) / (1.0 + c)
-			// Base-level anchor: never incise terrestrial valleys wildly below WaterLevel + 0.15 outside lakes/estuary
-			minFloor := wl + 0.12
-			if carvedProtoLakes && oldH < wl+0.12 {
+			// Base-level anchor: never incise terrestrial valleys wildly below active floodplain (+0.26m) outside lakes/estuary
+			minFloor := wl + 0.26
+			if carvedProtoLakes && oldH < wl+0.26 {
 				minFloor = oldH
 			}
 			if newH < minFloor {
@@ -620,6 +625,12 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 			// Deposit fraction of eroded hillslope colluvium into lower-slope valley floors
 			if eroded > 0 && gh.Recv[r] >= 0 && gh.Uplift[r] < 0.25 {
 				gh.Sediment[r] = math.Min(1.5, gh.Sediment[r]+eroded*0.18)
+			}
+			// Alluvial floodplain aggradation: high-discharge low-uplift valleys accumulate alluvial sediment
+			// proportional to Erosion, naturally widening flat European floodplains in Stage 2!
+			if gh.FlowArea[i] > float64(W*H)*0.014 && gh.Uplift[i] < 0.16 && (!carvedProtoLakes || gh.Elev[i] > wl+0.22) {
+				sedAdd := 0.06 * (0.40 + 0.90*p.Erosion)
+				gh.Sediment[i] = math.Min(1.5, gh.Sediment[i]+sedAdd)
 			}
 		}
 
@@ -635,12 +646,19 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 				h0 := gh.Elev[idx]
 				avg := 0.25 * (gh.Elev[idx-1] + gh.Elev[idx+1] + gh.Elev[idx-cw] + gh.Elev[idx+cw])
 				lap := avg - h0
-				// Stronger smoothing in sediment-filled valleys -> broad flat tank-friendly floodplains!
-				locDiff := diffRate * (1.0 + 0.85*math.Min(1.0, gh.Sediment[idx]))
+				// Stronger smoothing in sediment-filled valleys -> broad flat tank-friendly European floodplains!
+				locDiff := diffRate * (1.0 + vec.Lerp(0.55, 1.45, p.Erosion)*math.Min(1.2, gh.Sediment[idx]))
 				if gh.Uplift[idx] > 0.4 && p.Erosion < 0.4 {
 					locDiff *= 0.45 // keep mesa/cuesta scarps crisp
 				}
 				nh := h0 + lap*locDiff
+				// Spread alluvial sediment laterally across low-uplift valley bottoms during diffusion
+				if gh.Uplift[idx] < 0.18 {
+					maxNSed := math.Max(math.Max(gh.Sediment[idx-1], gh.Sediment[idx+1]), math.Max(gh.Sediment[idx-cw], gh.Sediment[idx+cw]))
+					if maxNSed > gh.Sediment[idx] {
+						gh.Sediment[idx] = vec.Lerp(gh.Sediment[idx], maxNSed, 0.14+0.22*p.Erosion)
+					}
+				}
 				if lap > 0.04 {
 					gh.Sediment[idx] = math.Min(1.5, gh.Sediment[idx]+lap*0.22)
 				}
@@ -820,7 +838,7 @@ func (gh *geomorphHydro) extractLakes(p GenerateParams, protoLakes []gmProtoLake
 				ID:        nextID,
 				Center:    center,
 				Radius:    rad,
-				Depth:     vec.Clamp(gh.WaterLevel-minElev, 1.9, 3.4),
+				Depth:     vec.Clamp(gh.WaterLevel-minElev, 1.8, math.Min(5.8, gh.WaterLevel-0.35)),
 				SpillElev: gh.WaterLevel,
 				ShoreType: shore,
 				HasOutlet: len(cells) >= 42 && (gh.WaterStyle == "mixed" || rng.Chance(0.55)),
@@ -877,14 +895,17 @@ func pickLakeShoreType(lakeIdx int, meanUplift, humidity, rockAmount float64, rn
 	return "grassy"
 }
 
-// extractStreamsAndGullies extracts the 3-order dendritic stream tree directly from the converged
-// Priority-Flood receiver forest Recv[i] and drainage area FlowArea[i]:
-//   - Order 0: dry highland scree gullies (GullyMask)
-//   - Order 1: fordable perennial brooks with springheads (Brooks)
-//   - Order 2+: trunk rivers & major tributaries with Leopold–Maddock W ~ A^0.44 (Rivers)
+// extractStreamsAndGullies extracts a single unified dendritic river continuum directly from
+// the converged Priority-Flood receiver forest Recv[i] and drainage area FlowArea[i]:
+//   - Order 0: dry highland valleys & scree gullies (GullyMask) above the spring line
+//   - Unified River Continuum (gh.Rivers): continuous Leopold–Maddock & Hey–Thorne scaling
+//     W ~ Q^0.46, D ~ 0.145 * W^0.78 modulated by valley confinement and riffle–pool undulation,
+//     spanning narrow passable headwater rivers (W 5-9m, D 0.3-0.5m), selectively wadeable
+//     piedmont rivers (W 10-20m, riffles 0.4-0.9m, pools 1.2-2.0m), and deep lowland trunks (W 25-110m, D 2.2-5.8m).
 func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMixRNG) {
 	cw, ch := gh.CW, gh.CH
 	n := cw * ch
+	wl := gh.WaterLevel
 	mapArea := float64(gh.W * gh.H)
 	sizeScale := vec.Clamp(math.Sqrt(mapArea/(1024.0*1024.0)), 0.70, 1.85)
 
@@ -905,51 +926,109 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 		return
 	}
 
-	// Thresholds for Order 2+ rivers and Order 1 brooks
-	riverThresh := mapArea * vec.Lerp(0.11, 0.045, p.WaterAmount)
+	// Unified perennial river threshold (continuous from narrow upper streams to major trunk rivers!)
+	streamThresh := mapArea * vec.Lerp(0.036, 0.012, p.WaterAmount)
 	if gh.WaterStyle == "lakes" {
-		riverThresh = mapArea * 2.5 // lakes-only mode keeps only brooks/lake outlets, no huge trunk rivers
+		// Lakes-only style keeps spilling lake outlets and small feeder rivers without giant border trunks.
+		streamThresh = mapArea * vec.Lerp(0.048, 0.022, p.WaterAmount)
 	}
-	brookThresh := mapArea * vec.Lerp(0.032, 0.011, p.WaterAmount)
 
-	// Trace Order 2+ rivers starting from highest-area headwater sources down to outlets/lakes/existing trunks
 	type srcCell struct {
-		idx  int32
-		area float64
+		idx      int32
+		area     float64
+		isOutlet bool
+		isBorder bool
 	}
-	var riverStarts []srcCell
-	inDegRiver := make([]int, n)
+	var starts []srcCell
+
+	// Include spilling contour lake outlets first as natural river headwaters.
+	for _, lk := range gh.Lakes {
+		if lk.HasOutlet {
+			starts = append(starts, srcCell{
+				idx:      lk.SpillCell,
+				area:     gh.FlowArea[lk.SpillCell] + mapArea*0.032,
+				isOutlet: true,
+			})
+		}
+	}
+
+	inDeg := make([]int, n)
 	for i := 0; i < n; i++ {
-		if gh.FlowArea[i] >= riverThresh && gh.LakeOwner[i] == 0 && gh.EstuaryMask[i] < 0.65 {
+		if gh.FlowArea[i] >= streamThresh && gh.LakeOwner[i] == 0 && gh.EstuaryMask[i] < 0.65 {
 			r := gh.Recv[i]
-			if r >= 0 && gh.FlowArea[r] >= riverThresh {
-				inDegRiver[r]++
+			if r >= 0 && gh.FlowArea[r] >= streamThresh {
+				inDeg[r]++
 			}
 		}
 	}
 	for i := 0; i < n; i++ {
-		if gh.FlowArea[i] >= riverThresh && inDegRiver[i] == 0 && gh.LakeOwner[i] == 0 && gh.EstuaryMask[i] < 0.65 {
-			riverStarts = append(riverStarts, srcCell{idx: int32(i), area: gh.FlowArea[i]})
+		if gh.FlowArea[i] >= streamThresh && inDeg[i] == 0 && gh.LakeOwner[i] == 0 && gh.EstuaryMask[i] < 0.65 {
+			cx, cy := i%cw, i/cw
+			isBorder := cx <= 3 || cx >= cw-4 || cy <= 3 || cy >= ch-4
+			starts = append(starts, srcCell{
+				idx:      int32(i),
+				area:     gh.FlowArea[i],
+				isBorder: isBorder,
+			})
 		}
 	}
-	sort.Slice(riverStarts, func(i, j int) bool { return riverStarts[i].area > riverStarts[j].area })
+	sort.Slice(starts, func(i, j int) bool { return starts[i].area > starts[j].area })
 
 	nextBranchID := 1
-	maxRivers := 3
-	if gh.WaterStyle == "rivers" || gh.WaterStyle == "estuary" {
-		maxRivers = 4
+	maxRivers := clampInt(int(math.Round((3.5+4.5*p.WaterAmount)*sizeScale)), 3, 10)
+	if gh.WaterStyle == "lakes" {
+		maxRivers = clampInt(int(math.Round((2.0+2.5*p.WaterAmount)*sizeScale)), 2, 6)
 	}
-	// Width scaling calibrated so medium maps have ~18..34u wide rivers and huge maps reach ~70..110u full width!
 	hugeBoost := vec.Lerp(1.0, 2.25, vec.Smoothstep(1024.0, 1850.0, math.Sqrt(mapArea)))
 	widthScale := vec.Lerp(0.68, 1.45, p.WaterAmount) * sizeScale * hugeBoost
+	maxPossibleDepth := math.Max(1.6, wl-0.35)
 
-	for _, st := range riverStarts {
+	for _, st := range starts {
 		if len(gh.Rivers) >= maxRivers {
 			break
 		}
+		cur := st.idx
+
+		// Natural Piedmont Spring-Line Emergence:
+		// Because all wet rivers share horizontal Z = WaterLevel, interior headwaters high up inside
+		// steep mountain massifs descend first as Order-0 dry rocky gullies until reaching the piedmont
+		// spring line (Elev <= wl + 2.8m or low Uplift), preventing tiny streams from slicing deep canyons!
+		if !st.isBorder && !st.isOutlet {
+			advSteps := 0
+			for cur >= 0 && advSteps < cw+ch {
+				if gh.Elev[cur] <= wl+2.8 || gh.Uplift[cur] <= 0.22 || gh.ChannelMask[cur] > 0 || gh.LakeOwner[cur] > 0 {
+					break
+				}
+				if gh.GullyMask[cur] < 0.75 {
+					gh.GullyMask[cur] = 0.75
+				}
+				cur = gh.Recv[cur]
+				advSteps++
+			}
+			if cur < 0 || gh.ChannelMask[cur] > 0 {
+				continue
+			}
+		}
+
+		// Keep interior springheads well spaced so tributaries spread organically across the watershed.
+		scx, scy := int(cur)%cw, int(cur)/cw
+		startPos := vec.V2((float64(scx)+0.5)*gmCellSize, (float64(scy)+0.5)*gmCellSize)
+		if !st.isBorder && !st.isOutlet {
+			tooClose := false
+			for _, prev := range gh.Rivers {
+				if prev.HasSpring && prev.SpringPos.Dist(startPos) < 95.0 {
+					tooClose = true
+					break
+				}
+			}
+			if tooClose {
+				continue
+			}
+		}
+
 		var rawPts []vec.Vec2
 		var rawAreas []float64
-		cur := st.idx
+		var tracedCells []int32
 		parentBranch := -1
 		steps := 0
 		for cur >= 0 && steps < cw+ch {
@@ -958,15 +1037,15 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 			pt := vec.V2((float64(cx)+0.5)*gmCellSize, (float64(cy)+0.5)*gmCellSize)
 			rawPts = append(rawPts, pt)
 			rawAreas = append(rawAreas, gh.FlowArea[cur])
-			if existing := gh.ChannelMask[cur]; existing > 0 {
+			if existing := gh.ChannelMask[cur]; existing > 0 && len(rawPts) > 3 {
 				parentBranch = int(existing)
 				break
 			}
-			gh.ChannelMask[cur] = int16(nextBranchID)
+			tracedCells = append(tracedCells, cur)
 			if gh.EstuaryMask[cur] > 0.72 {
 				break
 			}
-			if gh.LakeOwner[cur] > 0 && len(rawPts) > 8 {
+			if gh.LakeOwner[cur] > 0 && len(rawPts) > 7 && !st.isOutlet {
 				break
 			}
 			next := gh.Recv[cur]
@@ -984,11 +1063,12 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 			}
 			cur = next
 		}
-		if len(rawPts) < 10 {
+		if len(rawPts) < 11 {
 			continue
 		}
-		// Extend river entry cleanly off the map border if it starts near an upland border edge!
-		if rawPts[0].X < 18 || rawPts[0].X > float64(gh.W-18) || rawPts[0].Y < 18 || rawPts[0].Y > float64(gh.H-18) {
+		// Extend river entry cleanly off the map border if it enters from an upland border edge!
+		entersBorder := rawPts[0].X < 18 || rawPts[0].X > float64(gh.W-18) || rawPts[0].Y < 18 || rawPts[0].Y > float64(gh.H-18)
+		if entersBorder {
 			inDir := rawPts[0].Sub(rawPts[minInt(len(rawPts)-1, 2)]).Norm()
 			rawPts = append([]vec.Vec2{rawPts[0].Add(inDir.Scale(14.0))}, rawPts...)
 			rawAreas = append([]float64{rawAreas[0]}, rawAreas...)
@@ -996,27 +1076,88 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 
 		// Smooth raw D8 staircase into fluid valley centerline (preserving endpoints & confluence)
 		smoothPts, smoothAreas := smoothPolylineWithScalar(rawPts, rawAreas, 3)
-		// Apply floodplain-constrained Kinoshita S-meandering where the valley floor is broad & flat!
-		smoothPts = gh.applyFloodplainMeanders(smoothPts, smoothAreas, p, rng, nextBranchID)
+		// Apply unified width-scaled, Erosion-driven Kinoshita S-meandering!
+		smoothPts = gh.applyRiverMeanders(smoothPts, smoothAreas, mapArea, widthScale, p, rng, nextBranchID)
 		smoothPts, smoothAreas = resamplePolylineWithScalar(smoothPts, smoothAreas, 7.0)
+		if len(smoothPts) < 6 {
+			continue
+		}
 
+		curvs := computeSignedCurvatures(smoothPts)
 		halfW := make([]float64, len(smoothPts))
 		depths := make([]float64, len(smoothPts))
-		for i, a := range smoothAreas {
-			// Leopold-Maddock hydraulic geometry: W ~ A^0.44, D ~ A^0.32
-			normA := math.Max(0.05, a/(mapArea*0.18))
-			hw := 10.5 * math.Pow(normA, 0.44) * widthScale
-			hw = vec.Clamp(hw, 7.5, 56.0)
-			if i > 0 && hw < halfW[i-1] {
-				hw = halfW[i-1] // strictly non-decreasing downstream hydraulic width!
-			}
-			halfW[i] = hw
-			depths[i] = vec.Clamp(1.55+0.95*math.Pow(normA, 0.32), 1.55, 3.10)
-		}
-		curvs := computeSignedCurvatures(smoothPts)
 
+		// Continuous Leopold-Maddock & Hey-Thorne hydraulic geometry + riffle-pool undulation:
+		//   - Narrow upper rivers (W 5-9m) -> D ~ 0.28-0.46m (naturally passable across most reaches!)
+		//   - Small piedmont rivers (W 10-20m) -> riffles 0.40-0.85m, pools 1.1-2.0m (selectively passable!)
+		//   - Medium-to-large trunk rivers (W 25-110m) -> D ~ 2.0-5.8m (deep non-passable barriers!)
+		cumS := 0.0
+		prevBaseHW := 0.0
+		rifflePhase := rng.Range(0, 2*math.Pi) + float64(nextBranchID)*1.61
+		for i, a := range smoothAreas {
+			if i > 0 {
+				cumS += smoothPts[i].Dist(smoothPts[i-1])
+			}
+			gx := clampInt(int(smoothPts[i].X/gmCellSize), 0, cw-1)
+			gy := clampInt(int(smoothPts[i].Y/gmCellSize), 0, ch-1)
+			cIdx := gy*cw + gx
+
+			normA := math.Max(0.012, a/(mapArea*0.16))
+			baseHW := 10.5 * math.Pow(normA, 0.46) * widthScale
+			if gh.WaterStyle == "lakes" {
+				baseHW = math.Min(baseHW, 10.5)
+			}
+			baseHW = vec.Clamp(baseHW, 2.6, 54.0)
+			if i > 0 && baseHW < prevBaseHW {
+				baseHW = prevBaseHW // strictly non-decreasing downstream baseline width (independent of local riffle bulges!)
+			}
+			prevBaseHW = baseHW
+
+			hw := baseHW
+			fullW := 2.0 * baseHW
+			// Empirical Hey & Thorne bankfull/thalweg depth scaling: D ~ 0.145 * W^0.78
+			dRegime := 0.145 * math.Pow(fullW, 0.78)
+
+			// Confinement & bedload control: confined/cohesive channels run slightly narrower & deeper;
+			// wide sediment-rich alluvial channels run slightly wider & shallower.
+			confine := vec.Clamp(gh.Uplift[cIdx]*1.6-gh.Sediment[cIdx]*0.35, -0.35, 0.45)
+			dRegime *= 1.0 + 0.22*confine
+
+			// Riffle-pool longitudinal modulation (strong on small/medium gravel rivers, damped on huge trunks):
+			//   - High curvature |curv| -> deep outer-bend pool
+			//   - Straight crossover (|curv| ~ 0) + periodic riffle spacing (~6*W) -> shallow wider riffle!
+			riffleAmp := 1.0 - vec.Smoothstep(18.0, 48.0, fullW)
+			riffleSpacing := math.Max(34.0, fullW*5.8)
+			wave := math.Sin(2.0*math.Pi*cumS/riffleSpacing + rifflePhase) // -1 = riffle, +1 = pool
+			absCurv := math.Abs(curvs[i])
+			poolBias := vec.Smoothstep(0.10, 0.55, absCurv)
+			// Combine curvature pool bias with periodic riffle-pool undulation
+			mod := 1.0 + riffleAmp*(0.28*wave+0.30*(poolBias-0.38))
+			if fullW < 10.5 {
+				// Narrow headwater rivers naturally run shallow/fordable along riffles & glides (0.28-0.46m),
+				// with occasional deeper bend pools (0.55-0.80m).
+				dRegime *= vec.Lerp(0.68, 1.0, vec.Smoothstep(5.5, 10.5, fullW))
+			}
+			d := dRegime * vec.Clamp(mod, 0.52, 1.48)
+
+			// Slightly widen channel (+10-15%) locally over shallow crossover riffles (physical mass conservation!)
+			if mod < 0.85 && fullW < 26.0 {
+				hw *= 1.0 + 0.14*(0.85-mod)/0.33
+			}
+
+			halfW[i] = vec.Clamp(hw, 2.6, 56.0)
+			depths[i] = vec.Clamp(d, 0.24, maxPossibleDepth)
+		}
+
+		// Stamp ChannelMask ONLY after river acceptance so rejected short traces never leave ghost branches!
+		for _, c := range tracedCells {
+			if gh.ChannelMask[c] == 0 {
+				gh.ChannelMask[c] = int16(nextBranchID)
+			}
+		}
+
+		// Record smooth confluence whenever this river joins a parent river branch!
 		if parentBranch > 0 && len(smoothPts) >= 3 {
-			// Record smooth confluence with parent trunk river
 			jPt := smoothPts[len(smoothPts)-1]
 			tDir := jPt.Sub(smoothPts[len(smoothPts)-2]).Norm()
 			for _, pr := range gh.Rivers {
@@ -1030,12 +1171,16 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 						MainHalfW: pr.HalfWidths[bestI],
 						TribHalfW: halfW[len(halfW)-1],
 						MainDepth: pr.Depths[bestI],
-						IsBrook:   false,
 					})
 					break
 				}
 			}
 		}
+
+		uphill := smoothPts[0].Sub(smoothPts[1]).Norm()
+		hasSpring := !st.isOutlet && !entersBorder &&
+			smoothPts[0].X > 26 && smoothPts[0].X < float64(gh.W-26) &&
+			smoothPts[0].Y > 26 && smoothPts[0].Y < float64(gh.H-26)
 
 		gh.Rivers = append(gh.Rivers, gmRiver{
 			BranchID:     nextBranchID,
@@ -1044,6 +1189,10 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 			HalfWidths:   halfW,
 			Depths:       depths,
 			Curvatures:   curvs,
+			IsOutlet:     st.isOutlet,
+			HasSpring:    hasSpring,
+			SpringPos:    smoothPts[0],
+			SpringUphill: uphill,
 		})
 		nextBranchID++
 	}
@@ -1053,203 +1202,87 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 		gh.addEstuaryDistributaries(&nextBranchID, rng)
 	}
 
-	// Order 1: Fordable perennial brooks (from springheads A == brookThresh + spilling contour lakes!)
-	wantBrooks := clampInt(int(math.Round((2.0+3.5*p.WaterAmount)*sizeScale)), 1, 7)
-	var brookStarts []struct {
-		idx      int32
-		area     float64
-		isOutlet bool
-	}
-	for _, lk := range gh.Lakes {
-		if lk.HasOutlet {
-			brookStarts = append(brookStarts, struct {
-				idx      int32
-				area     float64
-				isOutlet bool
-			}{idx: lk.SpillCell, area: gh.FlowArea[lk.SpillCell] + mapArea*0.04, isOutlet: true})
-		}
-	}
-	inDegBrook := make([]int, n)
-	for i := 0; i < n; i++ {
-		if gh.FlowArea[i] >= brookThresh && gh.ChannelMask[i] == 0 {
-			r := gh.Recv[i]
-			if r >= 0 && gh.FlowArea[r] >= brookThresh {
-				inDegBrook[r]++
-			}
-		}
-	}
-	for i := 0; i < n; i++ {
-		if gh.FlowArea[i] >= brookThresh && inDegBrook[i] == 0 && gh.ChannelMask[i] == 0 && gh.LakeOwner[i] == 0 && gh.EstuaryMask[i] < 0.2 {
-			brookStarts = append(brookStarts, struct {
-				idx      int32
-				area     float64
-				isOutlet bool
-			}{idx: int32(i), area: gh.FlowArea[i], isOutlet: false})
-		}
-	}
-	sort.Slice(brookStarts, func(i, j int) bool { return brookStarts[i].area > brookStarts[j].area })
-
-	brookID := -1
-	for _, bs := range brookStarts {
-		if len(gh.Brooks) >= wantBrooks {
-			break
-		}
-		var rawPts []vec.Vec2
-		cur := bs.idx
-		steps := 0
-		for cur >= 0 && steps < cw+ch {
-			steps++
-			cx, cy := int(cur)%cw, int(cur)/cw
-			pt := vec.V2((float64(cx)+0.5)*gmCellSize, (float64(cy)+0.5)*gmCellSize)
-			rawPts = append(rawPts, pt)
-			if existing := gh.ChannelMask[cur]; existing != 0 && len(rawPts) > 3 {
-				break
-			}
-			if gh.ChannelMask[cur] == 0 {
-				gh.ChannelMask[cur] = int16(brookID)
-			}
-			if gh.LakeOwner[cur] > 0 && len(rawPts) > 6 && !bs.isOutlet {
-				break
-			}
-			if gh.EstuaryMask[cur] > 0.65 {
-				break
-			}
-			next := gh.Recv[cur]
-			if next < 0 {
-				// Extend cleanly through the outer border so brooks exit the map edge square.
-				extDir := pt.Sub(rawPts[maxInt(0, len(rawPts)-2)])
-				if extDir.LenSq() < 1e-4 {
-					extDir = gh.TiltDir
-				} else {
-					extDir = extDir.Norm()
+	// Rasterize continuous 4u ChannelDepth & ChannelMask from all final smoothed/meandered rivers
+	// so Stage 4's depth-driven geodesic mobility grid sees exact river widths & depths!
+	clear(gh.ChannelMask)
+	clear(gh.ChannelDepth)
+	for _, rv := range gh.Rivers {
+		for i := 0; i < len(rv.Points); i++ {
+			pt := rv.Points[i]
+			r := rv.HalfWidths[i] + 2.0
+			dep := float32(rv.Depths[i])
+			gx0 := clampInt(int((pt.X-r)/gmCellSize), 0, cw-1)
+			gx1 := clampInt(int((pt.X+r)/gmCellSize), 0, cw-1)
+			gy0 := clampInt(int((pt.Y-r)/gmCellSize), 0, ch-1)
+			gy1 := clampInt(int((pt.Y+r)/gmCellSize), 0, ch-1)
+			r2 := r * r
+			for gy := gy0; gy <= gy1; gy++ {
+				wy := (float64(gy) + 0.5) * gmCellSize
+				for gx := gx0; gx <= gx1; gx++ {
+					wx := (float64(gx) + 0.5) * gmCellSize
+					if (wx-pt.X)*(wx-pt.X)+(wy-pt.Y)*(wy-pt.Y) <= r2 {
+						cIdx := gy*cw + gx
+						if dep > gh.ChannelDepth[cIdx] {
+							gh.ChannelDepth[cIdx] = dep
+							gh.ChannelMask[cIdx] = int16(rv.BranchID)
+						}
+					}
 				}
-				rawPts = append(rawPts, pt.Add(extDir.Scale(12.0)))
-				break
-			}
-			cur = next
-		}
-		if len(rawPts) < 12 {
-			continue
-		}
-		// Keep springs well spaced so brooks spread across the landscape
-		springPos := rawPts[0]
-		tooClose := false
-		for _, prev := range gh.Brooks {
-			if prev.SpringPos.Dist(springPos) < 110.0 {
-				tooClose = true
-				break
 			}
 		}
-		if tooClose {
-			continue
-		}
-		pts := smoothPolylineOnly(rawPts, 3)
-		pts = gh.applyBrookMeanders(pts, p, rng, brookID)
-		pts = resamplePolylineOnly(pts, 6.5)
-		if len(pts) < 6 {
-			continue
-		}
-		uphill := pts[0].Sub(pts[1]).Norm()
-		hasSpring := !bs.isOutlet && springPos.X > 28 && springPos.X < float64(gh.W-28) && springPos.Y > 28 && springPos.Y < float64(gh.H-28)
-		gh.Brooks = append(gh.Brooks, gmBrook{
-			BranchID:     brookID,
-			Points:       pts,
-			HalfWidth:    vec.Lerp(3.2, 4.8, p.WaterAmount),
-			Depth:        0.42, // fordable perennial brook (all classes XS..XL wade cleanly!)
-			SpringPos:    pts[0],
-			SpringUphill: uphill,
-			HasSpring:    hasSpring,
-			IsOutlet:     bs.isOutlet,
-		})
-		brookID--
 	}
 }
 
-func (gh *geomorphHydro) applyFloodplainMeanders(pts []vec.Vec2, areas []float64, p GenerateParams, rng *splitMixRNG, branchID int) []vec.Vec2 {
-	if len(pts) < 10 {
-		return pts
-	}
-	out := make([]vec.Vec2, len(pts))
-	copy(out, pts)
-	// Meander amplitude grows in broad flat eroded floodplains (Erosion -> 1.0) and shrinks in narrow mountain gorges!
-	baseAmp := vec.Lerp(6.0, 26.0, p.Erosion) * vec.Lerp(0.75, 1.25, p.FeatureScale)
-	waveLen := vec.Lerp(110.0, 220.0, p.FeatureScale)
-	phase0 := rng.Range(0, 2*math.Pi) + float64(branchID)*1.37
-	cumDist := 0.0
-	for i := 2; i < len(pts)-2; i++ {
-		cumDist += pts[i].Dist(pts[i-1])
-		// Keep ends pinned cleanly at borders & confluences
-		endFade := vec.Smoothstep(0.0, 0.14, float64(i)/float64(len(pts)-1)) *
-			vec.Smoothstep(0.0, 0.14, float64(len(pts)-1-i)/float64(len(pts)-1))
-		if endFade <= 0.01 {
-			continue
-		}
-		// Check local valley flatness (low uplift -> broad floodplain; high uplift -> straight gorge!)
-		gx := clampInt(int(pts[i].X/gmCellSize), 0, gh.CW-1)
-		gy := clampInt(int(pts[i].Y/gmCellSize), 0, gh.CH-1)
-		idx := gy*gh.CW + gx
-		plainFactor := 1.0 - vec.Smoothstep(0.04, 0.28, gh.Uplift[idx])
-		if plainFactor <= 0.05 || gh.EstuaryMask[idx] > 0.3 {
-			continue
-		}
-		tan := pts[i+1].Sub(pts[i-1]).Norm()
-		perp := vec.V2(-tan.Y, tan.X)
-		// Kinoshita skewed-sine meander waveform (slight asymmetric sweep)
-		th := 2.0*math.Pi*cumDist/waveLen + phase0
-		wave := math.Sin(th) + 0.18*math.Sin(3.0*th-0.55)
-		disp := wave * baseAmp * plainFactor * endFade
-		cand := pts[i].Add(perp.Scale(disp))
-		// Clamp inside map and avoid pushing into steep mountain walls or lakes
-		cand.X = vec.Clamp(cand.X, 24, float64(gh.W-24))
-		cand.Y = vec.Clamp(cand.Y, 24, float64(gh.H-24))
-		cgx := clampInt(int(cand.X/gmCellSize), 0, gh.CW-1)
-		cgy := clampInt(int(cand.Y/gmCellSize), 0, gh.CH-1)
-		if gh.Uplift[cgy*gh.CW+cgx] < 0.24 && gh.LakeOwner[cgy*gh.CW+cgx] == 0 {
-			out[i] = cand
-		}
-	}
-	return smoothPolylineOnly(out, 2)
-}
-
-// applyBrookMeanders adds slope-damped organic sinuosity to Order-1 brooks so lowland streams
-// wind naturally through meadows instead of tracing 45-degree D8 grid diagonals, while staying
-// disciplined in steep mountain valleys and pinned cleanly at springheads & mouths.
-func (gh *geomorphHydro) applyBrookMeanders(pts []vec.Vec2, p GenerateParams, rng *splitMixRNG, brookID int) []vec.Vec2 {
+// applyRiverMeanders adds unified width-scaled, Erosion-driven Kinoshita S-meandering across the
+// entire river continuum. Wavelength scales with local channel width (~10*W), amplitude grows with
+// Erosion and valley openness, and outer bends are allowed to sweep up against hill toes (Uplift < 0.42)
+// so undercut wooded/rocky valley bluffs form naturally alongside flat opposite floodplains!
+func (gh *geomorphHydro) applyRiverMeanders(pts []vec.Vec2, areas []float64, mapArea, widthScale float64, p GenerateParams, rng *splitMixRNG, branchID int) []vec.Vec2 {
 	if len(pts) < 8 {
 		return pts
 	}
 	out := make([]vec.Vec2, len(pts))
 	copy(out, pts)
-	baseAmp := vec.Lerp(5.5, 14.5, p.Erosion) * vec.Lerp(0.80, 1.20, p.FeatureScale)
-	waveLen := vec.Lerp(52.0, 94.0, p.FeatureScale)
-	phase0 := rng.Range(0, 2*math.Pi) + float64(-brookID)*1.91
-	phase1 := rng.Range(0, 2*math.Pi) + float64(-brookID)*0.73
+
+	// Characteristic channel width sets physical meander wavelength (~9.5 * W)
+	midA := areas[len(areas)/2]
+	normA := math.Max(0.015, midA/(mapArea*0.16))
+	charW := 2.0 * vec.Clamp(10.5*math.Pow(normA, 0.46)*widthScale, 2.8, 42.0)
+	waveLen := vec.Clamp(charW*9.2, 54.0, 225.0) * vec.Lerp(0.80, 1.22, p.FeatureScale)
+	baseAmp := vec.Clamp(charW*vec.Lerp(0.65, 1.85, p.Erosion), 5.5, 32.0) * vec.Lerp(0.80, 1.22, p.FeatureScale)
+
+	phase0 := rng.Range(0, 2*math.Pi) + float64(branchID)*1.37
+	phase1 := rng.Range(0, 2*math.Pi) + float64(branchID)*0.73
 	cumDist := 0.0
 	for i := 2; i < len(pts)-2; i++ {
 		cumDist += pts[i].Dist(pts[i-1])
-		endFade := vec.Smoothstep(0.0, 0.16, float64(i)/float64(len(pts)-1)) *
-			vec.Smoothstep(0.0, 0.16, float64(len(pts)-1-i)/float64(len(pts)-1))
+		// Keep ends pinned cleanly at borders, springheads & confluences
+		endFade := vec.Smoothstep(0.0, 0.14, float64(i)/float64(len(pts)-1)) *
+			vec.Smoothstep(0.0, 0.14, float64(len(pts)-1-i)/float64(len(pts)-1))
 		if endFade <= 0.01 {
 			continue
 		}
 		gx := clampInt(int(pts[i].X/gmCellSize), 0, gh.CW-1)
 		gy := clampInt(int(pts[i].Y/gmCellSize), 0, gh.CH-1)
 		idx := gy*gh.CW + gx
-		plainFactor := 1.0 - vec.Smoothstep(0.05, 0.30, gh.Uplift[idx])
-		if plainFactor <= 0.08 || gh.EstuaryMask[idx] > 0.25 {
+		// Allow meanders to remain active in rolling piedmont valleys and sweep against hill toes (Uplift < 0.44),
+		// damping smoothly only inside deep high-uplift mountain gorges!
+		plainFactor := 1.0 - vec.Smoothstep(0.14, 0.46, gh.Uplift[idx])
+		if plainFactor <= 0.05 || gh.EstuaryMask[idx] > 0.3 {
 			continue
 		}
 		tan := pts[i+1].Sub(pts[i-1]).Norm()
 		perp := vec.V2(-tan.Y, tan.X)
 		th := 2.0*math.Pi*cumDist/waveLen + phase0
-		wave := 0.78*math.Sin(th) + 0.28*math.Sin(1.73*th+phase1)
+		wave := 0.82*math.Sin(th) + 0.18*math.Sin(3.0*th-0.55) + 0.12*math.Sin(1.73*th+phase1)
 		disp := wave * baseAmp * plainFactor * endFade
 		cand := pts[i].Add(perp.Scale(disp))
-		cand.X = vec.Clamp(cand.X, 16, float64(gh.W-16))
-		cand.Y = vec.Clamp(cand.Y, 16, float64(gh.H-16))
+		cand.X = vec.Clamp(cand.X, 20, float64(gh.W-20))
+		cand.Y = vec.Clamp(cand.Y, 20, float64(gh.H-20))
 		cgx := clampInt(int(cand.X/gmCellSize), 0, gh.CW-1)
 		cgy := clampInt(int(cand.Y/gmCellSize), 0, gh.CH-1)
-		if gh.Uplift[cgy*gh.CW+cgx] < 0.28 && gh.LakeOwner[cgy*gh.CW+cgx] == 0 {
+		// Permit outer bends to press right up to hill flanks (Uplift < 0.42) while avoiding lakes & peaks
+		if gh.Uplift[cgy*gh.CW+cgx] < 0.42 && gh.LakeOwner[cgy*gh.CW+cgx] == 0 {
 			out[i] = cand
 		}
 	}
@@ -1288,7 +1321,7 @@ func (gh *geomorphHydro) addEstuaryDistributaries(nextBranchID *int, rng *splitM
 			dPts = append(dPts, pt)
 			hw := vec.Lerp(main.HalfWidths[forkIdx]*0.55, main.HalfWidths[len(main.Points)-1]*0.72, u)
 			dHW = append(dHW, math.Max(8.5, hw))
-			dDep = append(dDep, vec.Lerp(1.65, 2.35, u))
+			dDep = append(dDep, math.Min(gh.WaterLevel-0.40, vec.Lerp(2.1, 4.2, u)))
 		}
 		gh.Rivers = append(gh.Rivers, gmRiver{
 			BranchID:       *nextBranchID,
@@ -1299,24 +1332,30 @@ func (gh *geomorphHydro) addEstuaryDistributaries(nextBranchID *int, rng *splitM
 			Curvatures:     computeSignedCurvatures(dPts),
 			IsDistributary: true,
 		})
-		// Add a vegetated delta shoal island nestled between the main trunk and distributary!
+		// Add a large playable delta island nestled between the main trunk and distributary (no tiny decorative shoals).
 		islCenter := forkPt.Add(dir.Scale(span * 0.56)).Add(perp.Scale(spread * 0.44))
-		gh.Islands = append(gh.Islands, gmIsland{
-			Center:    islCenter,
-			Dir:       dir,
-			HalfLen:   vec.Clamp(span*0.24, 24.0, 56.0),
-			HalfWidth: vec.Clamp(math.Abs(spread)*0.30, 12.0, 26.0),
-			Playable:  span >= 140.0,
-			IsDelta:   true,
-			BranchID:  *nextBranchID,
-		})
+		if span >= 140.0 && islCenter.X >= 65 && islCenter.X <= float64(gh.W-65) &&
+			islCenter.Y >= 65 && islCenter.Y <= float64(gh.H-65) {
+			igx := clampInt(int(islCenter.X/gmCellSize), 0, gh.CW-1)
+			igy := clampInt(int(islCenter.Y/gmCellSize), 0, gh.CH-1)
+			if gh.LakeOwner[igy*gh.CW+igx] == 0 {
+				gh.Islands = append(gh.Islands, gmIsland{
+					Center:    islCenter,
+					Dir:       dir,
+					HalfLen:   vec.Clamp(span*0.24, 28.0, 56.0),
+					HalfWidth: vec.Clamp(math.Abs(spread)*0.32, 16.0, 26.0),
+					Playable:  true,
+					IsDelta:   true,
+					BranchID:  *nextBranchID,
+				})
+			}
+		}
 		*nextBranchID++
 	}
 }
 
 // extractFloodplainFeatures creates occasional large playable bifurcated river-trunk islands
-// (linked by shallow wading fords!), smaller scenic vegetated eyots, detached ~140-deg cutoff
-// oxbows, and 1-2 tactical wading fords across main trunk rivers.
+// (bridged via Stage 7 country bridges) and detached ~140-deg cutoff oxbows on strong meanders.
 func (gh *geomorphHydro) extractFloodplainFeatures(p GenerateParams, rng *splitMixRNG) {
 	if len(gh.Rivers) == 0 {
 		return
@@ -1326,8 +1365,11 @@ func (gh *geomorphHydro) extractFloodplainFeatures(p GenerateParams, rng *splitM
 		return
 	}
 
-	// 1. Occasional large playable bifurcated river-trunk island (on medium/large/huge maps with wide trunk!)
+	// 1. Occasional large playable bifurcated river-trunk island (on medium/large/huge maps on a
+	//    wide, gentle, confluence-free, lake-free lowland reach!)
 	if gh.W >= 1024 && len(main.Points) >= 24 && p.WaterAmount >= 0.35 && rng.Chance(vec.Lerp(0.45, 0.85, p.Erosion)) {
+		hl := vec.Clamp(vec.Lerp(34.0, 68.0, float64(gh.W-1024)/1024.0), 34.0, 70.0)
+		hw := vec.Clamp(hl*0.52, 20.0, 38.0)
 		bestIdx := -1
 		bestScore := -1.0
 		for i := len(main.Points) / 4; i < (len(main.Points)*3)/4; i++ {
@@ -1335,12 +1377,34 @@ func (gh *geomorphHydro) extractFloodplainFeatures(p GenerateParams, rng *splitM
 			if pt.X < 140 || pt.X > float64(gh.W-140) || pt.Y < 140 || pt.Y > float64(gh.H-140) {
 				continue
 			}
+			if math.Abs(main.Curvatures[i]) > 0.28 {
+				continue
+			}
 			gx, gy := clampInt(int(pt.X/gmCellSize), 0, gh.CW-1), clampInt(int(pt.Y/gmCellSize), 0, gh.CH-1)
-			if gh.Uplift[gy*gh.CW+gx] > 0.15 || gh.EstuaryMask[gy*gh.CW+gx] > 0.1 {
+			if gh.Uplift[gy*gh.CW+gx] > 0.14 || gh.EstuaryMask[gy*gh.CW+gx] > 0.08 || gh.LakeOwner[gy*gh.CW+gx] > 0 {
+				continue
+			}
+			clearFeat := true
+			for _, cf := range gh.Confluences {
+				if pt.Dist(cf.Pos) < hl+65.0 {
+					clearFeat = false
+					break
+				}
+			}
+			if !clearFeat {
+				continue
+			}
+			for _, lk := range gh.Lakes {
+				if pt.Dist(lk.Center) < lk.Radius+hl+45.0 {
+					clearFeat = false
+					break
+				}
+			}
+			if !clearFeat {
 				continue
 			}
 			// Prefer low curvature & wider lowland reaches
-			sc := main.HalfWidths[i] - math.Abs(main.Curvatures[i])*12.0 + rng.Range(0, 2.0)
+			sc := main.HalfWidths[i] - math.Abs(main.Curvatures[i])*16.0 + rng.Range(0, 2.0)
 			if sc > bestScore {
 				bestScore = sc
 				bestIdx = i
@@ -1349,9 +1413,6 @@ func (gh *geomorphHydro) extractFloodplainFeatures(p GenerateParams, rng *splitM
 		if bestIdx >= 0 {
 			center := main.Points[bestIdx]
 			dir := polyTangentAt(main.Points, bestIdx)
-			perp := vec.V2(-dir.Y, dir.X)
-			hl := vec.Clamp(vec.Lerp(34.0, 68.0, float64(gh.W-1024)/1024.0), 34.0, 70.0)
-			hw := vec.Clamp(hl*0.52, 20.0, 38.0)
 			gh.Islands = append(gh.Islands, gmIsland{
 				Center:    center,
 				Dir:       dir,
@@ -1360,53 +1421,12 @@ func (gh *geomorphHydro) extractFloodplainFeatures(p GenerateParams, rng *splitM
 				Playable:  true,
 				BranchID:  main.BranchID,
 			})
-			// Link both flanks of the playable island to the outer riverbanks via shallow gravel wading fords!
-			chanHW := math.Max(10.0, main.HalfWidths[bestIdx]*0.68)
-			for _, side := range [2]float64{-1, 1} {
-				fordPos := center.Add(perp.Scale(side * (hw + chanHW*0.85)))
-				gh.Fords = append(gh.Fords, gmFord{
-					Pos:       fordPos,
-					Tangent:   dir,
-					Normal:    perp,
-					HalfWidth: chanHW + 6.0,
-					LaneHalfW: 9.5,
-					Depth:     0.44, // universal wading ford (even wheeled units & XL tanks enter the island!)
-					BranchID:  main.BranchID,
-					ForIsland: true,
-				})
-			}
+			// Playable islands in deep rivers are linked via country bridges in Stage 7 (connectPlayableIslands),
+			// keeping deep rivers strictly bridge-only!
 		}
 	}
 
-	// 2. 1-2 smaller scenic mid-river eyots on wide straight/gentle reaches
-	for _, frac := range []float64{0.32, 0.72} {
-		idx := clampInt(int(float64(len(main.Points)-1)*frac), 4, len(main.Points)-5)
-		if main.HalfWidths[idx] < 13.5 {
-			continue
-		}
-		pt := main.Points[idx]
-		tooClose := false
-		for _, isl := range gh.Islands {
-			if isl.Center.Dist(pt) < isl.HalfLen+55.0 {
-				tooClose = true
-				break
-			}
-		}
-		if tooClose {
-			continue
-		}
-		dir := polyTangentAt(main.Points, idx)
-		gh.Islands = append(gh.Islands, gmIsland{
-			Center:    pt,
-			Dir:       dir,
-			HalfLen:   vec.Clamp(main.HalfWidths[idx]*1.35, 11.0, 26.0),
-			HalfWidth: vec.Clamp(main.HalfWidths[idx]*0.34, 4.5, 10.5),
-			Playable:  false,
-			BranchID:  main.BranchID,
-		})
-	}
-
-	// 3. 1-2 detached ~140-deg C-shaped cutoff oxbows on strong floodplain meanders (>= 13u clear dry levee!)
+	// 2. 1-2 detached ~140-deg C-shaped cutoff oxbows on strong floodplain meanders (>= 13u clear dry levee!)
 	if p.Erosion >= 0.30 {
 		maxOxbows := 1
 		if gh.W >= 1536 && p.Erosion >= 0.55 {
@@ -1457,45 +1477,13 @@ func (gh *geomorphHydro) extractFloodplainFeatures(p GenerateParams, rng *splitM
 				Dir:      outDir,
 				ArcR:     arcR,
 				TubeHalf: tubeHalf,
-				Depth:    1.15,
+				Depth:    math.Min(gh.WaterLevel-0.50, 1.85),
 			})
 		}
 	}
 
-	// 4. 1-2 natural shallow gravel wading fords across main river (clear of islands & confluences)
-	for _, frac := range []float64{0.25, 0.78} {
-		idx := clampInt(int(float64(len(main.Points)-1)*frac), 4, len(main.Points)-5)
-		pt := main.Points[idx]
-		if pt.X < 90 || pt.X > float64(gh.W-90) || pt.Y < 90 || pt.Y > float64(gh.H-90) {
-			continue
-		}
-		clear := true
-		for _, isl := range gh.Islands {
-			if isl.Center.Dist(pt) < isl.HalfLen+40.0 {
-				clear = false
-				break
-			}
-		}
-		for _, cf := range gh.Confluences {
-			if cf.Pos.Dist(pt) < 55.0 {
-				clear = false
-				break
-			}
-		}
-		if !clear {
-			continue
-		}
-		tan := polyTangentAt(main.Points, idx)
-		gh.Fords = append(gh.Fords, gmFord{
-			Pos:       pt,
-			Tangent:   tan,
-			Normal:    vec.V2(-tan.Y, tan.X),
-			HalfWidth: main.HalfWidths[idx] + 8.0,
-			LaneHalfW: 10.5,
-			Depth:     0.44,
-			BranchID:  main.BranchID,
-		})
-	}
+	// Deep trunk rivers are strictly bridge-only (no artificial wading fords carved across deep channels);
+	// natural passable crossings occur organically on narrow upper rivers and shallow riffles!
 }
 
 // --- Polyline geometry helpers local to geomorph ---

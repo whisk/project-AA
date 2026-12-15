@@ -75,13 +75,51 @@ func loadGeomorphMobilityProfiles(cfg RefineConfig) [gmNumMobilityProfiles]gmMob
 		robotMult = 1.35
 	}
 
+	// Derive live per-locomotion wading limits directly from units.json (*0.88 NavGrid safety factor)
+	// so intermediate river reaches (0.5..1.3m) naturally model robots/tracked tanks wading where
+	// wheeled buggies must use a shallow riffle or bridge!
+	trackedWade := 0.92
+	wheeledWade := 0.48
+	robotWade := 0.75
+	if gd != nil && len(gd.Units.Units) > 0 {
+		minTrackedM, minWheeled, minRobot := 99.0, 99.0, 99.0
+		for _, u := range gd.Units.Units {
+			if u.Static || u.WadeDepth <= 0 {
+				continue
+			}
+			eff := u.WadeDepth * 0.88
+			if u.Wheeled {
+				if eff < minWheeled {
+					minWheeled = eff
+				}
+			} else if u.Robot || u.Class == data.SizeXS {
+				if eff < minRobot {
+					minRobot = eff
+				}
+			} else if u.Class == data.SizeM {
+				if eff < minTrackedM {
+					minTrackedM = eff
+				}
+			}
+		}
+		if minTrackedM < 90.0 {
+			trackedWade = minTrackedM
+		}
+		if minWheeled < 90.0 {
+			wheeledWade = minWheeled
+		}
+		if minRobot < 90.0 {
+			robotWade = minRobot
+		}
+	}
+
 	profs := [gmNumMobilityProfiles]gmMobilityProfile{
 		{
 			Name:           "tracked",
 			Weight:         0.50,
 			GentleMaxSlope: gentle,
 			MaxSlope:       maxSl,
-			WadeDepth:      0.46,
+			WadeDepth:      trackedWade,
 			WadeSpeed:      0.55,
 		},
 		{
@@ -89,7 +127,7 @@ func loadGeomorphMobilityProfiles(cfg RefineConfig) [gmNumMobilityProfiles]gmMob
 			Weight:         0.30,
 			GentleMaxSlope: gentle,
 			MaxSlope:       maxSl,
-			WadeDepth:      0.46,
+			WadeDepth:      wheeledWade,
 			WadeSpeed:      0.55,
 		},
 		{
@@ -97,7 +135,7 @@ func loadGeomorphMobilityProfiles(cfg RefineConfig) [gmNumMobilityProfiles]gmMob
 			Weight:         0.20,
 			GentleMaxSlope: gentle,
 			MaxSlope:       maxSl * robotMult,
-			WadeDepth:      0.46,
+			WadeDepth:      robotWade,
 			WadeSpeed:      0.55,
 		},
 	}
@@ -393,14 +431,20 @@ func (gf *gmGeodesicField) SampleProfile(profIdx, side int, pt vec.Vec2) float64
 	return gf.sampleGrid(gf.D0[profIdx], pt)
 }
 
-// IsReachable reports whether pt is reachable by main tracked units from both HQ0 and HQ1.
+// IsReachable reports whether pt is reachable by main tracked units (and wheeled units when
+// wheeled can reach dry land) from both HQ0 and HQ1, matching Validate's universal reachability.
 func (gf *gmGeodesicField) IsReachable(pt vec.Vec2) bool {
 	if gf == nil {
 		return true
 	}
 	t0 := gf.sampleGrid(gf.D0[gmMobTracked], pt)
 	t1 := gf.sampleGrid(gf.D1[gmMobTracked], pt)
-	return t0 < 1e5 && t1 < 1e5
+	if t0 >= 1e5 || t1 >= 1e5 {
+		return false
+	}
+	w0 := gf.sampleGrid(gf.D0[gmMobWheeled], pt)
+	w1 := gf.sampleGrid(gf.D1[gmMobWheeled], pt)
+	return w0 < 1e5 && w1 < 1e5
 }
 
 // SamplePair computes the multi-class blended travel times (t0, t1) from HQ0 and HQ1.

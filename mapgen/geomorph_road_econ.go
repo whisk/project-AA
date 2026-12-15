@@ -231,8 +231,10 @@ func newGMRoadAStarEnv(gh *geomorphHydro, gt *gmTerrain, classes []gmRoadClass, 
 			surf := gt.Surfaces[idx2]
 			h := gt.sampleHeight1u(wx, wy)
 			depth := gt.WaterLevel - h
-			if surf == SurfWater || depth > 0.30 {
-				if depth <= 0.54 && gt.RiverBranch2u[idx2] < 0 {
+			if surf == SurfWater || depth > 0.25 {
+				// Purely physical depth-driven crossing classification (no brook vs river binary tag!):
+				// any river reach/riffle <= 0.54m can be splash-forded by gravel tracks; deeper water needs a bridge.
+				if depth <= 0.54 {
 					env.waterKind[idx4] = gmWaterShallow
 					for ci, c := range classes {
 						env.classCost[ci][idx4] = c.ShallowCrossPerU
@@ -563,7 +565,7 @@ func selectGeomorphBorderPortals(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerr
 		if env.waterKind[cy*env.cw+cx] != gmWaterNone {
 			return false
 		}
-		if gt.sampleHeight1u(pt.X, pt.Y) < gt.WaterLevel+0.50 {
+		if gt.sampleHeight1u(pt.X, pt.Y) < gt.WaterLevel+0.25 {
 			return false
 		}
 		sx := clampInt(int(pt.X)/2, 0, gt.SW-1)
@@ -1219,6 +1221,14 @@ func (rn *gmRoadNetwork) planAndBuildGeomorphRoadNetwork(
 		}
 	}
 
+	// --- PHASE 2B: Bridge-Only Reachability Safeguard ---
+	// Deep rivers have zero artificial wading fords, so verify via 4u universal passability
+	// (dry passable ground + shallow <=0.46m riffles + built roads + intact bridges) that every
+	// capture zone—including wilderness sectors without factories—is reachable from HQ0. Any zone
+	// cut off behind a deep river gets a minimal country gravel road + 3D bridge to the closest
+	// already-reachable zone hub.
+	rn.ensureAllZonesReachableAcrossDeepWater(gh, zl, gt, env, cfg)
+
 	// --- PHASE 3: Build Crossroads & Roundabouts from ACTUAL Routed Roads per Zone Hub ---
 	deg := make([]int, len(zl.Zones))
 	arterialDeg := make([]int, len(zl.Zones))
@@ -1304,6 +1314,188 @@ func (rn *gmRoadNetwork) planAndBuildGeomorphRoadNetwork(
 			ZoneID:    zi,
 			AxisAngle: axisAngle,
 			NumLegs:   deg[zi],
+		})
+	}
+}
+
+// ensureAllZonesReachableAcrossDeepWater verifies that every zone hub in zl is universally
+// reachable from HQ0 using dry passable terrain, naturally shallow riffles (<=0.46m), built
+// roads, and intact bridges. Any zone cut off by a deep bridge-only river is connected via the
+// lightest registered road class (gravel track + 3D country bridge) to the nearest reachable hub.
+func (rn *gmRoadNetwork) ensureAllZonesReachableAcrossDeepWater(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, env *gmRoadAStarEnv, cfg RefineConfig) {
+	if zl == nil || len(zl.Zones) < 2 || zl.HQ0 < 0 || zl.HQ0 >= len(zl.Zones) {
+		return
+	}
+	cw, ch := env.cw, env.ch
+	total := cw * ch
+	gravelCI := len(env.classes) - 1
+	rc := env.classes[gravelCI]
+	maxSl := math.Max(0.35, cfg.MaxSlope)
+
+	// Precompute base terrain passability (without dynamic roads/bridges which update per link).
+	basePass := make([]bool, total)
+	for cy := 0; cy < ch; cy++ {
+		wy := float64(cy)*gmCellSize + 2.0
+		sy := clampInt(int(wy)/2, 0, gt.SH-1)
+		for cx := 0; cx < cw; cx++ {
+			wx := float64(cx)*gmCellSize + 2.0
+			sx := clampInt(int(wx)/2, 0, gt.SW-1)
+			idx4 := cy*cw + cx
+			wk := env.waterKind[idx4]
+			if wk == gmWaterDeep || wk == gmWaterForbidden {
+				continue
+			}
+			if wk == gmWaterShallow {
+				if gt.WaterLevel-gt.sampleHeight1u(wx, wy) > 0.46 {
+					continue
+				}
+			} else {
+				surf := gt.Surfaces[sy*gt.SW+sx]
+				if surf == SurfSwamp || surf == SurfMarsh {
+					continue
+				}
+			}
+			if gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(wx), int(wy), 3) > maxSl {
+				continue
+			}
+			basePass[idx4] = true
+		}
+	}
+
+	cellPass := func(idx4 int) bool {
+		if env.bridgeReuse[idx4] {
+			return true
+		}
+		if env.routedRank[idx4] > 0 && env.waterKind[idx4] != gmWaterDeep && env.waterKind[idx4] != gmWaterForbidden {
+			return true
+		}
+		return basePass[idx4]
+	}
+
+	vis := make([]bool, total)
+	queue := make([]int, 0, 4096)
+	runBFS := func() {
+		for i := range vis {
+			vis[i] = false
+		}
+		queue = queue[:0]
+		hq := zl.Zones[zl.HQ0].HubPos
+		scx := clampInt(int(hq.X/gmCellSize), 0, cw-1)
+		scy := clampInt(int(hq.Y/gmCellSize), 0, ch-1)
+		for dy := -2; dy <= 2; dy++ {
+			ny := scy + dy
+			if ny < 0 || ny >= ch {
+				continue
+			}
+			for dx := -2; dx <= 2; dx++ {
+				nx := scx + dx
+				if nx < 0 || nx >= cw {
+					continue
+				}
+				idx := ny*cw + nx
+				if !vis[idx] && cellPass(idx) {
+					vis[idx] = true
+					queue = append(queue, idx)
+				}
+			}
+		}
+		// Fallback seed if HQ hub cell itself was slightly sloped before grading.
+		if len(queue) == 0 {
+			idx := scy*cw + scx
+			vis[idx] = true
+			queue = append(queue, idx)
+		}
+		dirs := [8][2]int{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}}
+		for head := 0; head < len(queue); head++ {
+			cur := queue[head]
+			cx, cy := cur%cw, cur/cw
+			for _, d := range dirs {
+				nx, ny := cx+d[0], cy+d[1]
+				if nx < 0 || nx >= cw || ny < 0 || ny >= ch {
+					continue
+				}
+				nIdx := ny*cw + nx
+				if vis[nIdx] || !cellPass(nIdx) {
+					continue
+				}
+				vis[nIdx] = true
+				queue = append(queue, nIdx)
+			}
+		}
+	}
+
+	zoneReached := func(zi int) bool {
+		pos := zl.Zones[zi].HubPos
+		cx := clampInt(int(pos.X/gmCellSize), 0, cw-1)
+		cy := clampInt(int(pos.Y/gmCellSize), 0, ch-1)
+		for dy := -2; dy <= 2; dy++ {
+			ny := cy + dy
+			if ny < 0 || ny >= ch {
+				continue
+			}
+			for dx := -2; dx <= 2; dx++ {
+				nx := cx + dx
+				if nx < 0 || nx >= cw {
+					continue
+				}
+				if vis[ny*cw+nx] {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	attempted := make([]bool, len(zl.Zones))
+	for iter := 0; iter < len(zl.Zones); iter++ {
+		runBFS()
+		// Find the closest disconnected zone to any currently reachable zone hub.
+		bestIso := -1
+		bestTarget := -1
+		bestDist := math.Inf(1)
+		for zi := range zl.Zones {
+			if attempted[zi] || zoneReached(zi) {
+				continue
+			}
+			for zj := range zl.Zones {
+				if !zoneReached(zj) {
+					continue
+				}
+				if d := zl.Zones[zi].HubPos.Dist(zl.Zones[zj].HubPos); d < bestDist {
+					bestDist = d
+					bestIso = zi
+					bestTarget = zj
+				}
+			}
+		}
+		if bestIso < 0 || bestTarget < 0 {
+			break
+		}
+		attempted[bestIso] = true
+
+		pts, _, ok := env.route(zl.Zones[bestIso].HubPos, zl.Zones[bestTarget].HubPos, gravelCI)
+		if !ok || len(pts) < 2 {
+			break
+		}
+		pts = gmEliminateDoubleBranchCrossings(pts, gt, env.waterKind, env.cw, env.ch)
+		pts = gmSnapToNearbyBridge(pts, rn.Bridges, 28.0)
+		pts = gmResamplePolyline(gmFilletPolyline(gmSimplifyRoadDry(pts, gt, rc.SimplifyEps), rc.FilletRadius, rc.FilletSteps), 4.0)
+		prevBridgeCnt := len(rn.Bridges)
+		pts = rn.extractBridgesAndFordsForPath(pts, rc, gh, gt, cfg)
+		for bi := prevBridgeCnt; bi < len(rn.Bridges); bi++ {
+			env.markBridge(rn.Bridges[bi], gt)
+		}
+		env.markRoad(pts, uint8(rc.Rank))
+		rn.Roads = append(rn.Roads, gmRoadPath{
+			Tier:     rc.Rank,
+			ClassID:  rc.ID,
+			MaskCode: rc.MaskCode,
+			Points:   pts,
+			HalfW:    rc.HalfWidth,
+			Surface:  rc.Surface,
+			FromZone: bestIso,
+			ToZone:   bestTarget,
+			IsSpur:   true,
 		})
 	}
 }

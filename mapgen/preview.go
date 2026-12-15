@@ -61,16 +61,17 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 
 			var r, g, b float64
 			if surf == SurfWater {
-				depth := vec.Clamp((pkg.Meta.WaterLevel-hVal)/2.0, 0, 1)
+				depth := vec.Clamp((pkg.Meta.WaterLevel-hVal)/5.5, 0, 1)
 				r = vec.Lerp(46, 24, depth)
 				g = vec.Lerp(112, 62, depth)
 				b = vec.Lerp(164, 108, depth)
 			} else if surf == SurfLava {
 				r, g, b = 240, 88, 22
 			} else {
-				// Surface + biome color + subtle height bands
+				// Surface + biome color + subtle water-relative height bands
 				r, g, b = previewSurfaceColor(pkg.Meta.Biome, surf)
-				band := math.Floor(hVal / 6.0)
+				relH := math.Max(0, hVal-pkg.Meta.WaterLevel)
+				band := math.Floor(relH / 6.0)
 				bandLift := vec.Clamp(band*9.0, 0, 45)
 				if surf == SurfRoad || surf == SurfConcrete {
 					bandLift *= 0.30
@@ -96,9 +97,9 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 				g *= shade
 				b *= shade
 
-				// Contour lines every 3 units (skip on paved roads, gravel roads, and concrete pads so they stay crisp)
+				// Contour lines every 3 units above WaterLevel (skip on paved roads, gravel roads, and concrete pads)
 				if surf != SurfRoad && surf != SurfGravelRoad && surf != SurfConcrete {
-					mod := math.Mod(hVal, 3.0)
+					mod := math.Mod(relH, 3.0)
 					if mod < 0.22 {
 						r *= 0.86
 						g *= 0.86

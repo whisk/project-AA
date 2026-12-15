@@ -90,22 +90,22 @@ func buildGeomorphTerrain(gh *geomorphHydro, zl *gmZoneLayout, p GenerateParams,
 				h += uVal * uberAmp * cragWeight
 			}
 
-			// Subtle natural fluvial river terraces at +1.8..3.4u above WaterLevel along valley margins
+			// Subtle higher river terrace benches (+2.6..5.4m above WaterLevel) only in moderately eroded
+			// valleys — leaving active alluvial floodplains (+0.3..0.9m) untouched and flat!
 			rel := h - wl
-			if rel > 1.3 && rel < 4.2 && up < 0.35 && est < 0.15 {
-				tBand := (rel - 1.3) / 2.9
-				// Gentle S-shelf compression around +2.2u above WaterLevel
-				terrace := 1.3 + 2.9*(tBand-0.08*math.Sin(2.0*math.Pi*tBand))
-				h = wl + vec.Lerp(rel, terrace, 0.55)
+			if rel > 2.5 && rel < 5.6 && up < 0.35 && est < 0.15 && p.Erosion < 0.72 {
+				tBand := (rel - 2.5) / 3.1
+				terrace := 2.5 + 3.1*(tBand-0.07*math.Sin(2.0*math.Pi*tBand))
+				h = wl + vec.Lerp(rel, terrace, 0.45*(1.0-p.Erosion*0.6))
 			}
 
-			gt.Heights[row+x] = float32(math.Max(0.10, h))
+			gt.Heights[row+x] = float32(math.Max(0.15, h))
 		}
 	}
 
-	// Gently level only steep micro-bumps right at zone hubs (small radius; hubs already sit on natural terraces!)
+	// Gently level only steep micro-bumps right at zone hubs (small radius; preserve low floodplain elevation!)
 	for _, z := range zl.Zones {
-		gmFlattenTerracePad(gt.Heights, W, H, z.HubPos, 24.0, 40.0, wl+1.2)
+		gmFlattenTerracePad(gt.Heights, W, H, z.HubPos, 24.0, 40.0, wl+0.55, wl)
 	}
 
 	// Capture pre-carve macro hillslope gradient so upland bedrock/talus classification reflects
@@ -116,14 +116,12 @@ func buildGeomorphTerrain(gh *geomorphHydro, zl *gmZoneLayout, p GenerateParams,
 		}
 	}
 
-	// --- STAGE 5B: Bathymetry Carving (Contour Lakes, Trunk Rivers, Playable Islands, Eyots, Brooks, Oxbows & Fords) ---
+	// --- STAGE 5B: Bathymetry Carving (Estuary, Contour Lakes, Unified River Continuum, Islands & Oxbows) ---
 	gt.carveEstuaryBay(gh)
 	gt.carveContourLakes(gh, seedDetail)
-	gt.carveRiversAndConfluences(gh)
+	gt.carveRiversAndConfluences(gh, p, seedDetail)
 	gt.sculptIslandsAndEyots(gh, seedDetail)
-	gt.carveBrooksAndSprings(gh, seedDetail)
 	gt.carveDetachedOxbows(gh)
-	gt.carveWadingFords(gh)
 
 	// 3 passes of gentle slope-preserving talus relaxation (never blunting steep impassable walls at MountainHeight >= 0.55)
 	gmTalusRelax(gt.Heights, W, H, wl, cfg.MaxSlope, p.MountainHeight, 3)
@@ -150,8 +148,9 @@ func (gt *gmTerrain) carveEstuaryBay(gh *geomorphHydro) {
 				continue
 			}
 			cur := float64(gt.Heights[row+x])
-			// Smooth shelf descending below WaterLevel into a deep coastal bay (2.6u deep)
-			bedH := math.Max(0.12, wl-2.65*vec.Smoothstep(0.18, 0.85, em))
+			// Smooth shelf descending below WaterLevel into a deep coastal bay (up to ~5.2m deep)
+			estMaxD := math.Min(wl-0.30, 5.2)
+			bedH := math.Max(0.22, wl-estMaxD*vec.Smoothstep(0.16, 0.85, em))
 			target := vec.Lerp(cur, bedH, vec.Smoothstep(0.02, 0.58, em))
 			if target < cur {
 				gt.Heights[row+x] = float32(target)
@@ -183,22 +182,52 @@ func (gt *gmTerrain) carveContourLakes(gh *geomorphHydro, seed int64) {
 				}
 				cur := float64(gt.Heights[row+x])
 				if cur < wl+0.45 && gh.LakeOwner[gy*gh.CW+gx] == int16(lk.ID) {
-					// Deepen center cleanly while preserving gentle contoured waterline slope
+					// Deepen center cleanly (up to ~5.5m in deep basins) while preserving gentle contoured shoreline
 					dDepth := math.Max(0, wl-cur)
-					extra := vec.Smoothstep(0.0, 1.2, dDepth) * 0.65
-					gt.Heights[row+x] = float32(math.Max(0.18, cur-extra))
+					extra := vec.Smoothstep(0.0, 2.0, dDepth) * 1.15
+					gt.Heights[row+x] = float32(math.Max(0.22, cur-extra))
 				}
 			}
 		}
 	}
 }
 
-func (gt *gmTerrain) carveRiversAndConfluences(gh *geomorphHydro) {
+// carveRiversAndConfluences carves the unified dendritic river continuum (narrow passable upper
+// rivers through deep lowland trunks) with Erosion- & FastScape-driven asymmetric left/right
+// bank confinement:
+//   - Unconfined alluvial flank (low Uplift, high Sediment/Erosion): broad flat European floodplain
+//     meadow at wl + 0.30..0.72m meeting the water gently (SlopeGentle, no cliff step!)
+//   - Confined hill/bluff flank (high Uplift / steep outer cut-bank / low Erosion): zero flat
+//     floodplain shelf so the wooded hillslope or rocky crag plunges directly into deep water!
+func (gt *gmTerrain) carveRiversAndConfluences(gh *geomorphHydro, p GenerateParams, seed int64) {
 	W, H := gt.W, gt.H
 	wl := gt.WaterLevel
 	sw, sh := gt.SW, gt.SH
 
-	for _, rv := range gh.Rivers {
+	sampleUpSed := func(wx, wy float64) (float64, float64, float64) {
+		fx := vec.Clamp(wx/gmCellSize-0.5, 0, float64(gh.CW-1))
+		fy := vec.Clamp(wy/gmCellSize-0.5, 0, float64(gh.CH-1))
+		up := vec.Clamp(bilinearSample4u(gh.Uplift, gh.CW, gh.CH, fx, fy), 0, 1)
+		sed := vec.Clamp(bilinearSample4u(gh.Sediment, gh.CW, gh.CH, fx, fy), 0, 1.4)
+		el := bilinearSample4u(gh.Elev, gh.CW, gh.CH, fx, fy)
+		return up, sed, el - wl
+	}
+
+	// Continuous Erosion + FastScape confinement C in [0..1] (0 = broad flat meadow, 1 = direct bluff/gorge):
+	evalConfinement := func(up, sed, relH, bendSide float64) float64 {
+		hill := vec.Smoothstep(0.03, 0.26, up)
+		relief := vec.Smoothstep(1.3, 4.5, relH)
+		erosionConfine := vec.Lerp(0.46, 0.0, p.Erosion)
+		sedOpen := vec.Clamp(sed*vec.Lerp(0.16, 0.58, p.Erosion), 0, 0.48)
+		// Outer bends (-bendSide) hug valley walls tighter; inner bends (+bendSide) open flat point-bars
+		bendBias := -0.18 * bendSide
+		return vec.Clamp(math.Max(hill, relief*0.88)+erosionConfine-sedOpen+bendBias, 0, 1)
+	}
+
+	// Target active floodplain elevation above WaterLevel (+0.45..0.85m, lower & wider at higher Erosion)
+	fpElevBase := wl + vec.Lerp(0.85, 0.45, p.Erosion)
+
+	for ri, rv := range gh.Rivers {
 		if len(rv.Points) < 2 {
 			continue
 		}
@@ -212,10 +241,28 @@ func (gt *gmTerrain) carveRiversAndConfluences(gh *geomorphHydro) {
 			segLen := math.Sqrt(l2)
 			invL2 := 1.0 / l2
 			tan := ab.Scale(1.0 / segLen)
+			perp := vec.V2(-tan.Y, tan.X) // +perp corresponds to signedSide > 0
 			maxHW := math.Max(rv.HalfWidths[i], rv.HalfWidths[i+1])
-			bankW := vec.Clamp(maxHW*0.62, 7.5, 22.0)
-			valleyW := vec.Clamp(maxHW*1.15, 16.0, 44.0)
-			outer := maxHW*1.22 + bankW*1.45 + valleyW
+			mid := a.Lerp(b, 0.5)
+			curvMid := 0.5 * (rv.Curvatures[i] + rv.Curvatures[i+1])
+
+			// Independently measure left (+perp) and right (-perp) valley confinement from FastScape fields!
+			probeDist := maxHW + vec.Clamp(maxHW*1.4, 16.0, 34.0)
+			upL, sedL, relL := sampleUpSed(mid.X+perp.X*probeDist, mid.Y+perp.Y*probeDist)
+			upR, sedR, relR := sampleUpSed(mid.X-perp.X*probeDist, mid.Y-perp.Y*probeDist)
+			confL := evalConfinement(upL, sedL, relL, curvMid)
+			confR := evalConfinement(upR, sedR, relR, -curvMid)
+
+			// Broad active floodplain width on unconfined flanks (scales smoothly with Erosion & river scale)
+			maxFpScale := vec.Lerp(0.9, 3.6, p.Erosion)
+			fpWidthL := vec.Clamp(maxHW*maxFpScale, 12.0, 68.0) * (1.0 - vec.Smoothstep(0.22, 0.62, confL))
+			fpWidthR := vec.Clamp(maxHW*maxFpScale, 12.0, 68.0) * (1.0 - vec.Smoothstep(0.22, 0.62, confR))
+			maxFP := math.Max(fpWidthL, fpWidthR)
+
+			// Crisp 3.5..6.5m grassy bank margin on meadows (prevents soggy 16m near-wl apron!)
+			bankW := vec.Clamp(maxHW*0.26, 3.5, 6.8)
+			blendW := vec.Clamp(maxHW*1.15, 16.0, 38.0)
+			outer := maxHW*1.20 + bankW*1.45 + maxFP + blendW
 
 			x0 := clampInt(int(math.Floor(math.Min(a.X, b.X)-outer-1)), 0, W-1)
 			x1 := clampInt(int(math.Ceil(math.Max(a.X, b.X)+outer+1)), 0, W-1)
@@ -242,42 +289,114 @@ func (gt *gmTerrain) carveRiversAndConfluences(gh *geomorphHydro) {
 					}
 					bendSide := sideSign * curv // +1 inner point-bar, -1 outer cut-bank
 
-					locBankW := bankW * vec.Clamp(1.0+0.42*bendSide, 0.68, 1.45)
+					// Select this flank's independent confinement & floodplain width
+					conf := confR
+					fpW := fpWidthR
+					if signedSide >= 0 {
+						conf = confL
+						fpW = fpWidthL
+					}
+
+					locBankW := bankW * vec.Clamp(1.0+0.35*bendSide, 0.72, 1.38)
 					outerBank := hwVar + locBankW
-					outerVal := outerBank + valleyW*0.65
+					outerFP := outerBank + fpW
+					outerVal := outerFP + blendW*(0.45+0.55*(1.0-conf))
 					if d >= outerVal {
 						continue
 					}
 
-					locDepth := vec.Lerp(rv.Depths[i], rv.Depths[i+1], t) * vec.Clamp(1.0-0.16*bendSide, 0.80, 1.18)
-					bedH := math.Max(0.15, wl-locDepth)
+					locDepth := vec.Lerp(rv.Depths[i], rv.Depths[i+1], t) * vec.Clamp(1.0-0.18*bendSide, 0.76, 1.24)
+					bedH := math.Max(0.22, wl-locDepth)
 					cur := float64(gt.Heights[row+x])
-					valRim := math.Min(cur, wl+4.5)
-					valH := vec.Lerp(valRim, cur, vec.Smoothstep(outerBank*0.85, outerVal, d))
 
 					var target float64
 					if d < hwVar {
-						u := vec.Clamp((d/hwVar-0.14)/0.86, 0, 1)
-						target = vec.Lerp(bedH, wl, u*u*(1.5-0.5*u))
+						// Asymmetric underwater channel cross-section (deeper outer cut-bank, shallower inner point-bar)
+						u := vec.Clamp((d/hwVar-0.12)/0.88, 0, 1)
+						// Slightly gentler underwater ramp on shallow/point-bar sides, steeper on deep cut-banks
+						bedExp := vec.Lerp(1.35, 1.85, vec.Clamp(0.5-0.5*bendSide, 0, 1))
+						target = vec.Lerp(bedH, wl, math.Pow(u, bedExp))
 						if x%2 == 0 && y%2 == 0 {
 							gt.RiverBranch2u[clampInt(y/2, 0, sh-1)*sw+clampInt(x/2, 0, sw-1)] = int16(rv.BranchID)
 						}
-					} else if d < outerBank {
-						v := (d - hwVar) / math.Max(1e-4, outerBank-hwVar)
-						target = vec.Lerp(wl, valH, gmBankProfile(v))
+					} else if conf < 0.56 && fpW > 3.0 {
+						// Unconfined / semi-confined European floodplain flank:
+						// Smooth gentle bank (+0.45..0.85m) rising onto a flat valley meadow, then smoothly
+						// transitioning up into any flanking hills beyond outerFP!
+						fpH := vec.Lerp(fpElevBase, math.Min(cur, wl+1.85), conf*0.80)
+						if fpH > cur {
+							fpH = cur
+						}
+						if d < outerBank {
+							v := (d - hwVar) / math.Max(1e-4, locBankW)
+							// Gentle convex-planar rise on flat meadows; sharper cut-bank as confinement grows
+							prof := vec.Lerp(vec.Smoothstep(0, 1, v), gmBankProfile(v), conf)
+							target = vec.Lerp(wl, fpH, prof)
+						} else if d < outerFP {
+							// Flat alluvial floodplain meadow rising very subtly away from the river
+							uFP := (d - outerBank) / math.Max(1e-4, fpW)
+							target = fpH + uFP*0.28
+						} else {
+							// Smooth transition from flat floodplain toe up into flanking valley hills
+							uV := (d - outerFP) / math.Max(1e-4, outerVal-outerFP)
+							target = vec.Lerp(fpH+0.28, cur, vec.Smoothstep(0, 1, uV))
+						}
 					} else {
-						target = valH
+						// Confined valley-wall bluff / undercut hill flank:
+						// ZERO artificial flat shelf — the hillside or cliff plunges straight into the water!
+						bluffW := vec.Clamp(maxHW*0.42, 5.5, 11.5) * vec.Lerp(1.15, 0.80, conf)
+						if d < hwVar+bluffW {
+							v := (d - hwVar) / math.Max(1e-4, bluffW)
+							target = vec.Lerp(wl, cur, gmBankProfile(v))
+						} else {
+							target = cur
+						}
 					}
+
 					if target < cur {
 						gt.Heights[row+x] = float32(target)
 					}
-					// Inner meander point-bar strength for sandy beaches / marsh reeds
-					if bendSide > 0.24 && d >= hwVar*0.85 && d <= hwVar+16.0 && x%2 == 0 && y%2 == 0 {
-						pb := vec.Smoothstep(0.24, 0.74, bendSide) * (1.0 - vec.Smoothstep(hwVar+3.5, hwVar+16.0, d))
+
+					// Inner meander point-bar strength for sandy beaches / gravel bars (stronger on meandering bends)
+					if bendSide > 0.24 && d >= hwVar*0.85 && d <= hwVar+15.0 && x%2 == 0 && y%2 == 0 {
+						pb := vec.Smoothstep(0.24, 0.74, bendSide) * (1.0 - vec.Smoothstep(hwVar+3.0, hwVar+15.0, d))
 						pIdx := clampInt(y/2, 0, sh-1)*sw + clampInt(x/2, 0, sw-1)
 						if float32(pb) > gt.PointBar[pIdx] {
 							gt.PointBar[pIdx] = float32(pb)
 						}
+					}
+				}
+			}
+		}
+
+		// Natural springhead basin pool for interior headwater rivers
+		if rv.HasSpring && len(rv.HalfWidths) > 0 {
+			poolR := rv.HalfWidths[0] * 1.55
+			poolDepth := vec.Clamp(rv.Depths[0]*1.35, 0.45, 0.95)
+			outer := poolR + 10.0
+			x0 := clampInt(int(rv.SpringPos.X-outer), 0, W-1)
+			x1 := clampInt(int(rv.SpringPos.X+outer), 0, W-1)
+			y0 := clampInt(int(rv.SpringPos.Y-outer), 0, H-1)
+			y1 := clampInt(int(rv.SpringPos.Y+outer), 0, H-1)
+			for y := y0; y <= y1; y++ {
+				row := y * W
+				for x := x0; x <= x1; x++ {
+					d := math.Hypot(float64(x)-rv.SpringPos.X, float64(y)-rv.SpringPos.Y)
+					effR := poolR * (1.0 + 0.16*FBM2D(float64(x)*0.12, float64(y)*0.12, seed+int64(ri)*73, 2))
+					if d >= effR+10.0 {
+						continue
+					}
+					cur := float64(gt.Heights[row+x])
+					var target float64
+					if d < effR {
+						u := d / effR
+						target = vec.Lerp(wl-poolDepth, wl, u*u*(1.5-0.5*u))
+					} else {
+						v := (d - effR) / 10.0
+						target = vec.Lerp(wl, cur, vec.Smoothstep(0, 1, v))
+					}
+					if target < cur {
+						gt.Heights[row+x] = float32(target)
 					}
 				}
 			}
@@ -296,7 +415,7 @@ func (gt *gmTerrain) carveRiversAndConfluences(gh *geomorphHydro) {
 		x1 := clampInt(int(center.X+maxR), 0, W-1)
 		y0 := clampInt(int(center.Y-maxR), 0, H-1)
 		y1 := clampInt(int(center.Y+maxR), 0, H-1)
-		bedH := math.Max(0.18, wl-cf.MainDepth*0.86)
+		bedH := math.Max(0.24, wl-cf.MainDepth*0.95)
 		for y := y0; y <= y1; y++ {
 			row := y * W
 			for x := x0; x <= x1; x++ {
@@ -311,7 +430,7 @@ func (gt *gmTerrain) carveRiversAndConfluences(gh *geomorphHydro) {
 					target = vec.Lerp(bedH, wl, nd*nd*(1.5-0.5*nd))
 				} else {
 					v := (nd - 1.0) / 0.55
-					target = vec.Lerp(wl, cur, gmBankProfile(v))
+					target = vec.Lerp(wl, cur, vec.Smoothstep(0, 1, v))
 				}
 				if target < cur {
 					gt.Heights[row+x] = float32(target)
@@ -358,7 +477,7 @@ func (gt *gmTerrain) sculptIslandsAndEyots(gh *geomorphHydro, seed int64) {
 						// Flowing channel ring around the island
 						u := (ndIn - 1.0) / math.Max(0.1, (outerHW/isl.HalfWidth)-1.0)
 						chProf := math.Sin(vec.Clamp(u, 0, 1) * math.Pi)
-						bed := math.Max(0.20, wl-1.85*chProf)
+						bed := math.Max(0.25, wl-math.Min(wl-0.4, 2.6)*chProf)
 						if bed < cur {
 							gt.Heights[row+x] = float32(bed)
 						}
@@ -367,7 +486,7 @@ func (gt *gmTerrain) sculptIslandsAndEyots(gh *geomorphHydro, seed int64) {
 						}
 					} else if ndOut >= 1.0 && ndOut < 1.35 {
 						v := (ndOut - 1.0) / 0.35
-						bankH := vec.Lerp(wl, cur, gmBankProfile(v))
+						bankH := vec.Lerp(wl, cur, vec.Smoothstep(0, 1, v))
 						if bankH < cur {
 							gt.Heights[row+x] = float32(bankH)
 						}
@@ -376,12 +495,10 @@ func (gt *gmTerrain) sculptIslandsAndEyots(gh *geomorphHydro, seed int64) {
 			}
 		}
 
-		// Lift island interior into a smooth dry flat terrace (playable) or streamlined vegetated eyot
-		topH := wl + 1.45
-		if isl.Playable {
-			topH = wl + 2.35
-		}
-		maxR := math.Max(isl.HalfLen, isl.HalfWidth)*1.30 + 6.0
+		// Lift playable island interior into a gentle alluvial terrace with a continuous underwater
+		// shoal skirt blending all the way down to the surrounding riverbed (zero cliff wall!).
+		topH := wl + 0.95
+		maxR := math.Max(isl.HalfLen, isl.HalfWidth)*1.75 + 8.0
 		x0 := clampInt(int(isl.Center.X-maxR), 0, W-1)
 		x1 := clampInt(int(isl.Center.X+maxR), 0, W-1)
 		y0 := clampInt(int(isl.Center.Y-maxR), 0, H-1)
@@ -391,111 +508,28 @@ func (gt *gmTerrain) sculptIslandsAndEyots(gh *geomorphHydro, seed int64) {
 			for x := x0; x <= x1; x++ {
 				rel := vec.V2(float64(x)-isl.Center.X, float64(y)-isl.Center.Y)
 				al, ac := rel.Dot(dir), rel.Dot(perp)
-				wob := 1.0 + 0.12*FBM2D(float64(x)*0.03, float64(y)*0.03, seed+int64(ii)*41, 2)
+				wob := 1.0 + 0.14*FBM2D(float64(x)*0.028, float64(y)*0.028, seed+int64(ii)*41, 2)
 				nd := math.Hypot(al/(isl.HalfLen*wob), ac/(isl.HalfWidth*wob))
-				if nd >= 1.18 {
+				if nd >= 1.55 {
 					continue
 				}
-				lift := 1.0 - vec.Smoothstep(0.55, 1.15, nd)
-				if isl.Playable {
-					lift = 1.0 - vec.Smoothstep(0.68, 1.08, nd)
+				cur := float64(gt.Heights[row+x])
+				var target float64
+				if nd <= 1.0 {
+					// Gentle convex alluvial terrace tapering smoothly down to WaterLevel at nd=1.0
+					dryT := vec.Smoothstep(0.62, 1.0, nd)
+					target = vec.Lerp(topH, wl, dryT)
+				} else {
+					// Smooth underwater shoal ramp tapering continuously to the carved channel bed (cur)
+					subT := vec.Smoothstep(1.0, 1.55, nd)
+					target = vec.Lerp(wl, math.Min(cur, wl), subT)
 				}
-				target := vec.Lerp(wl-0.35, topH, lift)
-				if target > float64(gt.Heights[row+x]) {
+				if target > cur {
 					gt.Heights[row+x] = float32(target)
 				}
-				if isl.Playable && nd < 0.85 && x%2 == 0 && y%2 == 0 {
+				if isl.Playable && nd < 0.88 && x%2 == 0 && y%2 == 0 {
 					gt.PlayableIsl2u[clampInt(y/2, 0, sh-1)*sw+clampInt(x/2, 0, sw-1)] = true
 					gt.RiverBranch2u[clampInt(y/2, 0, sh-1)*sw+clampInt(x/2, 0, sw-1)] = 0
-				}
-			}
-		}
-	}
-}
-
-func (gt *gmTerrain) carveBrooksAndSprings(gh *geomorphHydro, seed int64) {
-	W, H := gt.W, gt.H
-	wl := gt.WaterLevel
-	sw, sh := gt.SW, gt.SH
-
-	for bi, br := range gh.Brooks {
-		if len(br.Points) < 2 {
-			continue
-		}
-		bankW := 8.5
-		for i := 0; i+1 < len(br.Points); i++ {
-			a, b := br.Points[i], br.Points[i+1]
-			ab := b.Sub(a)
-			l2 := ab.LenSq()
-			if l2 < 1e-6 {
-				continue
-			}
-			invL2 := 1.0 / l2
-			outer := br.HalfWidth + bankW
-			x0 := clampInt(int(math.Floor(math.Min(a.X, b.X)-outer-1)), 0, W-1)
-			x1 := clampInt(int(math.Ceil(math.Max(a.X, b.X)+outer+1)), 0, W-1)
-			y0 := clampInt(int(math.Floor(math.Min(a.Y, b.Y)-outer-1)), 0, H-1)
-			y1 := clampInt(int(math.Ceil(math.Max(a.Y, b.Y)+outer+1)), 0, H-1)
-			for y := y0; y <= y1; y++ {
-				row := y * W
-				for x := x0; x <= x1; x++ {
-					t := vec.Clamp(((float64(x)-a.X)*ab.X+(float64(y)-a.Y)*ab.Y)*invL2, 0, 1)
-					px, py := a.X+ab.X*t, a.Y+ab.Y*t
-					d := math.Hypot(float64(x)-px, float64(y)-py)
-					if d >= outer {
-						continue
-					}
-					cur := float64(gt.Heights[row+x])
-					bedH := wl - br.Depth
-					var target float64
-					if d < br.HalfWidth {
-						u := d / br.HalfWidth
-						target = vec.Lerp(bedH, wl, u*u*(1.5-0.5*u))
-						if x%2 == 0 && y%2 == 0 {
-							idx2 := clampInt(y/2, 0, sh-1)*sw + clampInt(x/2, 0, sw-1)
-							if gt.RiverBranch2u[idx2] == 0 {
-								gt.RiverBranch2u[idx2] = int16(br.BranchID)
-							}
-						}
-					} else {
-						v := (d - br.HalfWidth) / bankW
-						target = vec.Lerp(wl, cur, gmBankProfile(v))
-					}
-					if target < cur {
-						gt.Heights[row+x] = float32(target)
-					}
-				}
-			}
-		}
-
-		// Natural springhead basin pool at brook start
-		if br.HasSpring {
-			poolR := br.HalfWidth * 1.65
-			outer := poolR + 10.0
-			x0 := clampInt(int(br.SpringPos.X-outer), 0, W-1)
-			x1 := clampInt(int(br.SpringPos.X+outer), 0, W-1)
-			y0 := clampInt(int(br.SpringPos.Y-outer), 0, H-1)
-			y1 := clampInt(int(br.SpringPos.Y+outer), 0, H-1)
-			for y := y0; y <= y1; y++ {
-				row := y * W
-				for x := x0; x <= x1; x++ {
-					d := math.Hypot(float64(x)-br.SpringPos.X, float64(y)-br.SpringPos.Y)
-					effR := poolR * (1.0 + 0.16*FBM2D(float64(x)*0.12, float64(y)*0.12, seed+int64(bi)*73, 2))
-					if d >= effR+10.0 {
-						continue
-					}
-					cur := float64(gt.Heights[row+x])
-					var target float64
-					if d < effR {
-						u := d / effR
-						target = vec.Lerp(wl-0.68, wl, u*u*(1.5-0.5*u))
-					} else {
-						v := (d - effR) / 10.0
-						target = vec.Lerp(wl, cur, gmBankProfile(v))
-					}
-					if target < cur {
-						gt.Heights[row+x] = float32(target)
-					}
 				}
 			}
 		}
@@ -539,48 +573,6 @@ func (gt *gmTerrain) carveDetachedOxbows(gh *geomorphHydro) {
 				}
 				if target < cur {
 					gt.Heights[row+x] = float32(target)
-				}
-			}
-		}
-	}
-}
-
-func (gt *gmTerrain) carveWadingFords(gh *geomorphHydro) {
-	W, H := gt.W, gt.H
-	wl := gt.WaterLevel
-	for _, fd := range gh.Fords {
-		tan := fd.Tangent.Norm()
-		norm := fd.Normal.Norm()
-		maxR := math.Max(fd.HalfWidth+14.0, fd.LaneHalfW+14.0)
-		x0 := clampInt(int(fd.Pos.X-maxR), 0, W-1)
-		x1 := clampInt(int(fd.Pos.X+maxR), 0, W-1)
-		y0 := clampInt(int(fd.Pos.Y-maxR), 0, H-1)
-		y1 := clampInt(int(fd.Pos.Y+maxR), 0, H-1)
-		fordH := wl - fd.Depth
-		for y := y0; y <= y1; y++ {
-			row := y * W
-			for x := x0; x <= x1; x++ {
-				rel := vec.V2(float64(x)-fd.Pos.X, float64(y)-fd.Pos.Y)
-				alongLane := math.Abs(rel.Dot(norm)) // across river bank-to-bank
-				acrossLane := math.Abs(rel.Dot(tan)) // width of crossing corridor
-				if alongLane > fd.HalfWidth+12.0 || acrossLane > fd.LaneHalfW+10.0 {
-					continue
-				}
-				wLane := 1.0 - vec.Smoothstep(fd.LaneHalfW*0.72, fd.LaneHalfW+9.5, acrossLane)
-				wSpan := 1.0 - vec.Smoothstep(fd.HalfWidth*0.78, fd.HalfWidth+11.5, alongLane)
-				w := wLane * wSpan
-				if w <= 0.01 {
-					continue
-				}
-				cur := float64(gt.Heights[row+x])
-				// Lift deep riverbed up to safe fordH (0.44u) and grade gentle bank ramps
-				if cur < fordH {
-					gt.Heights[row+x] = float32(vec.Lerp(cur, fordH, w))
-				} else if cur > wl+0.6 && cur < wl+3.8 {
-					rampTarget := vec.Lerp(fordH+0.4, wl+1.2, vec.Smoothstep(fd.HalfWidth*0.5, fd.HalfWidth+8.0, alongLane))
-					if rampTarget < cur {
-						gt.Heights[row+x] = float32(vec.Lerp(cur, rampTarget, w*0.85))
-					}
 				}
 			}
 		}
@@ -807,21 +799,21 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 				}
 			}
 
-			// 5. Coherent Fluvial Banks (Rivers, Estuary & Brooks):
-			//    Bank profile (gmBankProfile) and bank material are coupled so:
-			//    - Cliffy/incised banks wear SurfRock/SurfScree continuously from waterline to bank rim
-			//    - Humid low-slope reaches form continuous marsh/swamp floodplains right to the water
-			//    - Inner meander point-bars & sandy reaches form wide SurfSand beaches with a grass buffer behind
-			//    - Gentle non-swampy river/brook banks wear a natural pebble (SurfScree) or sand (SurfSand)
-			//      waterline strand so bare green meadow grass never abuts raw channel water abruptly.
+			// 5. Natural Fluvial Shorelines (Unified River Continuum & Estuary):
+			//    Bank surface emerges directly from local slope, curvature (point-bars), moisture & geology:
+			//    - Flat temperate floodplain meadows (slope <= GentleMaxSlope): lush green SurfGround runs
+			//      ALL THE WAY to WaterLevel with ZERO mandatory sand/scree stripe!
+			//    - Steep/cliffy undercut bluffs & rocky reaches: SurfRock/SurfScree plunges straight into water
+			//    - Humid low-drainage floodplain reaches: continuous SurfMarsh/SurfSwamp right to water
+			//    - Depositional inner meander point-bars & sunny sandy reaches: SurfSand with grass buffer behind
 			pb := float64(gt.PointBar[idx])
 			if lkKind == 0 && wd < 18.0 {
 				reachN := FBM2D(wx*reachFreq+71.3, wy*reachFreq-49.1, seedDetail+409, 2)
-				// 5A. Cliffy / incised rocky bank or stony reach -> continuous rock/scree right into the waterline
-				isCliffyBank := slope > gentle*1.45 && wd < 9.5+2.0*shoreNoise
-				isRockyReach := p.Humidity >= 0.14 && p.Humidity <= 0.86 && (reachN > 0.40 || macroSlope > gentle*1.05) && p.RockAmount >= 0.22 && wd < 6.0+2.2*shoreNoise
+				// 5A. Steep undercut rock cliff or stony reach -> continuous rock/scree right into waterline
+				isCliffyBank := slope > maxSlope*0.76 && wd < 10.5+2.2*shoreNoise
+				isRockyReach := p.Humidity >= 0.14 && p.Humidity <= 0.86 && (reachN > 0.44 || macroSlope > maxSlope*0.72) && p.RockAmount >= 0.28 && wd < 6.0+2.2*shoreNoise
 				if isCliffyBank || isRockyReach {
-					if slope > maxSlope*0.88 {
+					if slope > maxSlope*0.92 {
 						gt.Surfaces[idx] = SurfRock
 					} else {
 						gt.Surfaces[idx] = SurfScree
@@ -829,7 +821,7 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 					continue
 				}
 				// 5B. Swampy / marshy lowland floodplain reach (strictly zero sand!)
-				if p.Humidity >= 0.26 && m > 0.59 && flat > 0.46 && pb < 0.30 && reachN >= -0.08 && slope < gentle*0.92 {
+				if p.Humidity >= 0.26 && m > 0.59 && flat > 0.46 && pb < 0.30 && reachN >= -0.08 && slope < gentle*0.95 {
 					if wd < 13.0+3.5*shoreNoise {
 						if m > 0.68 || wd < 4.5 {
 							gt.Surfaces[idx] = SurfSwamp
@@ -839,9 +831,9 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 						continue
 					}
 				}
-				// 5C. Sunny sandy river beaches & inner meander point-bars on low-to-mid Humidity
-				if p.Humidity <= 0.66 && (pb > 0.24 || (reachN < -0.14 && nClim < 0.56)) && slope < gentle*1.30 {
-					if wd < 7.5+3.0*shoreNoise+2.5*pb {
+				// 5C. Depositional inner meander point-bars & sunny sandy beaches on low-to-mid Humidity
+				if p.Humidity <= 0.66 && (pb > 0.26 || (reachN < -0.22 && nClim < 0.52)) && slope < gentle*1.30 {
+					if wd < 7.0+2.8*shoreNoise+2.8*pb {
 						gt.Surfaces[idx] = SurfSand
 						continue
 					}
@@ -851,16 +843,8 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 						continue
 					}
 				}
-				// 5D. Natural waterline strand along gentle river & brook banks (pebble scree or wet sand rim)
-				strandW := 2.8 + 1.1*shoreNoise
-				if wd < strandW {
-					if p.Humidity <= 0.65 && m < 0.58 && (sed > 0.18 || reachN < 0.18) {
-						gt.Surfaces[idx] = SurfSand
-					} else {
-						gt.Surfaces[idx] = SurfScree
-					}
-					continue
-				}
+				// 5D. Flat floodplain meadows & soil-mantled wooded bluffs fall straight through to
+				//     SurfGround (lush green grass meeting the waterline directly, matching European rivers!).
 			}
 
 			// 6. General TWI / Humidity Lowland & Meadow Soils (zero mud! Inland sand only on dry/semi-arid maps
@@ -1087,12 +1071,12 @@ func bilinearSample4uF32(grid []float32, cw, ch int, fx, fy float64) float64 {
 	return h0*(1-ty) + h1*ty
 }
 
-func gmFlattenTerracePad(heights []float32, W, H int, center vec.Vec2, innerR, outerR, minElev float64) {
+func gmFlattenTerracePad(heights []float32, W, H int, center vec.Vec2, innerR, outerR, minElev, waterLevel float64) {
 	cx := clampInt(int(center.X), 0, W-1)
 	cy := clampInt(int(center.Y), 0, H-1)
 	targetH := math.Max(minElev, float64(heights[cy*W+cx]))
-	// Preserve riverbeds/lakes (minElev is always waterLevel + 0.8..1.2, so minElev-0.85 sits right at waterline).
-	waterGuard := minElev - 0.85
+	// Strictly preserve all riverbeds, shallow riffles, and lake pixels below waterLevel.
+	waterGuard := waterLevel + 0.04
 	x0 := clampInt(int(center.X-outerR), 0, W-1)
 	x1 := clampInt(int(center.X+outerR), 0, W-1)
 	y0 := clampInt(int(center.Y-outerR), 0, H-1)

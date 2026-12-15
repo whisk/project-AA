@@ -397,6 +397,26 @@ func NewSession(cfg SessionConfig) *Session {
 	return s
 }
 
+// UpdateMatchMeta refreshes the session's active map, seed, mode, and AI profiles whenever a new
+// skirmish or replay is launched from the in-game UI so F9 snapshots always record the live match.
+func (s *Session) UpdateMatchMeta(mapName string, mapWidth, mapHeight int, mapSummary *MapSummary, seed int64, mode string, aiProfiles []string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.meta.MapName = mapName
+	s.meta.MapWidth = mapWidth
+	s.meta.MapHeight = mapHeight
+	s.meta.Map = mapSummary
+	s.meta.Seed = seed
+	if mode != "" {
+		s.meta.Mode = mode
+	}
+	s.meta.AIProfiles = append([]string(nil), aiProfiles...)
+	s.meta.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	s.mu.Unlock()
+}
+
 // SessionPath returns the permanent per-game log file path (e.g. .rts-logs/session-YYYYMMDD-HHMMSS-01.json).
 func (s *Session) SessionPath() string {
 	if s == nil {

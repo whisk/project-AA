@@ -646,48 +646,33 @@ func drawCornerTerrainReadout(
 		}
 	}
 
-	// 2. Terrain / Bridge line
+	// 2. Terrain / Bridge line (water-relative elevation + data-driven wading thresholds)
 	surf := ter.SurfaceAt(hoverPos.X, hoverPos.Y)
-	surfLabel := prettySurfaceName(surf.Name)
 	zVal := ter.HeightAt(hoverPos.X, hoverPos.Y)
+	bridgeLabel := ""
+	onIntactBridge := false
 	if deckZ, _, bIdx, sIdx, onBridge := ter.BridgeDeckAt(hoverPos.X, hoverPos.Y); onBridge {
 		zVal = deckZ
 		if bIdx >= 0 && bIdx < len(ter.Bridges) && sIdx >= 0 && sIdx < len(ter.Bridges[bIdx].Segments) {
 			seg := &ter.Bridges[bIdx].Segments[sIdx]
 			if seg.Destroyed {
-				surfLabel = fmt.Sprintf("Bridge #%d (Collapsed)", seg.BridgeID)
+				bridgeLabel = fmt.Sprintf("Bridge #%d (Collapsed)", seg.BridgeID)
 			} else {
-				surfLabel = fmt.Sprintf("Bridge #%d", seg.BridgeID)
+				bridgeLabel = fmt.Sprintf("Bridge #%d", seg.BridgeID)
+				onIntactBridge = true
 			}
 		}
-	} else if zVal < ter.WaterLevel-0.05 {
-		depth := ter.WaterLevel - zVal
-		if depth >= 2.2 {
-			surfLabel = fmt.Sprintf("Deep Water (%.1fm)", depth)
-		} else {
-			surfLabel = fmt.Sprintf("Shallow Water (%.1fm)", depth)
-		}
 	}
-
-	slopeLbl := "Gentle"
+	uniWade, heavyWade := terrainWadeThresholds(view.GameData())
+	slopeClass := ter.SlopeClassAt(hoverPos.X, hoverPos.Y)
+	line2, effSlope := formatCornerTerrainReadoutLine(surf, zVal, ter.WaterLevel, slopeClass, bridgeLabel, onIntactBridge, uniWade, heavyWade)
 	slopeCol := ctx.Style.TextMuted
-	switch ter.SlopeClassAt(hoverPos.X, hoverPos.Y) {
+	switch effSlope {
 	case terrain.SlopeSteep:
-		slopeLbl = "Steep"
 		slopeCol = ctx.Style.Warning
 	case terrain.SlopeCliff:
-		slopeLbl = "Cliff"
 		slopeCol = ctx.Style.Danger
 	}
-	spdLbl := "Impassable"
-	if surf.Passable && ter.SlopeClassAt(hoverPos.X, hoverPos.Y) != terrain.SlopeCliff {
-		mod := surf.Speed.M
-		if mod <= 0 {
-			mod = 1.0
-		}
-		spdLbl = fmt.Sprintf("%d%% spd", int(math.Round(mod*100)))
-	}
-	line2 := fmt.Sprintf("%s  •  Z %.1f  •  %s  •  %s", surfLabel, zVal, slopeLbl, spdLbl)
 
 	spec := ui.AutoCardSpec{
 		Title:       secTitle,
@@ -706,6 +691,114 @@ func drawCornerTerrainReadout(
 	r := ctx.DockRect(ui.AnchorBottomRight, w, h, 12, 12, 0)
 	ctx.DrawAutoCard(r, spec)
 	_ = playerTeam
+}
+
+// terrainWadeThresholds derives live universal (wheeled) & heavy-armor wading depth limits
+// directly from units.json (*0.88 NavGrid safety margin).
+func terrainWadeThresholds(gd *data.GameData) (uniWade, heavyWade float64) {
+	uniWade = 0.48
+	heavyWade = 1.28
+	if gd == nil || len(gd.Units.Units) == 0 {
+		return uniWade, heavyWade
+	}
+	minW, maxW := 99.0, 0.0
+	for _, u := range gd.Units.Units {
+		if u.Static || u.WadeDepth <= 0 {
+			continue
+		}
+		eff := u.WadeDepth * 0.88
+		if eff < minW {
+			minW = eff
+		}
+		if eff > maxW {
+			maxW = eff
+		}
+	}
+	if minW < 90.0 {
+		uniWade = minW
+	}
+	if maxW > 0 {
+		heavyWade = maxW
+	}
+	return uniWade, heavyWade
+}
+
+// formatCornerTerrainReadoutLine formats the bottom-right HUD terrain summary line using
+// water-relative elevation, live wading depth bands, and cliff/bridge passability rules.
+func formatCornerTerrainReadoutLine(
+	surf data.SurfaceDef,
+	zVal, waterLevel float64,
+	slopeClass terrain.SlopeClass,
+	bridgeLabel string,
+	onIntactBridge bool,
+	uniWade, heavyWade float64,
+) (string, terrain.SlopeClass) {
+	surfLabel := prettySurfaceName(surf.Name)
+	inWater := false
+	waterDepth := 0.0
+	if bridgeLabel != "" {
+		surfLabel = bridgeLabel
+	} else if zVal < waterLevel {
+		inWater = true
+		waterDepth = waterLevel - zVal
+	} else if surf.Name == "water" {
+		// Edge 2u water cell whose 1u interpolated height sits right at WaterLevel.
+		inWater = true
+		waterDepth = 0.0
+	}
+
+	if inWater {
+		switch {
+		case waterDepth <= uniWade:
+			surfLabel = fmt.Sprintf("Fordable Water (%.1fm)", waterDepth)
+		case waterDepth <= heavyWade:
+			surfLabel = fmt.Sprintf("Shallow Water (%.1fm)", waterDepth)
+		default:
+			surfLabel = fmt.Sprintf("Deep Water (%.1fm)", waterDepth)
+		}
+	}
+
+	effSlope := terrain.SlopeGentle
+	slopeLbl := "Gentle"
+	if !onIntactBridge {
+		effSlope = slopeClass
+		switch slopeClass {
+		case terrain.SlopeSteep:
+			slopeLbl = "Steep"
+		case terrain.SlopeCliff:
+			slopeLbl = "Cliff"
+		}
+	}
+
+	spdLbl := "Impassable"
+	if onIntactBridge {
+		mod := surf.Speed.M
+		if mod <= 0 {
+			mod = 1.30
+		}
+		spdLbl = fmt.Sprintf("%d%% spd", int(math.Round(mod*100)))
+	} else if inWater {
+		if effSlope != terrain.SlopeCliff {
+			if waterDepth <= uniWade {
+				spdLbl = "Wadeable"
+			} else if waterDepth <= heavyWade {
+				spdLbl = "Heavy Wade"
+			}
+		}
+	} else if surf.Passable && effSlope != terrain.SlopeCliff {
+		mod := surf.Speed.M
+		if mod <= 0 {
+			mod = 1.0
+		}
+		spdLbl = fmt.Sprintf("%d%% spd", int(math.Round(mod*100)))
+	}
+
+	relZ := zVal - waterLevel
+	elevStr := fmt.Sprintf("Elev %+.1fm", relZ)
+	if math.Abs(relZ) < 0.05 {
+		elevStr = "Elev 0.0m"
+	}
+	return fmt.Sprintf("%s  •  %s  •  %s  •  %s", surfLabel, elevStr, slopeLbl, spdLbl), effSlope
 }
 
 func prettySurfaceName(name string) string {

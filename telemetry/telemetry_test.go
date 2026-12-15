@@ -329,3 +329,53 @@ func TestTelemetryRetainsAllSessionLogsAndCommentedSnapshots(t *testing.T) {
 		t.Fatalf("snapshot #1 fields mismatch: %+v", ds1.Snapshot)
 	}
 }
+
+func TestSessionUpdateMatchMetaReflectedInSnapshot(t *testing.T) {
+	tmpDir := t.TempDir()
+	s := telemetry.NewSession(telemetry.SessionConfig{
+		Enabled:       true,
+		Dir:           tmpDir,
+		LatestFile:    "latest.json",
+		FlushInterval: time.Hour,
+		MapName:       "phase2_main",
+		MapWidth:      1024,
+		MapHeight:     1024,
+		Seed:          42,
+		Mode:          "match",
+	})
+
+	// Launch a new skirmish with a generated geomorph map and verify F9 snapshots reflect it!
+	s.UpdateMatchMeta(
+		"abandoned_earth:large:987654",
+		1536,
+		1152,
+		&telemetry.MapSummary{
+			Biome:            "abandoned_earth",
+			GeneratorVersion: "geomorph-v1",
+			SectorCount:      17,
+		},
+		987654,
+		"match",
+		[]string{"P1:basic:normal/balanced"},
+	)
+
+	saved, err := s.SaveSnapshot("manual_f9", telemetry.SnapshotDetails{
+		Comment: "skirmish map metadata check",
+	}, "")
+	if err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	dump, err := telemetry.LoadDump(saved)
+	if err != nil {
+		t.Fatalf("LoadDump: %v", err)
+	}
+	if dump.Meta.MapName != "abandoned_earth:large:987654" ||
+		dump.Meta.MapWidth != 1536 ||
+		dump.Meta.MapHeight != 1152 ||
+		dump.Meta.Seed != 987654 ||
+		dump.Meta.Map == nil ||
+		dump.Meta.Map.SectorCount != 17 ||
+		dump.Meta.Map.Biome != "abandoned_earth" {
+		t.Fatalf("snapshot did not reflect updated match metadata: %+v (map=%+v)", dump.Meta, dump.Meta.Map)
+	}
+}

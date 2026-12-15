@@ -243,6 +243,7 @@ func TestGeomorphWreckAmountThreePointCalibration(t *testing.T) {
 	p0.Generator = "geomorph"
 	p0.WreckAmount = 0.0
 	p0.WaterStyle = "rivers"
+	p0.WaterAmount = 0.65
 	p0.CandidateBudget = 3
 	pkg0, iss0, err := GenerateMap(p0, cfg)
 	if err != nil {
@@ -264,6 +265,7 @@ func TestGeomorphWreckAmountThreePointCalibration(t *testing.T) {
 	p5.Generator = "geomorph"
 	p5.WreckAmount = 0.50
 	p5.WaterStyle = "rivers"
+	p5.WaterAmount = 0.65
 	p5.CandidateBudget = 3
 	pkg5, iss5, err := GenerateMap(p5, cfg)
 	if err != nil {
@@ -286,6 +288,7 @@ func TestGeomorphWreckAmountThreePointCalibration(t *testing.T) {
 	p1.Generator = "geomorph"
 	p1.WreckAmount = 1.0
 	p1.WaterStyle = "rivers"
+	p1.WaterAmount = 0.65
 	p1.CandidateBudget = 3
 	pkg1, iss1, err := GenerateMap(p1, cfg)
 	if err != nil {
@@ -299,6 +302,9 @@ func TestGeomorphWreckAmountThreePointCalibration(t *testing.T) {
 	t1 := pkg1.Meta.Parameters["mapgenTelemetry"].(MapgenTelemetry)
 	if t1.Features.BuildingsIntact != 0 {
 		t.Errorf("WreckAmount=1.0 expected 0 intact non-factory buildings, got %d", t1.Features.BuildingsIntact)
+	}
+	if t1.Features.BridgesTotal < 1 {
+		t.Errorf("WreckAmount=1.0 rivers test expected >= 1 bridge to exercise bridge collapse + bypass fords, got 0")
 	}
 	if t1.Features.BridgesTotal > 0 && t1.Features.BridgesIntact != 0 {
 		t.Errorf("WreckAmount=1.0 expected all %d bridges collapsed, got %d still intact", t1.Features.BridgesTotal, t1.Features.BridgesIntact)
@@ -474,6 +480,21 @@ func TestGeomorphNaturalnessAndBridgeInvariants(t *testing.T) {
 				if !hasRoadNear(br.EndPos.Add(dir.Scale(12.0))) {
 					t.Errorf("bridge %d end abutment (%.1f,%.1f) dead-ends without continuing road!",
 						br.ID, br.EndPos.X, br.EndPos.Y)
+				}
+				// Neither bridge end may terminate on a floating pier in open lake/river water!
+				backA := br.StartPos.Sub(dir.Scale(14.0))
+				backB := br.EndPos.Add(dir.Scale(14.0))
+				if backA.X >= 8 && backA.X <= float64(W-8) && backA.Y >= 8 && backA.Y <= float64(H-8) {
+					if h := sampleH(backA.X, backA.Y); h < wl+0.05 {
+						t.Errorf("bridge %d start approach (%.1f,%.1f) drops into water (h=%.2f wl=%.2f) — pier to nowhere!",
+							br.ID, backA.X, backA.Y, h, wl)
+					}
+				}
+				if backB.X >= 8 && backB.X <= float64(W-8) && backB.Y >= 8 && backB.Y <= float64(H-8) {
+					if h := sampleH(backB.X, backB.Y); h < wl+0.05 {
+						t.Errorf("bridge %d end approach (%.1f,%.1f) drops into water (h=%.2f wl=%.2f) — pier to nowhere!",
+							br.ID, backB.X, backB.Y, h, wl)
+					}
 				}
 
 				// Interior span terrain must stay strictly below deck surface (no terrain overlap/clipping)
@@ -694,6 +715,36 @@ func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
 		t.Fatalf("expected symmetric marsh center to be reachable & balanced over tracked+robot (ok=%v t0=%.1f t1=%.1f)", mok, mt0, mt1)
 	}
 
+	// Synthetic intermediate-depth river test (0.70m deep): wheeled (~0.48m) is blocked while
+	// robot (~0.75m) and tracked (~0.92m) wade cleanly across!
+	riverH := make([]float32, W*H)
+	riverS := make([]uint8, sw*sh)
+	const wl = 7.0
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			if x >= 58 && x < 70 {
+				riverH[y*W+x] = float32(wl - 0.70)
+			} else {
+				riverH[y*W+x] = float32(wl + 0.60)
+			}
+		}
+	}
+	for cy := 0; cy < sh; cy++ {
+		for cx := 0; cx < sw; cx++ {
+			if cx >= 29 && cx < 35 {
+				riverS[cy*sw+cx] = SurfWater
+			}
+		}
+	}
+	gfRiv := computeMultiClassGeodesicField(riverH, riverS, nil, W, H, wl, hq0, hq1, cfg)
+	if gfRiv.SampleProfile(gmMobWheeled, 0, hq1) < 1e5 {
+		t.Fatalf("expected wheeled (wade=%.2fm) to be blocked by 0.70m river", profs[gmMobWheeled].WadeDepth)
+	}
+	if gfRiv.SampleProfile(gmMobRobot, 0, hq1) >= 1e5 || gfRiv.SampleProfile(gmMobTracked, 0, hq1) >= 1e5 {
+		t.Fatalf("expected robot (%.2fm) and tracked (%.2fm) to wade 0.70m river",
+			profs[gmMobRobot].WadeDepth, profs[gmMobTracked].WadeDepth)
+	}
+
 	// End-to-end geodesic fairness check across varied terrain regimes.
 	cases := []struct {
 		name              string
@@ -741,5 +792,219 @@ func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
 			t.Logf("%s: fairness=%.3f fac=%.3f reach=%.3f flg=%.3f maxDiff=%.1f%%",
 				tc.name, tele.Fairness.Score, tele.Fairness.FactoryParity, tele.Fairness.ReachParity, tele.Fairness.FlagParity, tele.Fairness.MaxFacRelDiff*100)
 		})
+	}
+}
+
+// TestGeomorphFluvialContinuumDepthAndFloodplains verifies the unified fluvial continuum:
+//  1. Geomorph uses raised WaterLevel (7.0) so trunk rivers/estuaries exceed 2.5m-4m+ depth ("Deep Water"),
+//     while preserving fordable (<=0.48m) and intermediate heavy-wade (0.48..1.28m) reaches.
+//  2. Per-class WadeDepth in geomorph_geodesic.go loads live from units.json (wheeled < robot < tracked).
+//  3. Temperate lowland riverbanks are predominantly gentle European floodplains (SlopeGentle, green
+//     SurfGround meeting water directly), and Erosion continuously widens floodplains vs. low-Erosion valleys.
+func TestGeomorphFluvialContinuumDepthAndFloodplains(t *testing.T) {
+	cfg := DefaultRefineConfig("fluvial_mob", 1)
+	profs := loadGeomorphMobilityProfiles(cfg)
+	if !(profs[gmMobWheeled].WadeDepth < profs[gmMobRobot].WadeDepth && profs[gmMobRobot].WadeDepth < profs[gmMobTracked].WadeDepth) {
+		t.Fatalf("expected data-driven WadeDepth ordering wheeled < robot < tracked, got %.2f / %.2f / %.2f",
+			profs[gmMobWheeled].WadeDepth, profs[gmMobRobot].WadeDepth, profs[gmMobTracked].WadeDepth)
+	}
+
+	analyzeWaterAndBanks := func(pkg *mapfmt.MapPackage, gentleMax float64) (maxD float64, fordPct, midPct, deepPct, gentleBankPct, grassEdgePct, meanBankRelH float64) {
+		W, H := pkg.Meta.Width, pkg.Meta.Height
+		sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
+		wl := pkg.Meta.WaterLevel
+		waterMask := make([]bool, sw*sh)
+		var fordC, midC, deepC int
+		for cy := 0; cy < sh; cy++ {
+			for cx := 0; cx < sw; cx++ {
+				idx := cy*sw + cx
+				if pkg.Surfaces[idx] == SurfWater {
+					waterMask[idx] = true
+				}
+				h := float64(pkg.Heights[(cy*2)*W+(cx*2)])
+				if h < wl-0.02 {
+					d := wl - h
+					if d > maxD {
+						maxD = d
+					}
+					switch {
+					case d <= 0.48:
+						fordC++
+					case d <= 1.28:
+						midC++
+					default:
+						deepC++
+					}
+				}
+			}
+		}
+		totW := float64(maxInt(1, fordC+midC+deepC))
+		fordPct = 100.0 * float64(fordC) / totW
+		midPct = 100.0 * float64(midC) / totW
+		deepPct = 100.0 * float64(deepC) / totW
+
+		wd := make([]float32, sw*sh)
+		computeWaterDistanceField(waterMask, wd, sw, sh)
+		var bankTot, bankGentle, edgeTot, edgeGrass int
+		var sumRelH float64
+		for cy := 1; cy < sh-1; cy++ {
+			for cx := 1; cx < sw-1; cx++ {
+				idx := cy*sw + cx
+				if waterMask[idx] {
+					continue
+				}
+				d := float64(wd[idx])
+				if d >= 1.5 && d <= 7.0 {
+					bankTot++
+					sl := cellMaxSlope(pkg.Heights, W, H, cx*2, cy*2)
+					if sl <= gentleMax {
+						bankGentle++
+					}
+					sumRelH += math.Max(0, float64(pkg.Heights[(cy*2)*W+(cx*2)])-wl)
+				}
+				if d >= 1.5 && d <= 3.5 {
+					edgeTot++
+					if pkg.Surfaces[idx] == SurfGround || pkg.Surfaces[idx] == SurfForestFloor {
+						edgeGrass++
+					}
+				}
+			}
+		}
+		if bankTot > 0 {
+			gentleBankPct = 100.0 * float64(bankGentle) / float64(bankTot)
+			meanBankRelH = sumRelH / float64(bankTot)
+		}
+		if edgeTot > 0 {
+			grassEdgePct = 100.0 * float64(edgeGrass) / float64(edgeTot)
+		}
+		return
+	}
+
+	cases := []struct {
+		name     string
+		preset   string
+		style    string
+		erosion  float64
+		mtnAmt   float64
+		roadAmt  float64
+		minMaxD  float64
+		minGent  float64
+		minGrass float64
+		seed     int64
+	}{
+		{"med_rivers_mid_erosion", "medium", "rivers", 0.50, 0.50, 0.50, 2.2, 55.0, 25.0, 42},
+		{"large_rivers_mid_erosion", "large", "rivers", 0.50, 0.50, 0.50, 3.0, 55.0, 25.0, 105},
+		{"med_estuary", "medium", "estuary", 0.55, 0.45, 0.50, 3.2, 55.0, 20.0, 77},
+		{"med_rivers_low_erosion", "medium", "rivers", 0.15, 0.65, 0.50, 2.0, 30.0, 10.0, 42},
+		{"med_rivers_high_erosion", "medium", "rivers", 0.85, 0.40, 0.50, 2.2, 65.0, 30.0, 42},
+		{"med_rivers_roadless_bridge_only", "medium", "rivers", 0.50, 0.45, 0.00, 2.0, 55.0, 25.0, 91},
+	}
+
+	// Verify hydrology graph integrity directly (no ghost ChannelMask self-parenting or broken parent IDs,
+	// and bounded riffle widths without runaway downstream ratcheting).
+	for _, hSeed := range []int64{42, 77, 105} {
+		hp := DefaultGenerateParams("medium", "abandoned_earth", hSeed)
+		hp.Generator = "geomorph"
+		hp.WaterStyle = "rivers"
+		hp.WaterAmount = 0.65
+		hcfg := DefaultRefineConfig("hydro_graph", hSeed)
+		hcfg.WaterLevel = geomorphDefaultWaterLevel
+		gh := buildGeomorphHydro(hp, hcfg, newRNG(hSeed, 0x202))
+		branchExists := make(map[int]bool, len(gh.Rivers))
+		for _, rv := range gh.Rivers {
+			if rv.BranchID <= 0 {
+				t.Errorf("seed %d: invalid river BranchID %d", hSeed, rv.BranchID)
+			}
+			if branchExists[rv.BranchID] {
+				t.Errorf("seed %d: duplicate river BranchID %d", hSeed, rv.BranchID)
+			}
+			branchExists[rv.BranchID] = true
+			if rv.ParentBranch == rv.BranchID {
+				t.Errorf("seed %d: river %d self-parents!", hSeed, rv.BranchID)
+			}
+			for k := 1; k < len(rv.HalfWidths); k++ {
+				if rv.HalfWidths[k] > 56.01 || rv.HalfWidths[k] < 2.59 {
+					t.Errorf("seed %d river %d: halfWidth[%d]=%.2f out of [2.6..56]", hSeed, rv.BranchID, k, rv.HalfWidths[k])
+				}
+			}
+		}
+		for _, rv := range gh.Rivers {
+			if rv.ParentBranch > 0 && !branchExists[rv.ParentBranch] {
+				t.Errorf("seed %d: river %d references nonexistent parent branch %d (ghost ChannelMask!)",
+					hSeed, rv.BranchID, rv.ParentBranch)
+			}
+		}
+	}
+
+	var lowEroGentle, highEroGentle float64
+	var lowEroRelH, highEroRelH float64
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := DefaultGenerateParams(tc.preset, "abandoned_earth", tc.seed)
+			p.Generator = "geomorph"
+			p.WaterStyle = tc.style
+			p.WaterAmount = 0.65
+			p.Erosion = tc.erosion
+			p.MountainAmount = tc.mtnAmt
+			p.RoadAmount = tc.roadAmt
+			p.CandidateBudget = 2
+			rcfg := DefaultRefineConfig(tc.name, tc.seed)
+			pkg, issues, err := GenerateMap(p, rcfg)
+			if err != nil {
+				t.Fatalf("GenerateMap failed: %v", err)
+			}
+			for _, iss := range issues {
+				if iss.Severity == "error" {
+					t.Errorf("%s validation error: %s", tc.name, iss)
+				}
+			}
+			if pkg.Meta.WaterLevel < 6.5 {
+				t.Errorf("expected geomorph WaterLevel >= 6.5, got %.2f", pkg.Meta.WaterLevel)
+			}
+			tele := pkg.Meta.Parameters["mapgenTelemetry"].(MapgenTelemetry)
+			if tele.Landscape.ElevMin > -1.8 {
+				t.Errorf("expected water-relative ElevMin < -1.8m, got %.2f", tele.Landscape.ElevMin)
+			}
+
+			maxD, fordP, midP, deepP, gentP, grassP, meanRelH := analyzeWaterAndBanks(pkg, rcfg.GentleMaxSlope)
+			t.Logf("%s: wl=%.1f maxD=%.2fm (ford=%.1f%% mid=%.1f%% deep=%.1f%%) gentleBank=%.1f%% grassEdge=%.1f%% meanBankRelH=+%.2fm elevMin=%.2f bridges=%d fords=%d",
+				tc.name, pkg.Meta.WaterLevel, maxD, fordP, midP, deepP, gentP, grassP, meanRelH, tele.Landscape.ElevMin, len(pkg.Meta.Bridges), tele.Features.Fords)
+
+			if tele.Features.Fords != 0 {
+				t.Errorf("expected zero artificial deep-river fords on normal map (WreckAmount=%.2f), got %d", p.WreckAmount, tele.Features.Fords)
+			}
+			if tele.Features.Eyots != 0 {
+				t.Errorf("expected zero decorative mid-river eyots, got %d", tele.Features.Eyots)
+			}
+			if tc.roadAmt >= 0.40 && len(pkg.Meta.Bridges) < 1 {
+				t.Errorf("expected >= 1 bridge across deep rivers, got 0")
+			}
+
+			if maxD < tc.minMaxD {
+				t.Errorf("expected max water depth >= %.2fm, got %.2fm", tc.minMaxD, maxD)
+			}
+			if gentP < tc.minGent {
+				t.Errorf("expected gentle riverbank share >= %.1f%%, got %.1f%%", tc.minGent, gentP)
+			}
+			if grassP < tc.minGrass {
+				t.Errorf("expected direct grass-to-water shoreline >= %.1f%%, got %.1f%%", tc.minGrass, grassP)
+			}
+			if tc.name == "med_rivers_low_erosion" {
+				lowEroGentle = gentP
+				lowEroRelH = meanRelH
+			}
+			if tc.name == "med_rivers_high_erosion" {
+				highEroGentle = gentP
+				highEroRelH = meanRelH
+			}
+		})
+	}
+	if highEroGentle < lowEroGentle {
+		t.Errorf("expected high Erosion (0.85) to produce gentler floodplains than low Erosion (0.15): %.1f%% vs %.1f%%",
+			highEroGentle, lowEroGentle)
+	}
+	if highEroRelH > lowEroRelH {
+		t.Errorf("expected high Erosion (0.85) to produce lower floodplain banks than low Erosion (0.15): +%.2fm vs +%.2fm",
+			highEroRelH, lowEroRelH)
 	}
 }

@@ -191,7 +191,7 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 				return false
 			}
 			h := gt.sampleHeight1u(pt.X, pt.Y)
-			if h < gt.WaterLevel+0.55 {
+			if h < gt.WaterLevel+0.22 {
 				return false
 			}
 			if h < hMin {
@@ -210,7 +210,7 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 
 	// Helper: stamps a gentle level foundation pad & weathered concrete/asphalt apron under a structure.
 	paintBuildingPad := func(box gmBox2D, obsType string) {
-		targetH := math.Max(gt.WaterLevel+0.85, gt.sampleHeight1u(box.Center.X, box.Center.Y))
+		targetH := math.Max(gt.WaterLevel+0.35, gt.sampleHeight1u(box.Center.X, box.Center.Y))
 		r := box.radius() + 6.0
 		x0 := clampInt(int(box.Center.X-r), 0, gt.W-1)
 		x1 := clampInt(int(box.Center.X+r), 0, gt.W-1)
@@ -551,7 +551,7 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 				HalfH:  8.0,
 				Angle:  0,
 			})
-			gmFlattenTerracePad(gt.Heights, gt.W, gt.H, flagPos, 6.5, 13.0, gt.WaterLevel+0.8)
+			gmFlattenTerracePad(gt.Heights, gt.W, gt.H, flagPos, 6.5, 13.0, gt.WaterLevel+0.35, gt.WaterLevel)
 		}
 
 		income := cfg.SectorIncome
@@ -788,7 +788,7 @@ func (st *gmSettlements) placeHiddenEnclaves(
 		if gt.Surfaces[idx] == SurfWater || gt.WaterDist[idx] < 14.0 || rn.RoadMask2u[idx] != 0 {
 			return false
 		}
-		if gt.sampleHeight1u(pt.X, pt.Y) < gt.WaterLevel+0.80 {
+		if gt.sampleHeight1u(pt.X, pt.Y) < gt.WaterLevel+0.28 {
 			return false
 		}
 		if gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(pt.X), int(pt.Y), 5) > cfg.MaxSlope*0.60 {
@@ -895,7 +895,7 @@ func (st *gmSettlements) placeArtifactSpots(zl *gmZoneLayout, gt *gmTerrain, rn 
 // --- Settlement Helpers ---
 
 func gmPaintTownPlaza(gt *gmTerrain, rn *gmRoadNetwork, center vec.Vec2, radius, angle float64, surf uint8, vegetation float64, rng *splitMixRNG) {
-	gmFlattenTerracePad(gt.Heights, gt.W, gt.H, center, radius*0.85, radius+12.0, gt.WaterLevel+0.9)
+	gmFlattenTerracePad(gt.Heights, gt.W, gt.H, center, radius*0.85, radius+12.0, gt.WaterLevel+0.38, gt.WaterLevel)
 	c, s := math.Cos(-angle), math.Sin(-angle)
 	cx0 := clampInt(int(center.X-radius-4)/2, 0, gt.SW-1)
 	cx1 := clampInt(int(center.X+radius+4)/2, 0, gt.SW-1)
@@ -910,7 +910,7 @@ func gmPaintTownPlaza(gt *gmTerrain, rn *gmRoadNetwork, center vec.Vec2, radius,
 				continue
 			}
 			wx := float64(cx*2) + 1.0
-			if gt.sampleHeight1u(wx, wy) < gt.WaterLevel+0.30 {
+			if gt.sampleHeight1u(wx, wy) < gt.WaterLevel+0.15 {
 				continue
 			}
 			dx := wx - center.X
@@ -1137,7 +1137,7 @@ func gmIsSpotDryAndClear(pt vec.Vec2, gt *gmTerrain, rn *gmRoadNetwork, st *gmSe
 			if gt.Surfaces[idx] == SurfWater || gt.Surfaces[idx] == SurfLava || rn.BridgeMask2u[idx] {
 				return false
 			}
-			if gt.sampleHeight1u(px, py) < gt.WaterLevel+0.48 {
+			if gt.sampleHeight1u(px, py) < gt.WaterLevel+0.22 {
 				return false
 			}
 			if gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(px), int(py), 2) > cfg.MaxSlope*0.72 {

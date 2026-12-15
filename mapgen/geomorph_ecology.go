@@ -149,7 +149,7 @@ func buildGeomorphEcology(
 		if gt.Surfaces[idx] == SurfWater || gt.Surfaces[idx] == SurfLava || rn.BridgeMask2u[idx] {
 			return false
 		}
-		if gt.sampleHeight1u(pos.X, pos.Y) < wl+0.42 {
+		if gt.sampleHeight1u(pos.X, pos.Y) < wl+0.20 {
 			return false
 		}
 		return gmCellMaxSlope1u(gt.Heights, W, H, int(pos.X), int(pos.Y), 2) <= maxSl
@@ -492,7 +492,7 @@ func (eco *gmEcology) placeBattlegrounds(
 			}
 		}
 		if !anchorFound {
-			for _, f := range gh.Fords {
+			for _, f := range rn.BypassFords {
 				if gmPointInPoly(f.Pos, z.Poly) {
 					anchor = f.Pos.Add(f.Normal.Scale(22.0))
 					faceDir = f.Normal.Scale(-1)
@@ -689,15 +689,15 @@ func (eco *gmEcology) placeRocks(
 		return true
 	}
 
-	// 1. Always place 1-2 boulders cradling upland brook springheads!
-	for _, b := range gh.Brooks {
-		if !b.HasSpring {
+	// 1. Always place 1-2 boulders cradling interior river springheads!
+	for _, rv := range gh.Rivers {
+		if !rv.HasSpring {
 			continue
 		}
-		perp := vec.V2(-b.SpringUphill.Y, b.SpringUphill.X)
+		perp := vec.V2(-rv.SpringUphill.Y, rv.SpringUphill.X)
 		for _, side := range [2]float64{-1, 1} {
 			if rng.Float64() < 0.72 {
-				pos := b.SpringPos.Add(b.SpringUphill.Scale(rng.Range(2.5, 6.0))).Add(perp.Scale(side * rng.Range(3.5, 7.5)))
+				pos := rv.SpringPos.Add(rv.SpringUphill.Scale(rng.Range(2.5, 6.0))).Add(perp.Scale(side * rng.Range(3.5, 7.5)))
 				tryAddRock(pos, rng.Range(2.2, 3.6))
 			}
 		}

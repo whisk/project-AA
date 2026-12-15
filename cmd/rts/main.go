@@ -563,6 +563,28 @@ func run() (exitCode int) {
 			return nw, nil
 		}
 
+		if sess != nil {
+			matchMode := "match"
+			if isReplay {
+				matchMode = "replay"
+			} else if isSpec {
+				matchMode = "ai_vs_ai"
+			}
+			var matchAI []string
+			for _, p := range players {
+				matchAI = append(matchAI, fmt.Sprintf("P%d:%s", p.Team(), p.Name()))
+			}
+			sess.UpdateMatchMeta(
+				pkg.Meta.Name,
+				ter.Width,
+				ter.Height,
+				buildTelemetryMapSummary(ter, pkg.HeightmapHash()),
+				seed,
+				matchMode,
+				matchAI,
+			)
+		}
+
 		return &client.MatchSession{
 			World:            w,
 			MapName:          pkg.Meta.Name,

@@ -9,7 +9,7 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-const waterMaxCueDepth = 3.5
+const waterMaxCueDepth = 5.8
 
 const waterVS = `#version 330
 
@@ -39,7 +39,7 @@ in vec3 fragWorldPos;
 in vec2 fragTexCoord;
 in vec4 fragLightSpace;
 
-uniform sampler2D texture1; // cueTex: R=baked terrain shadow, B=waterDepth/3.5
+uniform sampler2D texture1; // cueTex: R=baked terrain shadow, B=waterDepth/5.8
 uniform sampler2D texture2; // dynamic object shadow depth map (bound via MapNormal)
 
 uniform vec3 sunDir;
@@ -74,7 +74,7 @@ float sampleWaterShadow(vec4 lightPos) {
 
 void main() {
     vec4 cue = texture(texture1, fragTexCoord);
-    float depth = cue.b * 3.5;
+    float depth = cue.b * 5.8;
     if (depth <= 0.008) {
         discard;
     }
@@ -105,8 +105,8 @@ void main() {
     float dynShadow = sampleWaterShadow(fragLightSpace);
     float shadow = min(dynShadow, cue.r);
 
-    // Depth-based water absorption: clear shallow teal-blue -> deep navy channel
-    float dT = clamp(depth / 2.2, 0.0, 1.0);
+    // Depth-based water absorption: clear shallow teal-blue -> deep navy channel (0..4.2m)
+    float dT = clamp(depth / 4.2, 0.0, 1.0);
     vec3 clearTint = mix(waterShallow * 1.24, vec3(0.32, 0.66, 0.76), 0.28);
     vec3 waterCol = mix(clearTint, waterDeep, smoothstep(0.0, 1.0, pow(dT, 0.85)));
 

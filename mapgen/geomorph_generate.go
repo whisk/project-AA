@@ -32,11 +32,19 @@ type gmFullCandidate struct {
 	extraCounts MapgenFeatureCounts
 }
 
+const geomorphDefaultWaterLevel = 7.0
+
 // generateGeomorphMap runs the completely standalone Geography-First FastScape "geomorph" pipeline
 // with a deterministic two-tier parallel tournament (4u macro screen -> 1u/2u full synthesis +
 // S..XL validation + real-terrain Dijkstra fairness audit) and full structured MapgenTelemetry.
 func generateGeomorphMap(p GenerateParams, spec presetSpec, cfg RefineConfig) (*mapfmt.MapPackage, []ValidationIssue, error) {
 	tStart := time.Now()
+
+	// Geomorph uses a raised WaterLevel datum (7.0 inside [0..64]) so major trunk rivers, contour lakes,
+	// and estuaries have ~6.8m of real underwater bathymetry headroom while preserving 57m of mountain relief.
+	if cfg.WaterLevel <= 2.05 {
+		cfg.WaterLevel = geomorphDefaultWaterLevel
+	}
 
 	// Parallel tournament budget: fast enough for 2.5-6s on M1 Pro even at huge (2048x1536)!
 	macroN := maxInt(spec.MacroN, 26)
@@ -212,6 +220,9 @@ func synthesizeGeomorphCandidate(mc *gmMacroCandidate, p GenerateParams, cfg Ref
 	// Stages 5–6: 1u Catmull-Rom + UberFBM2D + Fluvial Terraces + Bathymetry + 2u TWI Soils
 	tTer := time.Now()
 	gt := buildGeomorphTerrain(gh, zl, p, cfg, rng)
+	// Finalize every zone's HubPos against the exact carved 1u terrain so Stage 7 roads and Stage 8
+	// settlements/flags share ONE guaranteed-dry source of truth.
+	reconcileGeomorphZoneHubsWithTerrain(zl, gt, cfg)
 	terMS := float64(time.Since(tTer).Microseconds()) / 1000.0
 
 	// Stage 7: Branch-aware A* Roads, 3D Segmented Bridges, Crossroads, Roundabouts & Bypass Fords
@@ -305,12 +316,11 @@ func synthesizeGeomorphCandidate(mc *gmMacroCandidate, p GenerateParams, cfg Ref
 	}
 	extra := MapgenFeatureCounts{
 		Rivers:              len(gh.Rivers),
-		Brooks:              len(gh.Brooks),
 		Lakes:               len(gh.Lakes),
 		PlayableIslands:     playableIsl,
 		Eyots:               eyots,
 		Oxbows:              len(gh.Oxbows),
-		Fords:               len(gh.Fords) + len(rn.BypassFords),
+		Fords:               len(rn.BypassFords),
 		Roundabouts:         len(rn.Roundabouts),
 		HiddenEnclaves:      len(st.Enclaves),
 		EnclavesNoRoad:      st.EnclaveNone,
