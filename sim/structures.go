@@ -437,14 +437,28 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 		flips := w.capture.Step(dt, actors)
 		for _, fl := range flips {
 			var fPos vec.Vec2
+			secName := fmt.Sprintf("Sector %d", fl.SectorID+1)
 			for _, sec := range w.ter.Meta.Sectors {
 				if sec.ID == fl.SectorID {
 					fPos = sec.FlagPos
+					if sec.Name != "" {
+						secName = sec.Name
+					}
 					break
 				}
 			}
 			w.emitEvent(SeverityInfo, "sector_flip", fl.NewOwner, 0, fPos,
 				fmt.Sprintf("sector %d flipped %d -> %d", fl.SectorID, fl.OldOwner, fl.NewOwner))
+			if fl.NewOwner == 0 || fl.NewOwner == 1 {
+				w.stats.players[fl.NewOwner].SectorsCaptured++
+				w.emitAlert(SeverityInfo, "sector_captured", fl.NewOwner, 0, fPos,
+					fmt.Sprintf("Captured %s", secName))
+			}
+			if fl.OldOwner == 0 || fl.OldOwner == 1 {
+				w.stats.players[fl.OldOwner].SectorsLost++
+				w.emitAlert(SeverityWarn, "sector_lost", fl.OldOwner, 0, fPos,
+					fmt.Sprintf("Lost %s", secName))
+			}
 			// Flip any factory in the captured sector while preserving its active in-progress unit
 			// and build progress (classic Z-style factory steal!); turrets keep their owner.
 			for _, id := range w.order {
@@ -543,6 +557,7 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 			u.HP = newHP
 			if done {
 				u.UnderConstruction = false
+				w.recordUnitBuilt(u.Team, u.TypeKey)
 				w.emitEvent(SeverityInfo, "turret_complete", u.Team, u.ID, u.Pos,
 					fmt.Sprintf("%s completed in sector %d", u.TypeKey, u.SectorID))
 			}
@@ -656,6 +671,9 @@ func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {
 	}
 
 	uid := w.SpawnUnit(typeKey, fac.Team, spawnPos, baseAngle, false)
+	w.recordUnitBuilt(fac.Team, typeKey)
+	w.emitAlert(SeverityInfo, "unit_ready", fac.Team, uid, spawnPos,
+		fmt.Sprintf("%s ready", w.unitDisplayName(typeKey)))
 	if spawned := w.units[uid]; spawned != nil {
 		spawned.rolloutProgress = 0.0
 		spawned.prevRolloutProgress = 0.0

@@ -2,7 +2,10 @@
 
 package client
 
-import rl "github.com/gen2brain/raylib-go/raylib"
+import (
+	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/client/ui"
+)
 
 type modifierState struct {
 	shift bool
@@ -11,33 +14,28 @@ type modifierState struct {
 	cmd   bool
 }
 
-type modalKeyCode int
+type modalKeyCode = ui.KeyCode
+type modalKeyEvent = ui.KeyEvent
 
 const (
-	modalKeyNone modalKeyCode = iota
-	modalKeyLeft
-	modalKeyRight
-	modalKeyUp
-	modalKeyDown
-	modalKeyHome
-	modalKeyEnd
-	modalKeyBackspace
-	modalKeyDelete
-	modalKeyPaste
-	modalKeyClearLine
-	modalKeyLineStart
-	modalKeyLineEnd
-	modalKeyKillEnd
-	modalKeyDelWord
+	modalKeyNone      = ui.KeyNone
+	modalKeyLeft      = ui.KeyLeft
+	modalKeyRight     = ui.KeyRight
+	modalKeyUp        = ui.KeyUp
+	modalKeyDown      = ui.KeyDown
+	modalKeyHome      = ui.KeyHome
+	modalKeyEnd       = ui.KeyEnd
+	modalKeyBackspace = ui.KeyBackspace
+	modalKeyDelete    = ui.KeyDelete
+	modalKeyPaste     = ui.KeyPaste
+	modalKeyClearLine = ui.KeyClearLine
+	modalKeyLineStart = ui.KeyLineStart
+	modalKeyLineEnd   = ui.KeyLineEnd
+	modalKeyKillEnd   = ui.KeyKillEnd
+	modalKeyDelWord   = ui.KeyDelWord
+	modalKeyCopy      = ui.KeyCopy
+	modalKeySelectAll = ui.KeySelectAll
 )
-
-type modalKeyEvent struct {
-	code  modalKeyCode
-	shift bool
-	alt   bool
-	ctrl  bool
-	cmd   bool
-}
 
 type trackpadTapEvents struct {
 	leftDownCount  int

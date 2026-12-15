@@ -73,6 +73,37 @@ func (w *World) DrainAppliedCommands() []Command {
 	return out
 }
 
+// DrainAlerts returns and clears gameplay alert events (under_attack, sector_captured,
+// sector_lost, defence_destroyed, bridge_destroyed, domination_started, unit_ready) for the
+// client alert feed & minimap pings without interfering with telemetry's DrainEvents().
+func (w *World) DrainAlerts() []SimEvent {
+	if len(w.alertEvents) == 0 {
+		return nil
+	}
+	out := make([]SimEvent, len(w.alertEvents))
+	copy(out, w.alertEvents)
+	w.alertEvents = w.alertEvents[:0]
+	return out
+}
+
+func (w *World) emitAlert(sev EventSeverity, kind string, team int, unitID uint32, pos vec.Vec2, detail string) {
+	w.emitEvent(sev, kind, team, unitID, pos, detail)
+	const maxBufferedAlerts = 128
+	if len(w.alertEvents) >= maxBufferedAlerts {
+		copy(w.alertEvents, w.alertEvents[1:])
+		w.alertEvents = w.alertEvents[:len(w.alertEvents)-1]
+	}
+	w.alertEvents = append(w.alertEvents, SimEvent{
+		Tick:     w.tick,
+		Severity: sev,
+		Kind:     kind,
+		Team:     team,
+		UnitID:   unitID,
+		Pos:      pos,
+		Detail:   detail,
+	})
+}
+
 func (w *World) emitEvent(sev EventSeverity, kind string, team int, unitID uint32, pos vec.Vec2, detail string) {
 	const maxBufferedEvents = 512
 	if len(w.events) >= maxBufferedEvents {

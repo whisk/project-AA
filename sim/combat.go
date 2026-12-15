@@ -1094,11 +1094,13 @@ func (w *World) recordEnemyAttack(victim *Unit, p *combat.Projectile) {
 	}
 	victim.lastAttackedTick = w.tick
 	victim.lastAttackerID = p.ShooterID
+	victim.lastAttackerTeam = p.Team
 	if sh, ok := w.units[p.ShooterID]; ok && sh.Kind.IsAlive() {
 		victim.lastAttackerPos = sh.Pos
 	} else {
 		victim.lastAttackerPos = p.StartPos
 	}
+	w.maybeEmitUnderAttackAlert(victim)
 }
 
 func (w *World) applyProjectileImpact(p *combat.Projectile, hit combat.HitResult) {

@@ -1,9 +1,13 @@
 package client
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/whisk/project-aa/client/ui"
+)
 
 func TestSnapshotTextBufferEditing(t *testing.T) {
-	b := newSnapshotTextBuffer(24)
+	b := ui.NewTextBuffer(24)
 
 	for _, r := range "bridge angle" {
 		b.InsertRune(r)
@@ -46,8 +50,8 @@ func TestSnapshotTextBufferEditing(t *testing.T) {
 
 	// Clear resets buffer and caret cleanly
 	b.Clear()
-	if b.String() != "" || b.caret != 0 {
-		t.Fatalf("expected empty buffer after Clear, got %q caret=%d", b.String(), b.caret)
+	if b.String() != "" || b.Caret != 0 {
+		t.Fatalf("expected empty buffer after Clear, got %q caret=%d", b.String(), b.Caret)
 	}
 
 	// UTF-8 runes work cleanly
@@ -60,63 +64,78 @@ func TestSnapshotTextBufferEditing(t *testing.T) {
 }
 
 func TestSnapshotTextBufferMacArrowAndWordShortcuts(t *testing.T) {
-	b := newSnapshotTextBuffer(120)
+	b := ui.NewTextBuffer(120)
 	b.Paste("alpha-beta  gamma delta")
 
 	// Cmd+Left jumps to line start, Cmd+Right jumps to line end
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyLeft, cmd: true}, "")
-	if b.caret != 0 {
-		t.Fatalf("Cmd+Left caret = %d, want 0", b.caret)
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyLeft, Cmd: true}, "")
+	if b.Caret != 0 {
+		t.Fatalf("Cmd+Left caret = %d, want 0", b.Caret)
 	}
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyRight, cmd: true}, "")
-	if b.caret != len([]rune("alpha-beta  gamma delta")) {
-		t.Fatalf("Cmd+Right caret = %d, want end", b.caret)
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyRight, Cmd: true}, "")
+	if b.Caret != len([]rune("alpha-beta  gamma delta")) {
+		t.Fatalf("Cmd+Right caret = %d, want end", b.Caret)
 	}
 
 	// Alt+Left jumps back word by word ("delta" -> "gamma" -> "beta" -> "alpha")
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyLeft, alt: true}, "")
-	if got := string(b.runes[b.caret:]); got != "delta" {
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyLeft, Alt: true}, "")
+	if got := string(b.Runes[b.Caret:]); got != "delta" {
 		t.Fatalf("1st Alt+Left tail = %q, want %q", got, "delta")
 	}
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyLeft, alt: true}, "")
-	if got := string(b.runes[b.caret:]); got != "gamma delta" {
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyLeft, Alt: true}, "")
+	if got := string(b.Runes[b.Caret:]); got != "gamma delta" {
 		t.Fatalf("2nd Alt+Left tail = %q, want %q", got, "gamma delta")
 	}
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyLeft, alt: true}, "")
-	if got := string(b.runes[b.caret:]); got != "beta  gamma delta" {
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyLeft, Alt: true}, "")
+	if got := string(b.Runes[b.Caret:]); got != "beta  gamma delta" {
 		t.Fatalf("3rd Alt+Left tail = %q, want %q", got, "beta  gamma delta")
 	}
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyLeft, alt: true}, "")
-	if b.caret != 0 {
-		t.Fatalf("4th Alt+Left caret = %d, want 0", b.caret)
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyLeft, Alt: true}, "")
+	if b.Caret != 0 {
+		t.Fatalf("4th Alt+Left caret = %d, want 0", b.Caret)
 	}
 
 	// Alt+Right jumps forward word by word ("alpha" -> "-beta" -> "  gamma" -> " delta")
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyRight, alt: true}, "")
-	if got := string(b.runes[:b.caret]); got != "alpha" {
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyRight, Alt: true}, "")
+	if got := string(b.Runes[:b.Caret]); got != "alpha" {
 		t.Fatalf("1st Alt+Right head = %q, want %q", got, "alpha")
 	}
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyRight, alt: true}, "")
-	if got := string(b.runes[:b.caret]); got != "alpha-beta" {
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyRight, Alt: true}, "")
+	if got := string(b.Runes[:b.Caret]); got != "alpha-beta" {
 		t.Fatalf("2nd Alt+Right head = %q, want %q", got, "alpha-beta")
 	}
 
 	// Alt+Backspace deletes previous word ("beta"), keeping "alpha-"
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyBackspace, alt: true}, "")
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyBackspace, Alt: true}, "")
 	if got := b.String(); got != "alpha-  gamma delta" {
 		t.Fatalf("Alt+Backspace got %q, want %q", got, "alpha-  gamma delta")
 	}
 
 	// Alt+Delete deletes next word ("  gamma"), keeping "alpha- delta"
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyDelete, alt: true}, "")
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyDelete, Alt: true}, "")
 	if got := b.String(); got != "alpha- delta" {
 		t.Fatalf("Alt+Delete got %q, want %q", got, "alpha- delta")
 	}
 
 	// Cmd+Backspace deletes from caret to line start, keeping " delta"
-	b.ApplyModalKey(modalKeyEvent{code: modalKeyBackspace, cmd: true}, "")
-	if got := b.String(); got != " delta" || b.caret != 0 {
-		t.Fatalf("Cmd+Backspace got %q caret=%d, want %q caret=0", got, b.caret, " delta")
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeyBackspace, Cmd: true}, "")
+	if got := b.String(); got != " delta" || b.Caret != 0 {
+		t.Fatalf("Cmd+Backspace got %q caret=%d, want %q caret=0", got, b.Caret, " delta")
+	}
+
+	// Cmd+A + Cmd+C copies all, and typing replaces selection
+	b.SetText("seed-42")
+	b.ApplyKey(ui.KeyEvent{Code: ui.KeySelectAll, Cmd: true}, "")
+	if !b.SelectAll {
+		t.Fatalf("expected Cmd+A to set SelectAll")
+	}
+	_, copied := b.ApplyKey(ui.KeyEvent{Code: ui.KeyCopy, Cmd: true}, "")
+	if copied != "seed-42" {
+		t.Fatalf("Cmd+C copied %q, want %q", copied, "seed-42")
+	}
+	b.InsertRune('9')
+	if got := b.String(); got != "9" || b.SelectAll {
+		t.Fatalf("typing after Cmd+A got %q selectAll=%v, want %q false", got, b.SelectAll, "9")
 	}
 }
 

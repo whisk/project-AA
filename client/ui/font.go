@@ -20,14 +20,20 @@ var (
 )
 
 // InitFonts loads the embedded OFL-licensed Chakra Petch Medium & Bold TrueType fonts onto the GPU
-// at 2x-supersampled resolution so HUD text stays crisp and readable on both 1x and Retina screens.
-// Must be called after rl.InitWindow.
+// at high supersampled resolution (64/96 px) so HUD & screen text stays crisp from 75% to 200% UI scale
+// on both 1x and Retina displays. Must be called after rl.InitWindow.
 func InitFonts() {
 	if fontsReady {
 		return
 	}
-	fontMedium = rl.LoadFontFromMemory(".ttf", chakraMediumTTF, 32, nil)
-	fontBold = rl.LoadFontFromMemory(".ttf", chakraBoldTTF, 48, nil)
+	codepoints := make([]int32, 0, 128)
+	for cp := int32(32); cp <= 126; cp++ {
+		codepoints = append(codepoints, cp)
+	}
+	// Extended tactical HUD punctuation: • (bullet), ° (degree), — (em dash), – (en dash), × (multiply), ∞ (infinity)
+	codepoints = append(codepoints, 0x2022, 0x00B0, 0x2014, 0x2013, 0x00D7, 0x221E)
+	fontMedium = rl.LoadFontFromMemory(".ttf", chakraMediumTTF, 64, codepoints)
+	fontBold = rl.LoadFontFromMemory(".ttf", chakraBoldTTF, 96, codepoints)
 	if fontMedium.Texture.ID != 0 {
 		rl.SetTextureFilter(fontMedium.Texture, rl.FilterBilinear)
 	}

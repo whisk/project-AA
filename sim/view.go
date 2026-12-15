@@ -330,6 +330,7 @@ type View interface {
 	CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string)
 	HQAlive(player int) bool
 	Winner() int // -1 ongoing, 0 player 0 wins, 1 player 1 wins, 2 draw
+	MatchStats() MatchStatsSnapshot
 	Units() []UnitSnapshot
 	Bridges() []BridgeSnapshot
 	Projectiles() []ProjectileSnapshot
@@ -615,4 +616,5 @@ func (v *StaticView) Bridges() []BridgeSnapshot {
 func (v *StaticView) Projectiles() []ProjectileSnapshot { return nil }
 func (v *StaticView) RecentBlasts() []BlastEvent        { return nil }
 func (v *StaticView) RecentShots() []ShotEvent          { return nil }
+func (v *StaticView) MatchStats() MatchStatsSnapshot    { return MatchStatsSnapshot{} }
 func (v *StaticView) BackendName() string               { return "none" }

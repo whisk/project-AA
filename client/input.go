@@ -18,11 +18,13 @@ const (
 
 // InputState tracks active input mode, drag state, and edge scrolling.
 type InputState struct {
-	Configured InputMode
-	Active     InputMode // always InputMouse or InputTrackpad
-	EdgeScroll bool
-	PanSpeed   float64
-	ZoomSpeed  float64
+	Configured      InputMode
+	Active          InputMode // always InputMouse or InputTrackpad
+	EdgeScroll      bool
+	EdgeScrollSpeed float64
+	PanSpeed        float64
+	ZoomSpeed       float64
+	Keymap          *Keymap
 
 	dragging     bool
 	lastMouse    vec.Vec2
@@ -36,11 +38,30 @@ func NewInputState(mode InputMode) *InputState {
 		active = InputTrackpad
 	}
 	return &InputState{
-		Configured: mode,
-		Active:     active,
-		EdgeScroll: true,
-		PanSpeed:   1.1,
-		ZoomSpeed:  0.12,
+		Configured:      mode,
+		Active:          active,
+		EdgeScroll:      true,
+		EdgeScrollSpeed: 1.0,
+		PanSpeed:        1.1,
+		ZoomSpeed:       0.12,
+		Keymap:          NewKeymap(nil),
+	}
+}
+
+// ApplySettings synchronizes persisted user input preferences into InputState.
+func (in *InputState) ApplySettings(s Settings, km *Keymap) {
+	if s.InputMode == InputMouse || s.InputMode == InputTrackpad {
+		in.Configured = s.InputMode
+		in.Active = s.InputMode
+	} else {
+		in.Configured = InputAuto
+	}
+	in.EdgeScroll = s.EdgeScroll
+	in.EdgeScrollSpeed = s.EdgeScrollSpeed
+	in.PanSpeed = s.PanSpeed
+	in.ZoomSpeed = s.ZoomSpeed
+	if km != nil {
+		in.Keymap = km
 	}
 }
 
@@ -70,12 +91,15 @@ type FrameActions struct {
 	MouseScreenY float32
 	ClickStartX  float32 // exact press coordinates (populated when SelectClick is true)
 	ClickStartY  float32
+	WheelX       float32
+	WheelY       float32
 }
 
 // Update processes keyboard, mouse, and trackpad input to move/zoom the camera
 // and returns picking clicks in Retina framebuffer coordinates.
 func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
-	if rl.IsKeyPressed(rl.KeyF6) {
+	km := in.Keymap
+	if km.Pressed(ActionToggleInput) {
 		in.ToggleMode()
 	}
 
@@ -96,61 +120,71 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 	nx := vec.Clamp(fbX/math.Max(1, fbW), 0, 1)
 	ny := vec.Clamp(fbY/math.Max(1, fbH), 0, 1)
 
-	// 1. Keyboard panning (Arrow keys; A/G/S/H/F/J are dedicated to unit orders & stances)
+	// 1. Keyboard panning (Arrow keys by default; rebindable via Keymap)
 	focused := rl.IsWindowFocused()
-	var panX, panY float64
+	var keyPanX, keyPanY float64
 	if focused {
-		if rl.IsKeyDown(rl.KeyUp) {
-			panY -= 1
+		if km.Down(ActionPanUp) {
+			keyPanY -= 1
 		}
-		if rl.IsKeyDown(rl.KeyDown) {
-			panY += 1
+		if km.Down(ActionPanDown) {
+			keyPanY += 1
 		}
-		if rl.IsKeyDown(rl.KeyLeft) {
-			panX -= 1
+		if km.Down(ActionPanLeft) {
+			keyPanX -= 1
 		}
-		if rl.IsKeyDown(rl.KeyRight) {
-			panX += 1
+		if km.Down(ActionPanRight) {
+			keyPanX += 1
 		}
 	}
 
 	// Edge scrolling (only when window is focused and mouse is inside window near edges)
+	var edgePanX, edgePanY float64
 	if in.EdgeScroll && focused && rl.IsCursorOnScreen() {
 		const margin = 12.0
 		if float64(mouse.X) >= 0 && float64(mouse.X) < margin {
-			panX -= 1
+			edgePanX -= 1
 		} else if float64(mouse.X) > screenW-margin && float64(mouse.X) <= screenW {
-			panX += 1
+			edgePanX += 1
 		}
 		if float64(mouse.Y) >= 0 && float64(mouse.Y) < margin {
-			panY -= 1
+			edgePanY -= 1
 		} else if float64(mouse.Y) > screenH-margin && float64(mouse.Y) <= screenH {
-			panY += 1
+			edgePanY += 1
 		}
 	}
 
-	if panX != 0 || panY != 0 {
-		v := vec.V2(panX, panY).Norm()
+	if keyPanX != 0 || keyPanY != 0 {
+		v := vec.V2(keyPanX, keyPanY).Norm()
 		speed := cam.OrthoHeight * in.PanSpeed * dt
 		cam.Pan(v.X*speed, v.Y*speed)
 	}
+	if edgePanX != 0 || edgePanY != 0 {
+		v := vec.V2(edgePanX, edgePanY).Norm()
+		edgeSpd := in.EdgeScrollSpeed
+		if edgeSpd <= 0 {
+			edgeSpd = 1.0
+		}
+		speed := cam.OrthoHeight * in.PanSpeed * edgeSpd * dt
+		cam.Pan(v.X*speed, v.Y*speed)
+	}
 
-	// 2. Keyboard zoom (+/-) and camera pitch tilt (V cycles presets; Q/E or PgDn/PgUp tilt smoothly 60..90 deg)
-	if rl.IsKeyPressed(rl.KeyEqual) || rl.IsKeyPressed(rl.KeyKpAdd) {
+	// 2. Keyboard zoom (+/-) and camera pitch tilt (V cycles presets; Q/E or PgDn/PgUp tilt smoothly)
+	if km.Pressed(ActionZoomIn) || rl.IsKeyPressed(rl.KeyKpAdd) {
 		cam.ZoomAt(0.84, 0.5, 0.5, aspect)
 	}
-	if rl.IsKeyPressed(rl.KeyMinus) || rl.IsKeyPressed(rl.KeyKpSubtract) {
+	if km.Pressed(ActionZoomOut) || rl.IsKeyPressed(rl.KeyKpSubtract) {
 		cam.ZoomAt(1.19, 0.5, 0.5, aspect)
 	}
-	if rl.IsKeyPressed(rl.KeyV) {
+	if km.Pressed(ActionCyclePitch) {
 		cam.CyclePitch()
 	}
 	const pitchRate = 28.0
 	if focused {
-		if rl.IsKeyDown(rl.KeyQ) || rl.IsKeyDown(rl.KeyPageDown) {
+		if km.Down(ActionTiltDown) || rl.IsKeyDown(rl.KeyPageDown) {
 			cam.TargetPitchDeg = vec.Clamp(cam.TargetPitchDeg-pitchRate*dt, MinCameraPitchDeg, MaxCameraPitchDeg)
 		}
-		if rl.IsKeyDown(rl.KeyE) || rl.IsKeyDown(rl.KeyPageUp) {
+		if km.Down(ActionTiltUp) || rl.IsKeyDown(rl.KeyPageUp) {
 			cam.TargetPitchDeg = vec.Clamp(cam.TargetPitchDeg+pitchRate*dt, MinCameraPitchDeg, MaxCameraPitchDeg)
 		}
 	}
@@ -280,6 +314,7 @@ func (in *InputState) UpdateModal() FrameActions {
 	rawLeftReleased := rl.IsMouseButtonReleased(rl.MouseButtonLeft)
 	selClick, leftDown, leftRel := resolveLeftButtonActions(rawLeftPressed, rawLeftDown, rawLeftReleased, in.prevLeftDown, ev, false, false)
 
+	wheel := rl.GetMouseWheelMoveV()
 	// Keep Shift/Alt/Ctrl/Cmd false on FrameActions while a modal owns keyboard input so
 	// battlefield overlays (e.g. Alt show-all-HP) never react to text-editing modifiers.
 	act := FrameActions{
@@ -290,6 +325,8 @@ func (in *InputState) UpdateModal() FrameActions {
 		MouseScreenY: mouse.Y,
 		ClickStartX:  mouse.X,
 		ClickStartY:  mouse.Y,
+		WheelX:       wheel.X,
+		WheelY:       wheel.Y,
 	}
 	if selClick && ev.leftDownCount > 0 {
 		act.MouseScreenX = ev.leftDownX

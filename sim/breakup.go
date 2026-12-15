@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"fmt"
 	"math"
 
 	"github.com/whisk/project-aa/sim/phys"
@@ -29,6 +30,7 @@ func (w *World) drownUnit(unitID uint32) {
 		w.breakApart(unitID, BreakImpact)
 		return
 	}
+	w.recordUnitLost(u)
 	u.Kind = EntityWreck
 	u.Wreck = true
 	u.Team = -1
@@ -287,6 +289,13 @@ func (w *World) breakApart(unitID uint32, cause BreakCause) {
 	}
 
 	uDef := w.gd.Units.Units[u.TypeKey]
+	if u.Kind.IsAlive() {
+		w.recordUnitLost(u)
+		if u.Kind == EntityStructure && uDef.IsDefence && (u.Team == 0 || u.Team == 1) {
+			w.emitAlert(SeverityWarn, "defence_destroyed", u.Team, u.ID, u.Pos,
+				fmt.Sprintf("%s destroyed", w.unitDisplayName(u.TypeKey)))
+		}
+	}
 	st, hasBody := w.phys.Body(u.BodyID)
 	baseVel := u.Vel
 	baseAngVel := 0.0

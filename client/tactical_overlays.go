@@ -101,7 +101,10 @@ func buildUnitGroupLabels(groups [10][]uint32) map[uint32]string {
 	return labels
 }
 
-func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, sel *selectionState, showAll bool, playerTeam int) {
+func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, sel *selectionState, showAll bool, hbMode HealthBarMode, playerTeam int) {
+	if hbMode == HealthBarsAlways {
+		showAll = true
+	}
 	rlCam := cam.RaylibCamera()
 	var unitGroups map[uint32]string
 	if sel != nil {
@@ -124,7 +127,8 @@ func drawUnitStatusBars(snaps []sim.UnitSnapshot, alpha float64, cam *Camera, se
 		}
 		hasGroup := groupLbl != ""
 		showCoverPip := isSel && (u.Concealed || u.InCover)
-		drawHP := !u.Indestructible && u.MaxHP > 0 && (damaged || isSel || showAll || u.UnderConstruction || showBuildTimer)
+		showByMode := isSel || showAll || (hbMode != HealthBarsSelected && damaged)
+		drawHP := !u.Indestructible && u.MaxHP > 0 && (showByMode || u.UnderConstruction || showBuildTimer)
 		if !drawHP && !u.UnderConstruction && !u.Sinking && !showRecharge && !showDeploy && !showBuildTimer && !hasGroup && !showCoverPip {
 			continue
 		}

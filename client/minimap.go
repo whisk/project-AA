@@ -395,19 +395,23 @@ func (m *minimapWidget) HandleInput(
 	sel *selectionState,
 	cam *Camera,
 	act FrameActions,
-	screenW, topOffset float32,
+	screenW, topOffset, uiScale float32,
 	playerTeam int,
 	spectator bool,
+	km *Keymap,
 ) bool {
-	if rl.IsKeyPressed(rl.KeyM) {
+	if km.Pressed(ActionCycleMinimap) {
 		m.CycleMode()
 	}
-	outer := m.Rect(screenW, topOffset, 1.0)
+	if uiScale < 0.75 {
+		uiScale = 1.0
+	}
+	outer := m.Rect(screenW, topOffset, uiScale)
 	if outer.W <= 0 || outer.H <= 0 {
 		m.dragging = false
 		return false
 	}
-	inner := m.innerRect(outer, 1.0)
+	inner := m.innerRect(outer, uiScale)
 	over := outer.Contains(act.MouseScreenX, act.MouseScreenY)
 
 	if act.SelectClick && over {
@@ -479,7 +483,7 @@ func (m *minimapWidget) HandleInput(
 	return over
 }
 
-// Draw renders the minimap panel, terrain+sector texture, flags, structures, units, and camera viewport box.
+// Draw renders the minimap panel, terrain+sector texture, flags, structures, units, alert pings, and camera viewport box.
 func (m *minimapWidget) Draw(
 	ctx *ui.Context,
 	view sim.View,
@@ -487,6 +491,7 @@ func (m *minimapWidget) Draw(
 	cam *Camera,
 	aspect float64,
 	topOffset float32,
+	pings []minimapPing,
 ) ui.Rect {
 	outer := m.Rect(ctx.ScreenW, topOffset, ctx.Scale)
 	if outer.W <= 0 || outer.H <= 0 || !m.texReady || view == nil {
@@ -570,6 +575,29 @@ func (m *minimapWidget) Draw(
 			rl.DrawCircleV(rl.NewVector2(ux, uy), r+0.7, rl.NewColor(10, 14, 18, 200))
 			rl.DrawCircleV(rl.NewVector2(ux, uy), r, col)
 		}
+	}
+
+	// 2b. Alert ping rings (expanding & fading circles clipped inside the minimap interior)
+	if len(pings) > 0 {
+		rl.BeginScissorMode(int32(inner.X), int32(inner.Y), int32(inner.W), int32(inner.H))
+		for _, p := range pings {
+			if p.MaxAge <= 0 {
+				continue
+			}
+			t := vec.Clamp(p.Age/p.MaxAge, 0, 1)
+			px, py := m.worldToScreen(p.Pos.X, p.Pos.Y, inner)
+			a := uint8(math.Round((1.0 - t) * 245))
+			col := rl.NewColor(p.Color.R, p.Color.G, p.Color.B, a)
+			r1 := float32(3.5 + t*22.0*float64(ctx.Scale))
+			rl.DrawCircleLines(int32(px), int32(py), r1, col)
+			if t > 0.18 {
+				t2 := vec.Clamp((t-0.18)/0.82, 0, 1)
+				r2 := float32(2.5 + t2*16.0*float64(ctx.Scale))
+				a2 := uint8(math.Round((1.0 - t2) * 210))
+				rl.DrawCircleLines(int32(px), int32(py), r2, rl.NewColor(p.Color.R, p.Color.G, p.Color.B, a2))
+			}
+		}
+		rl.EndScissorMode()
 	}
 
 	// 3. Camera viewport rectangle (accounting for pitch foreshortening along Y)

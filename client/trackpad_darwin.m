@@ -49,7 +49,9 @@ enum {
     RTSModalKeyLineStart = 11,
     RTSModalKeyLineEnd   = 12,
     RTSModalKeyKillEnd   = 13,
-    RTSModalKeyDelWord   = 14
+    RTSModalKeyDelWord   = 14,
+    RTSModalKeyCopy      = 15,
+    RTSModalKeySelectAll = 16
 };
 
 #define RTS_MAX_MODAL_KEYS 64
@@ -92,6 +94,12 @@ static int rtsMapModalKey(NSEvent *event, int alt, int ctrl, int cmd) {
         NSString *chars = [[event charactersIgnoringModifiers] lowercaseString];
         if ([chars isEqualToString:@"v"] || kc == 9) {         // kVK_ANSI_V
             return RTSModalKeyPaste;
+        }
+        if ([chars isEqualToString:@"c"] || kc == 8) {         // kVK_ANSI_C
+            return RTSModalKeyCopy;
+        }
+        if (cmd && ([chars isEqualToString:@"a"] || kc == 0)) { // kVK_ANSI_A (Cmd+A Select All)
+            return RTSModalKeySelectAll;
         }
         if ([chars isEqualToString:@"u"] || kc == 32) {        // kVK_ANSI_U
             return RTSModalKeyClearLine;

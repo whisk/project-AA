@@ -47,13 +47,19 @@ type selectionState struct {
 	lastGroupKey  int
 	lastGroupTime float64
 
+	keymap          *Keymap
+	rangeCircleMode RangeCircleMode
+	playerTeam      int
+
 	ping orderFeedback
 }
 
 func newSelectionState() *selectionState {
 	return &selectionState{
-		selected:     make(map[uint32]bool, 32),
-		lastGroupKey: -1,
+		selected:        make(map[uint32]bool, 32),
+		lastGroupKey:    -1,
+		keymap:          NewKeymap(nil),
+		rangeCircleMode: RangeCirclesSelected,
 	}
 }
 
@@ -173,7 +179,7 @@ func (s *selectionState) handleInput(
 	altDown := act.AltDown
 	rlCam := cam.RaylibCamera()
 
-	// 1. Escape cancels armed order modes first, then clears selection (unless Help panel already consumed Esc)
+	// 1. Escape cancels armed order modes first, then clears selection (unless already consumed)
 	if !escConsumed && rl.IsKeyPressed(rl.KeyEscape) {
 		if s.attackMoveArmed || s.attackGroundArmed || s.patrolArmed {
 			s.attackMoveArmed = false
@@ -184,24 +190,25 @@ func (s *selectionState) handleInput(
 		}
 	}
 
-	// 2. Unit order hotkeys: A (attack-move), P (patrol), G (attack-ground / force-fire), S (stop), H (hold)
+	// 2. Unit order hotkeys (rebindable via Keymap: A attack-move, P patrol, G attack-ground, S stop, H hold)
+	km := s.keymap
 	if len(s.selected) > 0 {
-		if rl.IsKeyPressed(rl.KeyA) {
+		if km.Pressed(ActionAttackMove) {
 			s.attackMoveArmed = !s.attackMoveArmed
 			s.attackGroundArmed = false
 			s.patrolArmed = false
 		}
-		if rl.IsKeyPressed(rl.KeyP) {
+		if km.Pressed(ActionPatrol) {
 			s.patrolArmed = !s.patrolArmed
 			s.attackMoveArmed = false
 			s.attackGroundArmed = false
 		}
-		if rl.IsKeyPressed(rl.KeyG) {
+		if km.Pressed(ActionAttackGround) {
 			s.attackGroundArmed = !s.attackGroundArmed
 			s.attackMoveArmed = false
 			s.patrolArmed = false
 		}
-		if rl.IsKeyPressed(rl.KeyS) {
+		if km.Pressed(ActionStop) {
 			s.attackMoveArmed = false
 			s.attackGroundArmed = false
 			s.patrolArmed = false
@@ -211,7 +218,7 @@ func (s *selectionState) handleInput(
 				UnitIDs: s.selectedIDs(),
 			})
 		}
-		if rl.IsKeyPressed(rl.KeyH) {
+		if km.Pressed(ActionHoldPosition) {
 			s.attackMoveArmed = false
 			s.attackGroundArmed = false
 			s.patrolArmed = false
@@ -791,7 +798,11 @@ func drawWeaponRange2D(
 // traces, queued legs, waypoint markers, tactical corner-bracket selection frames, and click-order
 // pings AFTER EndMode3D so terrain ridges, cliffs, water, and tank hulls never occlude or clip them.
 func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, gd *data.GameData, snaps []sim.UnitSnapshot, alpha float64, cam *Camera) {
-	if len(s.selected) == 0 && s.ping.timer <= 0 {
+	rcMode := s.rangeCircleMode
+	if rcMode == "" {
+		rcMode = RangeCirclesSelected
+	}
+	if len(s.selected) == 0 && s.ping.timer <= 0 && rcMode != RangeCirclesAlways {
 		return
 	}
 	rlCam := cam.RaylibCamera()
@@ -799,9 +810,28 @@ func (s *selectionState) drawOverlays2D(ter *terrain.Terrain, gd *data.GameData,
 		return rl.GetWorldToScreen(rl.NewVector3(float32(wx), float32(wz), float32(wy)), rlCam)
 	}
 
-	// Pass 0: Single-selected unit weapon range ring (transparent red dots; skipped when 2+ units selected)
-	if sole := s.singleSelectedUnit(snaps); sole != nil {
-		drawWeaponRange2D(ter, gd, sole, alpha, cam, rlCam)
+	// Pass 0: Weapon range rings (respecting Settings.RangeCircles: selected / always / never)
+	switch rcMode {
+	case RangeCirclesSelected:
+		if sole := s.singleSelectedUnit(snaps); sole != nil {
+			drawWeaponRange2D(ter, gd, sole, alpha, cam, rlCam)
+		}
+	case RangeCirclesAlways:
+		drawn := 0
+		for i := range snaps {
+			u := &snaps[i]
+			if !u.Kind.IsAlive() || (s.playerTeam >= 0 && u.Team != s.playerTeam) {
+				continue
+			}
+			if u.Kind == sim.EntityStructure && u.IsFactory {
+				continue
+			}
+			drawWeaponRange2D(ter, gd, u, alpha, cam, rlCam)
+			drawn++
+			if drawn >= 16 {
+				break
+			}
+		}
 	}
 
 	// Pass 1: Subtle semi-translucent dashed path, queued order traces & factory rally lines

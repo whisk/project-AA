@@ -19,15 +19,19 @@ func (r Rect) Contains(px, py float32) bool {
 }
 
 func (r Rect) Inset(pad float32) Rect {
-	w := r.W - pad*2
-	h := r.H - pad*2
+	return r.InsetXY(pad, pad)
+}
+
+func (r Rect) InsetXY(px, py float32) Rect {
+	w := r.W - px*2
+	h := r.H - py*2
 	if w < 0 {
 		w = 0
 	}
 	if h < 0 {
 		h = 0
 	}
-	return Rect{X: r.X + pad, Y: r.Y + pad, W: w, H: h}
+	return Rect{X: r.X + px, Y: r.Y + py, W: w, H: h}
 }
 
 // Style holds the flat, clean dark RTS HUD palette.
@@ -42,6 +46,7 @@ type Style struct {
 	TextPrimary  rl.Color
 	TextMuted    rl.Color
 	BarBg        rl.Color
+	Accent       rl.Color
 	Good         rl.Color
 	Warning      rl.Color
 	Danger       rl.Color
@@ -59,6 +64,7 @@ func DefaultStyle() Style {
 		TextPrimary:  rl.NewColor(235, 242, 248, 255),
 		TextMuted:    rl.NewColor(162, 178, 196, 255),
 		BarBg:        rl.NewColor(10, 13, 18, 235),
+		Accent:       TeamAccent(0),
 		Good:         rl.NewColor(76, 218, 96, 240),
 		Warning:      rl.NewColor(244, 194, 58, 240),
 		Danger:       rl.NewColor(242, 74, 66, 240),
@@ -88,19 +94,49 @@ func HealthColor(frac float32, st Style) rl.Color {
 	return st.Good
 }
 
+// TooltipSpec defines a delayed UI-only hover tooltip (never used for world units/terrain).
+type TooltipSpec struct {
+	ID     string
+	Anchor Rect
+	Title  string
+	Lines  []string
+	Accent rl.Color
+}
+
 // Context holds per-frame immediate-mode UI state and mouse consumption tracking.
 type Context struct {
 	ScreenW float32
 	ScreenH float32
 	Scale   float32
 	Style   Style
+	Theme   Theme
 
-	MouseX       float32
-	MouseY       float32
-	MouseDown    bool
-	MousePressed bool
-	RightPressed bool
-	ShiftDown    bool
+	MouseX        float32
+	MouseY        float32
+	MouseDown     bool
+	MousePressed  bool
+	MouseReleased bool
+	RightPressed  bool
+	ShiftDown     bool
+	WheelY        float32
+	FrameDT       float64
+
+	// ActiveDragID tracks the currently dragged widget (e.g. slider or scrollbar) across frames
+	// so dragging stays smooth even when the pointer drifts outside the track vertically.
+	ActiveDragID string
+
+	// scissorStack tracks nested scissor rectangles (ScrollPane + inner Toggle/TextInput clips)
+	// so PopScissor restores the parent clip instead of prematurely disabling GL scissor testing.
+	scissorStack []Rect
+
+	// scrollCache stores per-ID scroll offsets and auto-measured content heights for ScrollBox.
+	scrollCache map[string]*scrollState
+
+	// Hover tooltip tracking (0.4 s delay before showing UI-only widget tooltips).
+	hoverTipID     string
+	hoverTipTime   float64
+	hoverTipActive bool
+	hoverTipSpec   TooltipSpec
 
 	// ConsumedMouse is true whenever the pointer hovers or clicks inside any UI widget drawn this frame.
 	ConsumedMouse bool
@@ -109,8 +145,10 @@ type Context struct {
 // NewContext initializes a UI context with default styling.
 func NewContext() *Context {
 	return &Context{
-		Scale: 1.0,
-		Style: DefaultStyle(),
+		Scale:       1.0,
+		Style:       DefaultStyle(),
+		Theme:       DefaultTheme(),
+		scrollCache: make(map[string]*scrollState),
 	}
 }
 
@@ -118,6 +156,9 @@ func NewContext() *Context {
 func (c *Context) BeginFrame(scale float32) {
 	if scale < 0.75 {
 		scale = 1.0
+	}
+	if scale > 2.0 {
+		scale = 2.0
 	}
 	c.Scale = scale
 	c.ScreenW = float32(rl.GetScreenWidth())
@@ -127,9 +168,71 @@ func (c *Context) BeginFrame(scale float32) {
 	c.MouseY = m.Y
 	c.MouseDown = rl.IsMouseButtonDown(rl.MouseButtonLeft)
 	c.MousePressed = rl.IsMouseButtonPressed(rl.MouseButtonLeft)
+	c.MouseReleased = rl.IsMouseButtonReleased(rl.MouseButtonLeft)
 	c.RightPressed = rl.IsMouseButtonPressed(rl.MouseButtonRight)
 	c.ShiftDown = rl.IsKeyDown(rl.KeyLeftShift) || rl.IsKeyDown(rl.KeyRightShift)
+	c.WheelY = rl.GetMouseWheelMoveV().Y
+	c.FrameDT = float64(rl.GetFrameTime())
+	if c.FrameDT > 0.1 {
+		c.FrameDT = 0.1
+	}
 	c.ConsumedMouse = false
+	c.hoverTipActive = false
+	c.scissorStack = c.scissorStack[:0]
+}
+
+// PushScissor intersects r with any active parent scissor rect and applies GL scissor clipping.
+func (c *Context) PushScissor(r Rect) {
+	eff := r
+	if n := len(c.scissorStack); n > 0 {
+		p := c.scissorStack[n-1]
+		x0 := float32(math.Max(float64(eff.X), float64(p.X)))
+		y0 := float32(math.Max(float64(eff.Y), float64(p.Y)))
+		x1 := float32(math.Min(float64(eff.X+eff.W), float64(p.X+p.W)))
+		y1 := float32(math.Min(float64(eff.Y+eff.H), float64(p.Y+p.H)))
+		if x1 < x0 {
+			x1 = x0
+		}
+		if y1 < y0 {
+			y1 = y0
+		}
+		eff = R(x0, y0, x1-x0, y1-y0)
+	}
+	c.scissorStack = append(c.scissorStack, eff)
+	rl.BeginScissorMode(int32(eff.X), int32(eff.Y), int32(eff.W), int32(eff.H))
+}
+
+// PopScissor pops the current scissor rect and restores the parent scissor rect (or disables
+// scissor testing when the stack becomes empty).
+func (c *Context) PopScissor() {
+	n := len(c.scissorStack)
+	if n == 0 {
+		rl.EndScissorMode()
+		return
+	}
+	c.scissorStack = c.scissorStack[:n-1]
+	if len(c.scissorStack) > 0 {
+		p := c.scissorStack[len(c.scissorStack)-1]
+		rl.BeginScissorMode(int32(p.X), int32(p.Y), int32(p.W), int32(p.H))
+	} else {
+		rl.EndScissorMode()
+	}
+}
+
+// PointInClip reports whether (px, py) lies inside the active scissor clip rect (or true if unclipped).
+func (c *Context) PointInClip(px, py float32) bool {
+	if n := len(c.scissorStack); n > 0 {
+		return c.scissorStack[n-1].Contains(px, py)
+	}
+	return true
+}
+
+// RectVisible reports whether r overlaps the active scissor clip rect (or true if unclipped).
+func (c *Context) RectVisible(r Rect) bool {
+	if n := len(c.scissorStack); n > 0 {
+		return r.Overlaps(c.scissorStack[n-1])
+	}
+	return true
 }
 
 // SyncInput merges OS-captured trackpad tap-to-click / two-finger click events (which GLFW can
@@ -148,6 +251,29 @@ func (c *Context) SyncInput(mx, my float32, leftClick, rightClick, leftDown bool
 	if leftDown {
 		c.MouseDown = true
 	}
+}
+
+// SyncInputFull merges pointer clicks, release state, scroll wheel, and frame dt into the UI context.
+func (c *Context) SyncInputFull(mx, my float32, leftClick, rightClick, leftDown, leftReleased bool, wheelY float32, dt float64) {
+	c.SyncInput(mx, my, leftClick, rightClick, leftDown)
+	if leftReleased {
+		c.MouseReleased = true
+	}
+	if wheelY != 0 {
+		c.WheelY = wheelY
+	}
+	if dt > 0 {
+		c.FrameDT = dt
+	}
+}
+
+// ConsumeClick clears MousePressed and RightPressed for the remainder of this frame (used when
+// transitioning screens or closing modals so a single tap never clicks through onto the next screen).
+func (c *Context) ConsumeClick() {
+	c.MousePressed = false
+	c.RightPressed = false
+	c.ActiveDragID = ""
+	c.ConsumedMouse = true
 }
 
 // S scales a logical pixel dimension by the active UI scale.
@@ -237,7 +363,10 @@ func (c *Context) CenteredBoldLabel(r Rect, text string, size int32, col rl.Colo
 
 // Button draws a clickable flat button and returns true when left-clicked.
 func (c *Context) Button(r Rect, label string, active bool, accent rl.Color) bool {
-	hover := r.Contains(c.MouseX, c.MouseY)
+	if !c.RectVisible(r) {
+		return false
+	}
+	hover := c.PointInClip(c.MouseX, c.MouseY) && r.Contains(c.MouseX, c.MouseY)
 	if hover {
 		c.ConsumedMouse = true
 	}
@@ -258,7 +387,10 @@ func (c *Context) Button(r Rect, label string, active bool, accent rl.Color) boo
 
 // Card draws an interactive unit/group card background with an accent bar; returns (leftClick, hovered).
 func (c *Context) Card(r Rect, accent rl.Color, highlighted bool) (clicked bool, hovered bool) {
-	hovered = r.Contains(c.MouseX, c.MouseY)
+	if !c.RectVisible(r) {
+		return false, false
+	}
+	hovered = c.PointInClip(c.MouseX, c.MouseY) && r.Contains(c.MouseX, c.MouseY)
 	if hovered {
 		c.ConsumedMouse = true
 	}

@@ -10,6 +10,7 @@ import (
 	"github.com/whisk/project-aa/client/ui"
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim"
+	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
@@ -446,123 +447,55 @@ func drawStancePillRow(ctx *ui.Context, r ui.Rect, world *sim.World, playerTeam 
 	}
 }
 
-func tooltipCardRect(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOffset, minCardW, extraH float32) ui.Rect {
-	titleSz := ui.MeasureTextBold(info.Title, 14)
-	badgeSz := ui.MeasureTextBold(info.Badge, 10)
-	l1Sz := ui.MeasureText(info.Line1, 12)
-	l2Sz := ui.MeasureText(info.Line2, 11)
-
-	textW := titleSz.X + badgeSz.X + ctx.S(24)
-	if l1Sz.X > textW {
-		textW = l1Sz.X
-	}
-	if l2Sz.X > textW {
-		textW = l2Sz.X
-	}
-	iconSize := ctx.S(34)
-	pad := ctx.S(10)
-	cardW := pad + iconSize + ctx.S(10) + textW + pad
-	if cardW < ctx.S(190) {
-		cardW = ctx.S(190)
-	}
-	if cardW < minCardW {
-		cardW = minCardW
-	}
-	cardH := tooltipCardHeight(ctx, info) + extraH
-
-	// Clamp cleanly inside screen bounds
-	if x+cardW > ctx.ScreenW-ctx.S(8) {
-		x = ctx.ScreenW - cardW - ctx.S(8)
-	}
-	if x < ctx.S(8) {
-		x = ctx.S(8)
-	}
-	if y+cardH > ctx.ScreenH-ctx.S(8) {
-		y = ctx.ScreenH - cardH - ctx.S(8)
-	}
-	if y < topOffset+ctx.S(8) {
-		y = topOffset + ctx.S(8)
-	}
-	return ui.R(x, y, cardW, cardH)
-}
-
-func drawTooltipCard(ctx *ui.Context, x, y float32, info unitTooltipInfo, topOffset, minCardW, extraH float32) ui.Rect {
-	badgeSz := ui.MeasureTextBold(info.Badge, 10)
-	iconSize := ctx.S(34)
-	pad := ctx.S(10)
-
+func unitAutoCardSpec(ctx *ui.Context, info unitTooltipInfo, minCardW, extraBottom float32) ui.AutoCardSpec {
 	accent := ui.TeamAccent(info.Team)
-	r := tooltipCardRect(ctx, x, y, info, topOffset, minCardW, extraH)
-	rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), rl.NewColor(12, 17, 24, 236))
-	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), accent)
-
-	ctx.UnitIcon(ui.R(r.X+pad, r.Y+ctx.S(8), iconSize, iconSize), info.TypeKey, accent)
-
-	tx := r.X + pad + iconSize + ctx.S(10)
-	ty := r.Y + ctx.S(7)
-	ctx.BoldLabel(tx, ty, info.Title, 14, rl.RayWhite)
-
-	// Team badge top-right inside card
-	bw := badgeSz.X + ctx.S(10)
-	bh := ctx.S(15)
-	bx := r.X + r.W - bw - pad
-	by := r.Y + ctx.S(7)
-	rl.DrawRectangle(int32(bx), int32(by), int32(bw), int32(bh), rl.NewColor(20, 28, 38, 235))
-	rl.DrawRectangleLines(int32(bx), int32(by), int32(bw), int32(bh), accent)
-	ui.DrawTextBold(info.Badge, bx+ctx.S(5), by+ctx.S(2), 10, accent)
-
-	curY := ty + ctx.S(18)
-	if info.ShowHP {
-		barW := r.W - (tx - r.X) - pad
-		col := rl.NewColor(80, 225, 95, 235)
-		if info.HPFrac < 0.35 {
-			col = rl.NewColor(245, 72, 64, 235)
-		} else if info.HPFrac < 0.65 {
-			col = rl.NewColor(245, 198, 60, 235)
-		}
-		ctx.ProgressBar(ui.R(tx, curY, barW, ctx.S(4)), info.HPFrac, col)
-		curY += ctx.S(8)
+	barCol := ui.HealthColor(info.HPFrac, ctx.Style)
+	minWLogical := float32(190)
+	if ctx != nil && ctx.Scale > 0 && minCardW/ctx.Scale > minWLogical {
+		minWLogical = minCardW / ctx.Scale
 	}
-	if info.Line1 != "" {
-		ctx.Label(tx, curY, info.Line1, 12, ctx.Style.TextPrimary)
-		curY += ctx.S(15)
+	return ui.AutoCardSpec{
+		Title:       info.Title,
+		Badge:       info.Badge,
+		BadgeColor:  accent,
+		IconTypeKey: info.TypeKey,
+		Accent:      accent,
+		BgColor:     rl.NewColor(12, 17, 24, 236),
+		ShowBar:     info.ShowHP,
+		BarFrac:     info.HPFrac,
+		BarColor:    barCol,
+		Lines: []ui.AutoCardLine{
+			{Text: info.Line1, Size: 12, Color: ctx.Style.TextPrimary},
+			{Text: info.Line2, Size: 11, Color: ctx.Style.TextMuted},
+		},
+		MinW:        minWLogical,
+		MaxWFrac:    0.46,
+		ExtraBottom: extraBottom,
 	}
-	if info.Line2 != "" {
-		ctx.Label(tx, curY, info.Line2, 11, ctx.Style.TextMuted)
-	}
-	return r
 }
 
-func multiSelectionCardRect(ctx *ui.Context, title, summary string, minCardW, extraH float32) ui.Rect {
-	tSz := ui.MeasureTextBold(title, 13)
-	sSz := ui.MeasureText(summary, 12)
-	pad := ctx.S(10)
-	cw := float32(math.Max(float64(tSz.X), float64(sSz.X))) + pad*2
-	if cw < ctx.S(180) {
-		cw = ctx.S(180)
+func multiAutoCardSpec(ctx *ui.Context, title, summary string, team int, minCardW, extraBottom float32) ui.AutoCardSpec {
+	accent := ui.TeamAccent(team)
+	minWLogical := float32(180)
+	if ctx != nil && ctx.Scale > 0 && minCardW/ctx.Scale > minWLogical {
+		minWLogical = minCardW / ctx.Scale
 	}
-	if cw < minCardW {
-		cw = minCardW
+	return ui.AutoCardSpec{
+		Title:   title,
+		Accent:  accent,
+		BgColor: rl.NewColor(12, 17, 24, 232),
+		Lines: []ui.AutoCardLine{
+			{Text: summary, Size: 12, Color: ctx.Style.TextPrimary},
+		},
+		MinW:        minWLogical,
+		MaxWFrac:    0.46,
+		ExtraBottom: extraBottom,
 	}
-	ch := ctx.S(46) + extraH
-	return ui.R(ctx.S(12), ctx.ScreenH-ch-ctx.S(12), cw, ch)
 }
 
-func tooltipCardHeight(ctx *ui.Context, info unitTooltipInfo) float32 {
-	cardH := ctx.S(46)
-	if info.Line2 != "" {
-		cardH += ctx.S(16)
-	}
-	if info.ShowHP {
-		cardH += ctx.S(8)
-	}
-	return cardH
-}
-
-// drawUnitHoverAndSelectionTooltip renders a single fixed bottom-left inspector dock (zero
-// battlefield overlap): shows the unit/building currently under the cursor while hovering,
-// otherwise shows the active single-unit or multi-unit selection (with clickable stance pills
-// when world != nil and owned mobile vehicles are selected).
+// drawUnitHoverAndSelectionTooltip renders a single fixed bottom-left inspector dock via ui.AutoCard
+// (zero battlefield overlap): shows the unit/building currently under the cursor while hovering,
+// otherwise shows the active single-unit or multi-unit selection with clickable stance pills.
 func drawUnitHoverAndSelectionTooltip(
 	ctx *ui.Context,
 	world *sim.World,
@@ -581,8 +514,6 @@ func drawUnitHoverAndSelectionTooltip(
 	}
 	gd := view.GameData()
 
-	// Precompute active selection & stance controls so hovering over the interactive dock itself
-	// never gets preempted by a unit rendered underneath the bottom-left card.
 	var selected []*sim.UnitSnapshot
 	if sel != nil && len(sel.selected) > 0 {
 		for i := range snaps {
@@ -595,55 +526,197 @@ func drawUnitHoverAndSelectionTooltip(
 	stances := summarizeSelectionStances(selected, playerTeam)
 	showStances := world != nil && len(stances.vehicleIDs) > 0
 
-	var stanceMinW, stanceExtraH float32
+	var stanceMinW, stanceExtraLogical float32
 	if showStances {
 		_, _, _, _, _, _, rowW := stancePillMetrics(ctx, stances)
 		stanceMinW = ctx.S(10)*2 + rowW
-		stanceExtraH = ctx.S(28)
+		stanceExtraLogical = 28
 	}
 
-	var singleInfo unitTooltipInfo
-	var multiTitle, multiSummary string
+	var activeSpec ui.AutoCardSpec
 	var activeDockRect ui.Rect
+	hasSelectionDock := false
 	if len(selected) == 1 {
-		singleInfo = buildUnitTooltipInfo(selected[0], gd, playerTeam)
-		cardH := tooltipCardHeight(ctx, singleInfo) + stanceExtraH
-		activeDockRect = tooltipCardRect(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), singleInfo, topOffset, stanceMinW, stanceExtraH)
+		activeSpec = unitAutoCardSpec(ctx, buildUnitTooltipInfo(selected[0], gd, playerTeam), stanceMinW, stanceExtraLogical)
+		w, h := ctx.MeasureAutoCard(activeSpec)
+		activeDockRect = ctx.DockRect(ui.AnchorBottomLeft, w, h, 12, 12, topOffset)
+		hasSelectionDock = true
 	} else if len(selected) > 1 {
-		multiTitle, multiSummary = buildSelectionSummaryLines(selected, gd)
-		activeDockRect = multiSelectionCardRect(ctx, multiTitle, multiSummary, stanceMinW, stanceExtraH)
+		title, summary := buildSelectionSummaryLines(selected, gd)
+		activeSpec = multiAutoCardSpec(ctx, title, summary, selected[0].Team, stanceMinW, stanceExtraLogical)
+		w, h := ctx.MeasureAutoCard(activeSpec)
+		activeDockRect = ctx.DockRect(ui.AnchorBottomLeft, w, h, 12, 12, topOffset)
+		hasSelectionDock = true
 	}
 
-	pointerOnInteractiveDock := showStances && activeDockRect.Contains(ctx.MouseX, ctx.MouseY)
+	pointerOnInteractiveDock := showStances && hasSelectionDock && activeDockRect.Contains(ctx.MouseX, ctx.MouseY)
 
 	// 1. Hover priority: show hovered unit/building cleanly in the bottom-left dock (no stance pills)
 	if !ctx.ConsumedMouse && !pointerOnInteractiveDock && (sel == nil || !sel.boxDragging) && cam != nil {
 		rlCam := cam.RaylibCamera()
 		if hovered := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, ctx.MouseX, ctx.MouseY); hovered != nil {
-			info := buildUnitTooltipInfo(hovered, gd, playerTeam)
-			cardH := tooltipCardHeight(ctx, info)
-			drawTooltipCard(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), info, topOffset, 0, 0)
+			spec := unitAutoCardSpec(ctx, buildUnitTooltipInfo(hovered, gd, playerTeam), 0, 0)
+			w, h := ctx.MeasureAutoCard(spec)
+			r := ctx.DockRect(ui.AnchorBottomLeft, w, h, 12, 12, topOffset)
+			ctx.DrawAutoCard(r, spec)
 			return
 		}
 	}
 
 	// 2. Fallback: show active selection in the same bottom-left dock
-	if len(selected) == 1 {
-		cardH := tooltipCardHeight(ctx, singleInfo) + stanceExtraH
-		r := drawTooltipCard(ctx, ctx.S(12), ctx.ScreenH-cardH-ctx.S(12), singleInfo, topOffset, stanceMinW, stanceExtraH)
+	if hasSelectionDock {
+		ctx.DrawAutoCard(activeDockRect, activeSpec)
 		if showStances {
-			drawStancePillRow(ctx, r, world, playerTeam, stances)
-		}
-	} else if len(selected) > 1 {
-		pad := ctx.S(10)
-		r := activeDockRect
-		accent := ui.TeamAccent(selected[0].Team)
-		rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), rl.NewColor(12, 17, 24, 232))
-		rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), accent)
-		ctx.BoldLabel(r.X+pad, r.Y+ctx.S(7), multiTitle, 13, accent)
-		ctx.Label(r.X+pad, r.Y+ctx.S(25), multiSummary, 12, ctx.Style.TextPrimary)
-		if showStances {
-			drawStancePillRow(ctx, r, world, playerTeam, stances)
+			drawStancePillRow(ctx, activeDockRect, world, playerTeam, stances)
 		}
 	}
+}
+
+// drawCornerTerrainReadout renders a compact fixed bottom-right corner readout describing the
+// hovered sector (name, owner/home, income, factory type) and terrain cell (surface/bridge,
+// elevation, slope class, vehicle speed modifier). Zero floating battlefield tooltips!
+func drawCornerTerrainReadout(
+	ctx *ui.Context,
+	view sim.View,
+	ter *terrain.Terrain,
+	hoverPos vec.Vec3,
+	hoverOK bool,
+	playerTeam int,
+) {
+	if ctx == nil || view == nil || ter == nil || !hoverOK {
+		return
+	}
+	// Hide while cursor is hovering over UI chrome so the corner stays crisp.
+	if ctx.ConsumedMouse {
+		return
+	}
+	if hoverPos.X < 0 || hoverPos.X >= float64(ter.Width) || hoverPos.Y < 0 || hoverPos.Y >= float64(ter.Height) {
+		return
+	}
+
+	// 1. Sector line
+	secTitle := "Wilderness"
+	secBadge := ""
+	secBadgeCol := rl.NewColor(140, 152, 168, 220)
+	secMeta := ""
+	sid := ter.SectorAt(hoverPos.X, hoverPos.Y)
+	if sid >= 0 {
+		for _, s := range view.SectorStates() {
+			if s.ID != sid {
+				continue
+			}
+			secTitle = s.Name
+			if secTitle == "" {
+				secTitle = fmt.Sprintf("Sector %d", s.ID+1)
+			}
+			switch s.Owner {
+			case 0:
+				secBadge = "BLUE"
+				secBadgeCol = ui.TeamAccent(0)
+			case 1:
+				secBadge = "RED"
+				secBadgeCol = ui.TeamAccent(1)
+			default:
+				secBadge = "NEUTRAL"
+				secBadgeCol = rl.NewColor(140, 152, 168, 220)
+			}
+			if s.HomePlayer >= 0 {
+				secBadge += " HQ"
+			}
+			var parts []string
+			if s.Income > 0 {
+				parts = append(parts, fmt.Sprintf("+%.1f/s", s.Income))
+			}
+			for _, fac := range ter.Meta.Factories {
+				if fac.SectorID == s.ID {
+					switch fac.Kind {
+					case "robot_factory":
+						parts = append(parts, "Robot Fac")
+					default:
+						parts = append(parts, "Factory")
+					}
+					break
+				}
+			}
+			if s.Contested {
+				parts = append(parts, "CONTESTED")
+			}
+			secMeta = strings.Join(parts, "  •  ")
+			break
+		}
+	}
+
+	// 2. Terrain / Bridge line
+	surf := ter.SurfaceAt(hoverPos.X, hoverPos.Y)
+	surfLabel := prettySurfaceName(surf.Name)
+	zVal := ter.HeightAt(hoverPos.X, hoverPos.Y)
+	if deckZ, _, bIdx, sIdx, onBridge := ter.BridgeDeckAt(hoverPos.X, hoverPos.Y); onBridge {
+		zVal = deckZ
+		if bIdx >= 0 && bIdx < len(ter.Bridges) && sIdx >= 0 && sIdx < len(ter.Bridges[bIdx].Segments) {
+			seg := &ter.Bridges[bIdx].Segments[sIdx]
+			if seg.Destroyed {
+				surfLabel = fmt.Sprintf("Bridge #%d (Collapsed)", seg.BridgeID)
+			} else {
+				surfLabel = fmt.Sprintf("Bridge #%d", seg.BridgeID)
+			}
+		}
+	} else if zVal < ter.WaterLevel-0.05 {
+		depth := ter.WaterLevel - zVal
+		if depth >= 2.2 {
+			surfLabel = fmt.Sprintf("Deep Water (%.1fm)", depth)
+		} else {
+			surfLabel = fmt.Sprintf("Shallow Water (%.1fm)", depth)
+		}
+	}
+
+	slopeLbl := "Gentle"
+	slopeCol := ctx.Style.TextMuted
+	switch ter.SlopeClassAt(hoverPos.X, hoverPos.Y) {
+	case terrain.SlopeSteep:
+		slopeLbl = "Steep"
+		slopeCol = ctx.Style.Warning
+	case terrain.SlopeCliff:
+		slopeLbl = "Cliff"
+		slopeCol = ctx.Style.Danger
+	}
+	spdLbl := "Impassable"
+	if surf.Passable && ter.SlopeClassAt(hoverPos.X, hoverPos.Y) != terrain.SlopeCliff {
+		mod := surf.Speed.M
+		if mod <= 0 {
+			mod = 1.0
+		}
+		spdLbl = fmt.Sprintf("%d%% spd", int(math.Round(mod*100)))
+	}
+	line2 := fmt.Sprintf("%s  •  Z %.1f  •  %s  •  %s", surfLabel, zVal, slopeLbl, spdLbl)
+
+	spec := ui.AutoCardSpec{
+		Title:       secTitle,
+		Badge:       secBadge,
+		BadgeColor:  secBadgeCol,
+		MetaRight:   secMeta,
+		BorderColor: ctx.Style.PanelBorder,
+		BgColor:     rl.NewColor(12, 17, 24, 218),
+		Lines: []ui.AutoCardLine{
+			{Text: line2, Size: 11, Color: slopeCol},
+		},
+		MinW:     220,
+		MaxWFrac: 0.44,
+	}
+	w, h := ctx.MeasureAutoCard(spec)
+	r := ctx.DockRect(ui.AnchorBottomRight, w, h, 12, 12, 0)
+	ctx.DrawAutoCard(r, spec)
+	_ = playerTeam
+}
+
+func prettySurfaceName(name string) string {
+	if name == "" {
+		return "Ground"
+	}
+	parts := strings.Split(name, "_")
+	for i, p := range parts {
+		if len(p) > 0 {
+			parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		}
+	}
+	return strings.Join(parts, " ")
 }

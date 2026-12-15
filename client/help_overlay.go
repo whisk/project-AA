@@ -1,14 +1,14 @@
 package client
 
 import (
+	"fmt"
+
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/client/ui"
 )
 
 func drawHelpHintBadge(ctx *ui.Context, showHelp bool) {
-	bw := ctx.S(84)
-	bh := ctx.S(24)
-	r := ui.R(ctx.ScreenW-bw-ctx.S(12), ctx.S(10), bw, bh)
+	r := ctx.DockRect(ui.AnchorTopRight, ctx.S(84), ctx.S(24), 12, 10, 0)
 	bg := rl.NewColor(16, 22, 30, 185)
 	fg := rl.NewColor(195, 215, 235, 255)
 	if showHelp {
@@ -18,65 +18,99 @@ func drawHelpHintBadge(ctx *ui.Context, showHelp bool) {
 	ctx.Badge(r, "? Help", bg, fg)
 }
 
-func drawHelpPanel(ctx *ui.Context, sandbox bool) {
-	pw := ctx.S(556)
-	ph := ctx.S(492)
-	if sandbox {
-		ph = ctx.S(600)
+func drawHelpPanel(ctx *ui.Context, sandbox bool, km *Keymap) {
+	if km == nil {
+		km = NewKeymap(nil)
 	}
-	panel := ui.R((ctx.ScreenW-pw)*0.5, (ctx.ScreenH-ph)*0.5, pw, ph)
-	ctx.Panel(panel)
+	prefH := float32(492)
+	if sandbox {
+		prefH = 596
+	}
+	_, inner := ctx.ModalPanel(568, prefH, 12, 16)
+	root := ctx.VBox(inner, 8)
 
-	ctx.BoldLabel(panel.X+ctx.S(18), panel.Y+ctx.S(12), "CONTROLS & HOTKEYS", 17, ctx.Style.TextPrimary)
-	ctx.Label(panel.X+panel.W-ctx.S(154), panel.Y+ctx.S(15), "[?] or [Esc] to close", 12, ctx.Style.TextMuted)
-	rl.DrawLine(int32(panel.X+ctx.S(14)), int32(panel.Y+ctx.S(40)), int32(panel.X+panel.W-ctx.S(14)), int32(panel.Y+ctx.S(40)), ctx.Style.PanelBorder)
+	// Header row
+	hdr := ctx.HBox(root.CutTop(24), 8)
+	hintTxt := fmt.Sprintf("[%s] or [Esc] to close", km.Label(ActionHelp))
+	hintW := ui.MeasureText(hintTxt, ctx.FontSize(12)).X
+	hintR := hdr.CutRightPx(hintW)
+	titleR := hdr.Remaining()
+	ctx.BoldLabel(titleR.X, titleR.Y, "CONTROLS & HOTKEYS", ctx.Theme.FontHeader, ctx.Style.TextPrimary)
+	ctx.Label(hintR.X, hintR.Y+ctx.S(3), hintTxt, ctx.Theme.FontMd, ctx.Style.TextMuted)
+	root.Divider()
 
 	type helpRow struct {
 		key  string
 		desc string
 	}
-	drawSection := func(y float32, title string, rows []helpRow) float32 {
-		ctx.BoldLabel(panel.X+ctx.S(18), y, title, 13, rl.NewColor(110, 190, 255, 255))
-		y += ctx.S(20)
-		for _, r := range rows {
-			ctx.Label(panel.X+ctx.S(26), y, r.key, 13, rl.NewColor(246, 216, 126, 255))
-			ctx.Label(panel.X+ctx.S(204), y, r.desc, 13, ctx.Style.TextPrimary)
-			y += ctx.S(19)
-		}
-		return y + ctx.S(8)
+	type helpSection struct {
+		title string
+		rows  []helpRow
 	}
-
-	y := panel.Y + ctx.S(50)
-	y = drawSection(y, "SELECTION & ORDERS", []helpRow{
-		{"Left-Click / Drag", "Select unit, HQ/Factory, or box-select squad"},
-		{"Double-Click Unit", "Select all on-screen units of same type"},
-		{"Right-Click", "Move / Attack enemy / Set factory rally point"},
-		{"Alt + Right-Click", "Full-speed move (no group speed match)"},
-		{"A / P / G / S / H", "Attack-Move / Patrol / Attack-Ground / Stop / Hold"},
-		{"B / N", "Build Gun Turret / Build Howitzer"},
-		{"F / J", "Cycle Fire Stance / Cycle Move Stance"},
-		{".", "Cycle idle factory"},
-		{"Ctrl+0..9 / 0..9", "Assign / recall control group (double-tap centers)"},
-		{"Alt (hold) / Esc", "Show all HP bars / Cancel or clear selection"},
-	})
-
-	y = drawSection(y, "CAMERA, DEBUG & SIMULATION", []helpRow{
-		{"Arrow Keys / Edge", "Pan camera (Trackpad: 2-finger scroll / Option+drag)"},
-		{"Scroll / + / -", "Zoom around cursor (Trackpad: Option+scroll)"},
-		{"V / Q, E / M", "Cycle/tilt camera (60°..80°) / Cycle minimap size"},
-		{"I", "Cycle terrain isolines (1x / 2x / Off)"},
-		{"Space / ;", "Active Pause / Single-step while paused (Sandbox: .)"},
-		{"[ / ]", "Decrease / increase sim speed (0.5x .. 3.0x)"},
-		{"F1-F4, F7", "Toggle AI debug overlays (Threat/Tasks/Posture/Plans/Belief)"},
-		{"F5 / F6 / F9", "Cycle telemetry / Mouse vs Trackpad / Snapshot (PNG + note)"},
-	})
-
+	sections := []helpSection{
+		{
+			title: "SELECTION & ORDERS",
+			rows: []helpRow{
+				{"Left-Click / Drag", "Select unit, HQ/Factory, or box-select squad"},
+				{"Double-Click Unit", "Select all on-screen units of same type"},
+				{"Right-Click", "Move / Attack enemy / Set factory rally point"},
+				{"Alt + Right-Click", "Full-speed move (no group speed match)"},
+				{fmt.Sprintf("%s / %s / %s / %s / %s", km.Label(ActionAttackMove), km.Label(ActionPatrol), km.Label(ActionAttackGround), km.Label(ActionStop), km.Label(ActionHoldPosition)), "Attack-Move / Patrol / Attack-Ground / Stop / Hold"},
+				{fmt.Sprintf("%s / %s", km.Label(ActionBuildTurret), km.Label(ActionBuildHowitzer)), "Build Gun Turret / Build Howitzer"},
+				{fmt.Sprintf("%s / %s", km.Label(ActionFireStance), km.Label(ActionMoveStance)), "Cycle Fire Stance / Cycle Move Stance"},
+				{fmt.Sprintf("%s / %s", km.Label(ActionIdleFactory), km.Label(ActionJumpAlert)), "Cycle idle factory / Jump to latest alert"},
+				{"Ctrl+0..9 / 0..9", "Assign / recall control group (double-tap centers)"},
+				{"Alt (hold) / Esc", "Show all HP bars / Cancel or Pause Menu"},
+			},
+		},
+		{
+			title: "CAMERA, DEBUG & SIMULATION",
+			rows: []helpRow{
+				{"Arrows / Edge", "Pan camera (Trackpad: 2-finger scroll / Option+drag)"},
+				{fmt.Sprintf("Scroll / %s / %s", km.Label(ActionZoomIn), km.Label(ActionZoomOut)), "Zoom around cursor (Trackpad: Option+scroll)"},
+				{fmt.Sprintf("%s / %s,%s / %s", km.Label(ActionCyclePitch), km.Label(ActionTiltDown), km.Label(ActionTiltUp), km.Label(ActionCycleMinimap)), "Cycle/tilt camera (60°..80°) / Cycle minimap size"},
+				{km.Label(ActionCycleIsolines), "Cycle terrain isolines (1x / 2x / Off)"},
+				{fmt.Sprintf("%s / ;", km.Label(ActionPause)), "Active Pause / Single-step while paused (Sandbox: .)"},
+				{fmt.Sprintf("%s / %s", km.Label(ActionSpeedDown), km.Label(ActionSpeedUp)), "Decrease / increase sim speed (0.5x .. 3.0x)"},
+				{"F1-F4, F7", "Toggle AI debug overlays (Threat/Tasks/Posture/Plans/Belief)"},
+				{fmt.Sprintf("%s / %s / %s", km.Label(ActionTelemetry), km.Label(ActionToggleInput), km.Label(ActionSnapshot)), "Cycle telemetry / Mouse vs Trackpad / Snapshot (PNG + note)"},
+			},
+		},
+	}
 	if sandbox {
-		drawSection(y, "SANDBOX TOOLS", []helpRow{
-			{"1 / 2 / 3 / 4 / 5", "Light / Med / Heavy / Boulder / Artillery"},
-			{"6 / 7 / 8", "Grunt / Rocket Bot / Sniper (bipedal robots)"},
-			{"T / X / B", "Toggle team (Blue/Red) / Detonate blast / Brake all"},
-			{"C / R", "Clear all units / Reset current scene"},
+		sections = append(sections, helpSection{
+			title: "SANDBOX TOOLS",
+			rows: []helpRow{
+				{"1 / 2 / 3 / 4 / 5", "Light / Med / Heavy / Boulder / Artillery"},
+				{"6 / 7 / 8", "LRA / MLRS / Howitzer turret"},
+				{"T / X / B", "Toggle team (Blue/Red) / Detonate blast / Brake all"},
+				{"C / R", "Clear all units / Reset current scene"},
+			},
 		})
 	}
+
+	// Auto-measured ScrollBox ensures ? Help scrolls cleanly even at 200% UI scale in 1280x720!
+	ctx.ScrollBox("help.body", root.Remaining(), 3, func(col *ui.VBox) {
+		keyColW := float32(176)
+		for sIdx, sec := range sections {
+			if sIdx > 0 {
+				col.Space(6)
+			}
+			tr := col.CutTop(18)
+			if ctx.RectVisible(tr) {
+				ctx.BoldLabel(tr.X, tr.Y, sec.title, 13, rl.NewColor(110, 190, 255, 255))
+			}
+			for _, row := range sec.rows {
+				rr := col.CutTop(18)
+				if !ctx.RectVisible(rr) {
+					continue
+				}
+				hb := ctx.HBox(rr, 8)
+				kr := hb.CutLeft(keyColW)
+				dr := hb.Remaining()
+				ctx.Label(kr.X+ctx.S(6), kr.Y, row.key, 13, rl.NewColor(246, 216, 126, 255))
+				ctx.Label(dr.X, dr.Y, row.desc, 13, ctx.Style.TextPrimary)
+			}
+		}
+	})
 }

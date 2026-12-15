@@ -755,6 +755,21 @@ func (s *Session) SetFinalState(w *sim.World) {
 	s.mu.Unlock()
 }
 
+// RecordedCommands returns a copy of all deterministic applied commands captured so far for replay.
+func (s *Session) RecordedCommands() []sim.Command {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.commands) == 0 {
+		return nil
+	}
+	out := make([]sim.Command, len(s.commands))
+	copy(out, s.commands)
+	return out
+}
+
 // LiveSummary returns rolling performance & anomaly stats for the F5 telemetry HUD.
 func (s *Session) LiveSummary() LiveSummary {
 	if s == nil {

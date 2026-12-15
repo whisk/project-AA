@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"fmt"
 	"math"
 
 	"github.com/whisk/project-aa/sim/phys"
@@ -160,6 +161,8 @@ func (w *World) collapseBridgeSegment(bIdx, sIdx int, blastPos vec.Vec2) {
 		return
 	}
 	seg := &w.ter.Bridges[bIdx].Segments[sIdx]
+	w.emitAlert(SeverityWarn, "bridge_destroyed", -1, 0, seg.Pos,
+		fmt.Sprintf("Bridge #%d collapsed", seg.BridgeID))
 	deckZ := 0.5 * (seg.DeckZ0 + seg.DeckZ1)
 	rawZ := w.ter.RawHeightAt(seg.Pos.X, seg.Pos.Y)
 	inWater := rawZ < w.ter.WaterLevel-0.05

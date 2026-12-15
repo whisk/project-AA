@@ -169,6 +169,7 @@ type Unit struct {
 	targetScanCD     int
 	inFlightDmg      float64 // transient per-tick expected incoming friendly damage for overkill avoidance
 	lastAttackerID   uint32
+	lastAttackerTeam int
 	lastAttackerPos  vec.Vec2
 	lastAttackedTick int64
 	turretHoldTimer  float64 // seconds to hold last aim bearing after losing target before lazily recentering
@@ -241,7 +242,9 @@ type World struct {
 	// Observational telemetry/debug state (strictly excluded from sim decisions and StateHash)
 	lastProfile      TickProfile
 	events           []SimEvent
+	alertEvents      []SimEvent
 	appliedCmds      []Command
+	stats            matchStatsTracker
 	tickNavUpdates   int
 	tickRepaths      int
 	tickHPAFallbacks int
@@ -280,6 +283,7 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 		nextProjID:    1,
 		disableCombat: cfg.DisableCombat,
 		winner:        -1,
+		stats:         newMatchStatsTracker(),
 	}
 	w.initBridges()
 	w.spawnMapObstacles()
@@ -1018,6 +1022,9 @@ func (w *World) Step() {
 
 	// 8b. Evaluate map win conditions (HQ destruction by default, or per-map rules)
 	w.updateMatchWinner(dt)
+
+	// 8c. Observational 5-second timeline sampling for post-match graphs (excluded from StateHash)
+	w.sampleMatchStatsIfDue()
 
 	// 9. Expire old blast flash events (> 0.6 s old)
 	keep := w.blasts[:0]

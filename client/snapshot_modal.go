@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/ai"
@@ -34,220 +33,6 @@ const (
 	snapshotActionCancel
 )
 
-// snapshotTextBuffer is a pure-Go editable rune buffer with caret movement and paste sanitization
-// used by the F9 comment modal (unit-tested headlessly without raylib).
-type snapshotTextBuffer struct {
-	runes    []rune
-	caret    int
-	maxRunes int
-}
-
-func newSnapshotTextBuffer(maxRunes int) snapshotTextBuffer {
-	if maxRunes <= 0 {
-		maxRunes = snapshotMaxCommentRunes
-	}
-	return snapshotTextBuffer{maxRunes: maxRunes}
-}
-
-func (b *snapshotTextBuffer) String() string {
-	return string(b.runes)
-}
-
-func (b *snapshotTextBuffer) Clear() {
-	b.runes = b.runes[:0]
-	b.caret = 0
-}
-
-func (b *snapshotTextBuffer) InsertRune(r rune) {
-	if !unicode.IsPrint(r) || r == '\t' || r == '\n' || r == '\r' {
-		return
-	}
-	if len(b.runes) >= b.maxRunes {
-		return
-	}
-	b.runes = append(b.runes, 0)
-	copy(b.runes[b.caret+1:], b.runes[b.caret:])
-	b.runes[b.caret] = r
-	b.caret++
-}
-
-func (b *snapshotTextBuffer) Paste(s string) {
-	prevSpace := false
-	for _, r := range s {
-		if r == '\n' || r == '\r' || r == '\t' {
-			if !prevSpace {
-				b.InsertRune(' ')
-				prevSpace = true
-			}
-			continue
-		}
-		if unicode.IsPrint(r) {
-			b.InsertRune(r)
-			prevSpace = (r == ' ')
-		}
-	}
-}
-
-func (b *snapshotTextBuffer) Backspace() {
-	if b.caret <= 0 || len(b.runes) == 0 {
-		return
-	}
-	copy(b.runes[b.caret-1:], b.runes[b.caret:])
-	b.runes = b.runes[:len(b.runes)-1]
-	b.caret--
-}
-
-func (b *snapshotTextBuffer) DeleteForward() {
-	if b.caret < 0 || b.caret >= len(b.runes) {
-		return
-	}
-	copy(b.runes[b.caret:], b.runes[b.caret+1:])
-	b.runes = b.runes[:len(b.runes)-1]
-}
-
-func (b *snapshotTextBuffer) MoveLeft() {
-	if b.caret > 0 {
-		b.caret--
-	}
-}
-
-func (b *snapshotTextBuffer) MoveRight() {
-	if b.caret < len(b.runes) {
-		b.caret++
-	}
-}
-
-func (b *snapshotTextBuffer) MoveHome() { b.caret = 0 }
-func (b *snapshotTextBuffer) MoveEnd()  { b.caret = len(b.runes) }
-
-func isSnapshotWordRune(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
-}
-
-func (b *snapshotTextBuffer) MoveWordLeft() {
-	for b.caret > 0 && !isSnapshotWordRune(b.runes[b.caret-1]) {
-		b.caret--
-	}
-	for b.caret > 0 && isSnapshotWordRune(b.runes[b.caret-1]) {
-		b.caret--
-	}
-}
-
-func (b *snapshotTextBuffer) MoveWordRight() {
-	n := len(b.runes)
-	for b.caret < n && !isSnapshotWordRune(b.runes[b.caret]) {
-		b.caret++
-	}
-	for b.caret < n && isSnapshotWordRune(b.runes[b.caret]) {
-		b.caret++
-	}
-}
-
-func (b *snapshotTextBuffer) DeleteWordLeft() {
-	end := b.caret
-	if end <= 0 {
-		return
-	}
-	b.MoveWordLeft()
-	start := b.caret
-	copy(b.runes[start:], b.runes[end:])
-	b.runes = b.runes[:len(b.runes)-(end-start)]
-}
-
-func (b *snapshotTextBuffer) DeleteWordRight() {
-	start := b.caret
-	if start >= len(b.runes) {
-		return
-	}
-	b.MoveWordRight()
-	end := b.caret
-	b.caret = start
-	copy(b.runes[start:], b.runes[end:])
-	b.runes = b.runes[:len(b.runes)-(end-start)]
-}
-
-func (b *snapshotTextBuffer) DeleteToStart() {
-	if b.caret <= 0 {
-		return
-	}
-	copy(b.runes, b.runes[b.caret:])
-	b.runes = b.runes[:len(b.runes)-b.caret]
-	b.caret = 0
-}
-
-func (b *snapshotTextBuffer) DeleteToEnd() {
-	if b.caret < 0 || b.caret >= len(b.runes) {
-		return
-	}
-	b.runes = b.runes[:b.caret]
-}
-
-// ApplyModalKey applies a navigation, deletion, or editing shortcut key event to the buffer.
-func (b *snapshotTextBuffer) ApplyModalKey(ev modalKeyEvent, clipboard string) bool {
-	switch ev.code {
-	case modalKeyLeft:
-		switch {
-		case ev.cmd:
-			b.MoveHome()
-		case ev.alt || ev.ctrl:
-			b.MoveWordLeft()
-		default:
-			b.MoveLeft()
-		}
-		return true
-	case modalKeyRight:
-		switch {
-		case ev.cmd:
-			b.MoveEnd()
-		case ev.alt || ev.ctrl:
-			b.MoveWordRight()
-		default:
-			b.MoveRight()
-		}
-		return true
-	case modalKeyUp, modalKeyHome, modalKeyLineStart:
-		b.MoveHome()
-		return true
-	case modalKeyDown, modalKeyEnd, modalKeyLineEnd:
-		b.MoveEnd()
-		return true
-	case modalKeyBackspace:
-		switch {
-		case ev.cmd:
-			b.DeleteToStart()
-		case ev.alt || ev.ctrl:
-			b.DeleteWordLeft()
-		default:
-			b.Backspace()
-		}
-		return true
-	case modalKeyDelete:
-		switch {
-		case ev.cmd:
-			b.DeleteToEnd()
-		case ev.alt || ev.ctrl:
-			b.DeleteWordRight()
-		default:
-			b.DeleteForward()
-		}
-		return true
-	case modalKeyPaste:
-		b.Paste(clipboard)
-		return true
-	case modalKeyClearLine:
-		b.DeleteToStart()
-		return true
-	case modalKeyKillEnd:
-		b.DeleteToEnd()
-		return true
-	case modalKeyDelWord:
-		b.DeleteWordLeft()
-		return true
-	default:
-		return false
-	}
-}
-
 // snapshotModal manages the F9 pre-modal framebuffer capture, frozen context, and comment dialog.
 type snapshotModal struct {
 	armCapture bool // true on the single frame F9 was pressed; captures screen before EndDrawing
@@ -259,22 +44,12 @@ type snapshotModal struct {
 	details     telemetry.SnapshotDetails
 	summaryLine string
 
-	buf            snapshotTextBuffer
-	blinkTime      float64
-	scrollX        float32
-	bsHoldTime     float64
-	bsRepeatAccum  float64
-	delHoldTime    float64
-	delRepeatAcc   float64
-	leftHoldTime   float64
-	leftRepeatAcc  float64
-	rightHoldTime  float64
-	rightRepeatAcc float64
+	input textInputState
 }
 
 func newSnapshotModal() snapshotModal {
 	return snapshotModal{
-		buf: newSnapshotTextBuffer(snapshotMaxCommentRunes),
+		input: newTextInputState(snapshotMaxCommentRunes),
 	}
 }
 
@@ -316,17 +91,7 @@ func (m *snapshotModal) arm(
 	m.capturedAt = now
 	m.wasPaused = paused
 	m.armCapture = true
-	m.buf.Clear()
-	m.blinkTime = 0
-	m.scrollX = 0
-	m.bsHoldTime = 0
-	m.bsRepeatAccum = 0
-	m.delHoldTime = 0
-	m.delRepeatAcc = 0
-	m.leftHoldTime = 0
-	m.leftRepeatAcc = 0
-	m.rightHoldTime = 0
-	m.rightRepeatAcc = 0
+	m.input.Clear()
 	drainModalKeyEvents()
 
 	var tick int64
@@ -400,112 +165,13 @@ func (m *snapshotModal) handleInput(dt float64) snapshotModalAction {
 	if !m.active {
 		return snapshotActionNone
 	}
-	m.blinkTime += dt
-
-	if rl.IsKeyPressed(rl.KeyEscape) {
-		drainModalKeyEvents()
+	submitted, canceled, _ := m.input.StepInput(dt)
+	if canceled {
 		return snapshotActionCancel
 	}
-	if rl.IsKeyPressed(rl.KeyEnter) || rl.IsKeyPressed(rl.KeyKpEnter) {
-		drainModalKeyEvents()
+	if submitted {
 		return snapshotActionSave
 	}
-
-	mods := currentModifiers()
-	shortcutMod := mods.cmd || mods.ctrl
-
-	// Always drain queued Unicode characters so buffered input never leaks across frames.
-	for ch := rl.GetCharPressed(); ch != 0; ch = rl.GetCharPressed() {
-		if !shortcutMod {
-			m.buf.InsertRune(ch)
-			m.blinkTime = 0
-		}
-	}
-
-	// On macOS, native NSEventTypeKeyDown events capture Cmd+Arrow, Alt+Arrow, Cmd/Alt+Backspace,
-	// and OS key-repeat reliably even though Cocoa omits keyUp while Command is held.
-	if hasNativeModalKeys() {
-		for _, ev := range drainModalKeyEvents() {
-			clip := ""
-			if ev.code == modalKeyPaste {
-				clip = rl.GetClipboardText()
-			}
-			if m.buf.ApplyModalKey(ev, clip) {
-				m.blinkTime = 0
-			}
-		}
-		return snapshotActionNone
-	}
-
-	// Cross-platform fallback (Linux / Windows): raylib key polling with hold-to-repeat.
-	if shortcutMod && rl.IsKeyPressed(rl.KeyV) {
-		m.buf.ApplyModalKey(modalKeyEvent{code: modalKeyPaste, cmd: mods.cmd, ctrl: mods.ctrl}, rl.GetClipboardText())
-		m.blinkTime = 0
-		return snapshotActionNone
-	}
-	if shortcutMod && rl.IsKeyPressed(rl.KeyU) {
-		m.buf.ApplyModalKey(modalKeyEvent{code: modalKeyClearLine, cmd: mods.cmd, ctrl: mods.ctrl}, "")
-		m.blinkTime = 0
-		return snapshotActionNone
-	}
-	if mods.ctrl && !mods.cmd {
-		switch {
-		case rl.IsKeyPressed(rl.KeyA):
-			m.buf.MoveHome()
-			m.blinkTime = 0
-		case rl.IsKeyPressed(rl.KeyE):
-			m.buf.MoveEnd()
-			m.blinkTime = 0
-		case rl.IsKeyPressed(rl.KeyK):
-			m.buf.DeleteToEnd()
-			m.blinkTime = 0
-		case rl.IsKeyPressed(rl.KeyW):
-			m.buf.DeleteWordLeft()
-			m.blinkTime = 0
-		}
-	}
-
-	stepRepeat := func(key int32, holdTime, repeatAcc *float64, code modalKeyCode) {
-		ev := modalKeyEvent{code: code, shift: mods.shift, alt: mods.alt, ctrl: mods.ctrl, cmd: mods.cmd}
-		if rl.IsKeyPressed(key) {
-			m.buf.ApplyModalKey(ev, "")
-			m.blinkTime = 0
-			*holdTime = 0
-			*repeatAcc = 0
-		} else if rl.IsKeyDown(key) && !mods.cmd {
-			*holdTime += dt
-			if *holdTime >= 0.35 {
-				*repeatAcc += dt
-				interval := 0.04
-				if (code == modalKeyLeft || code == modalKeyRight) && (mods.alt || mods.ctrl) {
-					interval = 0.08
-				}
-				for *repeatAcc >= interval {
-					*repeatAcc -= interval
-					m.buf.ApplyModalKey(ev, "")
-					m.blinkTime = 0
-				}
-			}
-		} else {
-			*holdTime = 0
-			*repeatAcc = 0
-		}
-	}
-
-	stepRepeat(rl.KeyBackspace, &m.bsHoldTime, &m.bsRepeatAccum, modalKeyBackspace)
-	stepRepeat(rl.KeyDelete, &m.delHoldTime, &m.delRepeatAcc, modalKeyDelete)
-	stepRepeat(rl.KeyLeft, &m.leftHoldTime, &m.leftRepeatAcc, modalKeyLeft)
-	stepRepeat(rl.KeyRight, &m.rightHoldTime, &m.rightRepeatAcc, modalKeyRight)
-
-	if rl.IsKeyPressed(rl.KeyHome) || rl.IsKeyPressed(rl.KeyUp) {
-		m.buf.MoveHome()
-		m.blinkTime = 0
-	}
-	if rl.IsKeyPressed(rl.KeyEnd) || rl.IsKeyPressed(rl.KeyDown) {
-		m.buf.MoveEnd()
-		m.blinkTime = 0
-	}
-
 	return snapshotActionNone
 }
 
@@ -525,50 +191,51 @@ type snapshotModalLayout struct {
 }
 
 func computeSnapshotModalLayout(screenW, screenH, scale float32) snapshotModalLayout {
+	tmp := ui.NewContext()
+	tmp.ScreenW = screenW
+	tmp.ScreenH = screenH
 	if scale < 0.75 {
 		scale = 1.0
 	}
-	s := func(v float32) float32 { return float32(math.Round(float64(v * scale))) }
-	pw := s(640)
-	if maxW := screenW - s(32); maxW > s(360) && pw > maxW {
-		pw = maxW
-	}
-	ph := s(196)
-	px := float32(math.Round(float64((screenW - pw) * 0.5)))
-	py := float32(math.Round(float64((screenH - ph) * 0.42)))
-	if py < s(16) {
-		py = s(16)
-	}
-	pad := s(18)
-	panel := ui.R(px, py, pw, ph)
-	summaryRect := ui.R(px+pad, py+s(38), pw-pad*2, s(18))
-	inputBox := ui.R(px+pad, py+s(62), pw-pad*2, s(40))
-	counterW := s(54)
-	hintY := py + s(110)
-	hintRect := ui.R(px+pad, hintY, pw-pad*2-counterW-s(8), s(16))
-	dividerY := py + s(134)
+	tmp.Scale = scale
 
-	btnH := s(34)
-	btnY := py + ph - btnH - s(14)
-	saveW := s(140)
-	cancelW := s(96)
-	saveBtn := ui.R(px+pw-pad-saveW, btnY, saveW, btnH)
-	cancelBtn := ui.R(saveBtn.X-s(10)-cancelW, btnY, cancelW, btnH)
-	shortcutW := cancelBtn.X - (px + pad) - s(12)
-	if shortcutW < 0 {
-		shortcutW = 0
+	panel := tmp.ModalRect(640, 196, 16)
+	// Position slightly above exact vertical center (42%) for comfortable visual weight
+	py := float32(math.Round(float64((screenH - panel.H) * 0.42)))
+	if py < tmp.S(16) {
+		py = tmp.S(16)
 	}
-	shortcutRect := ui.R(px+pad, btnY+s(10), shortcutW, s(16))
+	panel.Y = py
+
+	col := tmp.VBox(panel.InsetXY(tmp.S(18), tmp.S(14)), 6)
+	titleR := col.CutTop(18)
+	summaryR := col.CutTop(18)
+	inputBox := col.CutTop(40)
+
+	hintRow := col.CutTop(16)
+	hintHB := tmp.HBox(hintRow, 8)
+	counterR := hintHB.CutRight(54)
+	hintRect := hintHB.Remaining()
+
+	btnRow := col.CutBottom(34)
+	divR := col.Remaining()
+	dividerY := divR.Y + divR.H*0.5
+
+	btnHB := tmp.HBox(btnRow, 10)
+	saveBtn := btnHB.CutRight(140)
+	cancelBtn := btnHB.CutRight(96)
+	shortcutR := btnHB.Remaining()
+	shortcutRect := ui.R(shortcutR.X, shortcutR.Y+tmp.S(10), shortcutR.W, tmp.S(16))
 
 	return snapshotModalLayout{
 		panel:         panel,
-		titleX:        px + pad,
-		titleY:        py + s(15),
-		summaryRect:   summaryRect,
+		titleX:        titleR.X,
+		titleY:        titleR.Y,
+		summaryRect:   summaryR,
 		inputBox:      inputBox,
 		hintRect:      hintRect,
-		counterRightX: px + pw - pad,
-		counterY:      hintY,
+		counterRightX: counterR.X + counterR.W,
+		counterY:      counterR.Y,
 		dividerY:      dividerY,
 		shortcutRect:  shortcutRect,
 		cancelBtn:     cancelBtn,
@@ -581,85 +248,29 @@ func (m *snapshotModal) draw(ctx *ui.Context) snapshotModalAction {
 	if !m.active {
 		return snapshotActionNone
 	}
-	// Dim backdrop scrim while keeping the frozen battlefield readable behind it.
-	rl.DrawRectangle(0, 0, int32(ctx.ScreenW), int32(ctx.ScreenH), rl.NewColor(6, 9, 14, 148))
-	ctx.ConsumedMouse = true
+	ctx.Backdrop(148)
 
 	lay := computeSnapshotModalLayout(ctx.ScreenW, ctx.ScreenH, ctx.Scale)
 	panel := lay.panel
 	ctx.Panel(panel)
 
-	// Header & captured-frame metadata line (clipped strictly to panel inner width)
+	// Header & captured-frame metadata line (clipped strictly to panel inner width via nested scissor stack)
 	ctx.BoldLabel(lay.titleX, lay.titleY, "SAVE FEEDBACK SNAPSHOT (F9)", 15, rl.NewColor(116, 206, 255, 255))
-	rl.BeginScissorMode(int32(lay.summaryRect.X), int32(lay.summaryRect.Y), int32(lay.summaryRect.W), int32(lay.summaryRect.H))
+	ctx.PushScissor(lay.summaryRect)
 	ctx.Label(lay.summaryRect.X, lay.summaryRect.Y, m.summaryLine, 12, ctx.Style.TextMuted)
-	rl.EndScissorMode()
+	ctx.PopScissor()
 
-	// Text input box
-	boxR := lay.inputBox
-	rl.DrawRectangleRec(rl.NewRectangle(boxR.X, boxR.Y, boxR.W, boxR.H), rl.NewColor(10, 14, 20, 245))
-	rl.DrawRectangleLinesEx(rl.NewRectangle(boxR.X, boxR.Y, boxR.W, boxR.H), 1.5, rl.NewColor(84, 178, 246, 235))
-
-	padX := ctx.S(10)
-	textY := boxR.Y + ctx.S(11)
-	maxVisW := boxR.W - padX*2
-	textStr := m.buf.String()
-
-	// Click inside text box positions the caret directly at the clicked rune boundary.
-	if ctx.MousePressed && boxR.Contains(ctx.MouseX, ctx.MouseY) {
-		clickX := ctx.MouseX - (boxR.X + padX - m.scrollX)
-		bestIdx := len(m.buf.runes)
-		bestDist := float32(1e9)
-		fs := ctx.FontSize(14)
-		for i := 0; i <= len(m.buf.runes); i++ {
-			w := ui.MeasureText(string(m.buf.runes[:i]), fs).X
-			d := w - clickX
-			if d < 0 {
-				d = -d
-			}
-			if d < bestDist {
-				bestDist = d
-				bestIdx = i
-			}
-		}
-		m.buf.caret = bestIdx
-		m.blinkTime = 0
+	// Text input box (shared Mac-native ui.TextInput widget)
+	if ctx.TextInput(lay.inputBox, &m.input.Buf, "Add a short comment (optional)...", true, &m.input.ScrollX, m.input.BlinkTime) {
+		m.input.BlinkTime = 0
 	}
 
-	rl.BeginScissorMode(int32(boxR.X+4), int32(boxR.Y+2), int32(boxR.W-8), int32(boxR.H-4))
-	if len(m.buf.runes) == 0 {
-		m.scrollX = 0
-		ctx.Label(boxR.X+padX, textY, "Add a short comment (optional)...", 14, rl.NewColor(112, 128, 146, 210))
-		if math.Mod(m.blinkTime, 1.0) < 0.55 {
-			rl.DrawRectangle(int32(boxR.X+padX), int32(boxR.Y+ctx.S(9)), 2, int32(ctx.S(22)), rl.NewColor(126, 224, 255, 255))
-		}
-	} else {
-		prefix := string(m.buf.runes[:m.buf.caret])
-		caretXOffset := ui.MeasureText(prefix, ctx.FontSize(14)).X
-		scrollX := m.scrollX
-		if caretXOffset-scrollX > maxVisW-ctx.S(6) {
-			scrollX = caretXOffset - (maxVisW - ctx.S(6))
-		} else if caretXOffset-scrollX < 0 {
-			scrollX = caretXOffset
-		}
-		if scrollX < 0 {
-			scrollX = 0
-		}
-		m.scrollX = scrollX
-		ctx.Label(boxR.X+padX-scrollX, textY, textStr, 14, ctx.Style.TextPrimary)
-		if math.Mod(m.blinkTime, 1.0) < 0.55 {
-			cx := boxR.X + padX + caretXOffset - scrollX
-			rl.DrawRectangle(int32(cx), int32(boxR.Y+ctx.S(9)), 2, int32(ctx.S(22)), rl.NewColor(126, 224, 255, 255))
-		}
-	}
-	rl.EndScissorMode()
+	// Dedicated hint + character counter row strictly ABOVE the button row
+	ctx.PushScissor(lay.hintRect)
+	ctx.Label(lay.hintRect.X, lay.hintRect.Y, "Saves PNG + full replayable JSON snapshot  •  [Enter] Save  •  [Esc] Cancel", 11, ctx.Style.TextMuted)
+	ctx.PopScissor()
 
-	// Dedicated hint + character counter row strictly ABOVE the button row (no overlap possible)
-	rl.BeginScissorMode(int32(lay.hintRect.X), int32(lay.hintRect.Y), int32(lay.hintRect.W), int32(lay.hintRect.H))
-	ctx.Label(lay.hintRect.X, lay.hintRect.Y, "Saves PNG + full replayable JSON snapshot  ·  [Enter] Save  ·  [Esc] Cancel", 11, ctx.Style.TextMuted)
-	rl.EndScissorMode()
-
-	cntText := fmt.Sprintf("%d/%d", len(m.buf.runes), m.buf.maxRunes)
+	cntText := fmt.Sprintf("%d/%d", len(m.input.Buf.Runes), m.input.Buf.MaxRunes)
 	cntW := ui.MeasureText(cntText, ctx.FontSize(11)).X
 	ctx.Label(lay.counterRightX-cntW, lay.counterY, cntText, 11, rl.NewColor(122, 140, 160, 220))
 
@@ -672,9 +283,9 @@ func (m *snapshotModal) draw(ctx *ui.Context) snapshotModalAction {
 
 	// Optional left-aligned editing tip clipped cleanly to stay well left of Cancel button
 	if lay.shortcutRect.W >= ctx.S(190) {
-		rl.BeginScissorMode(int32(lay.shortcutRect.X), int32(lay.shortcutRect.Y), int32(lay.shortcutRect.W), int32(lay.shortcutRect.H))
-		ctx.Label(lay.shortcutRect.X, lay.shortcutRect.Y, "Cmd/Alt+Arrows move  ·  Cmd+V paste", 11, rl.NewColor(118, 136, 156, 210))
-		rl.EndScissorMode()
+		ctx.PushScissor(lay.shortcutRect)
+		ctx.Label(lay.shortcutRect.X, lay.shortcutRect.Y, "Cmd/Alt+Arrows move  •  Cmd+V paste", 11, rl.NewColor(118, 136, 156, 210))
+		ctx.PopScissor()
 	}
 
 	if ctx.Button(lay.cancelBtn, "Cancel", false, rl.NewColor(126, 150, 178, 235)) {
@@ -709,7 +320,7 @@ func (m *snapshotModal) commit(sess *telemetry.Session, world *sim.World) (jsonP
 
 	details := m.details
 	details.ID = id
-	details.Comment = strings.TrimSpace(m.buf.String())
+	details.Comment = strings.TrimSpace(m.input.Buf.String())
 	details.ScreenshotFile = pngBase
 
 	savedJSON, err := sess.SaveSnapshot("manual_f9", details, jPath)

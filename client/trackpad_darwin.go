@@ -45,35 +45,33 @@ int rtsDrainModalKeys(ModalKeyEvent *out, int maxCount);
 */
 import "C"
 
-import rl "github.com/gen2brain/raylib-go/raylib"
-
-type modalKeyCode int
-
-const (
-	modalKeyNone modalKeyCode = iota
-	modalKeyLeft
-	modalKeyRight
-	modalKeyUp
-	modalKeyDown
-	modalKeyHome
-	modalKeyEnd
-	modalKeyBackspace
-	modalKeyDelete
-	modalKeyPaste
-	modalKeyClearLine
-	modalKeyLineStart
-	modalKeyLineEnd
-	modalKeyKillEnd
-	modalKeyDelWord
+import (
+	rl "github.com/gen2brain/raylib-go/raylib"
+	"github.com/whisk/project-aa/client/ui"
 )
 
-type modalKeyEvent struct {
-	code  modalKeyCode
-	shift bool
-	alt   bool
-	ctrl  bool
-	cmd   bool
-}
+type modalKeyCode = ui.KeyCode
+type modalKeyEvent = ui.KeyEvent
+
+const (
+	modalKeyNone      = ui.KeyNone
+	modalKeyLeft      = ui.KeyLeft
+	modalKeyRight     = ui.KeyRight
+	modalKeyUp        = ui.KeyUp
+	modalKeyDown      = ui.KeyDown
+	modalKeyHome      = ui.KeyHome
+	modalKeyEnd       = ui.KeyEnd
+	modalKeyBackspace = ui.KeyBackspace
+	modalKeyDelete    = ui.KeyDelete
+	modalKeyPaste     = ui.KeyPaste
+	modalKeyClearLine = ui.KeyClearLine
+	modalKeyLineStart = ui.KeyLineStart
+	modalKeyLineEnd   = ui.KeyLineEnd
+	modalKeyKillEnd   = ui.KeyKillEnd
+	modalKeyDelWord   = ui.KeyDelWord
+	modalKeyCopy      = ui.KeyCopy
+	modalKeySelectAll = ui.KeySelectAll
+)
 
 type trackpadTapEvents struct {
 	leftDownCount  int
@@ -159,11 +157,11 @@ func drainModalKeyEvents() []modalKeyEvent {
 	out := make([]modalKeyEvent, n)
 	for i := 0; i < n; i++ {
 		out[i] = modalKeyEvent{
-			code:  modalKeyCode(buf[i].code),
-			shift: buf[i].shift != 0,
-			alt:   buf[i].alt != 0,
-			ctrl:  buf[i].ctrl != 0,
-			cmd:   buf[i].cmd != 0,
+			Code:  modalKeyCode(buf[i].code),
+			Shift: buf[i].shift != 0,
+			Alt:   buf[i].alt != 0,
+			Ctrl:  buf[i].ctrl != 0,
+			Cmd:   buf[i].cmd != 0,
 		}
 	}
 	return out

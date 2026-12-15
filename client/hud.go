@@ -3,10 +3,12 @@ package client
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	rl "github.com/gen2brain/raylib-go/raylib"
 	"github.com/whisk/project-aa/client/render"
 	"github.com/whisk/project-aa/client/ui"
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim"
 	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
@@ -66,9 +68,16 @@ func (h *hudState) cycleIdleFactory(idleFacs []*sim.UnitSnapshot, sel *selection
 	}
 }
 
-// drawTopBar renders the thin full-width Phase 1 match HUD bar (stored resources, income/demand,
-// efficiency %, sector ownership count, match clock, Build Turret toggle, idle factory counter,
-// pitch toggle, and Help button).
+// topBarHeightFor returns the total logical height of the match top bar (automatically switching
+// to a clean 2-row compact layout when ScreenW/Scale < 1180 so 200% UI scale at 1280x720 fits
+// without button collisions).
+func topBarHeightFor(screenW, scale float32) float32 {
+	return ui.ToolbarHeight(screenW, scale, topBarHeightPx, 30, 1180)
+}
+
+// drawTopBar renders the thin full-width match HUD bar via ui.Toolbar (stored resources,
+// income/demand, efficiency %, sector ownership count, match clock, defence placement toggles,
+// idle factory counter, pitch/isoline toggles, Menu, and Help). Returns (barHeightPx, menuClicked).
 func (h *hudState) drawTopBar(
 	ctx *ui.Context,
 	view sim.View,
@@ -80,18 +89,19 @@ func (h *hudState) drawTopBar(
 	paused bool,
 	spectator bool,
 	showHelp *bool,
-) {
-	bar := ui.R(0, 0, ctx.ScreenW, ctx.S(topBarHeightPx))
-	ctx.Panel(bar)
-
+) (float32, bool) {
+	tb := ctx.BeginToolbar(topBarHeightPx, 30, 8, 6, ctx.Theme.ToolbarWrapLogicalW)
+	twoRow := tb.TwoRow()
 	ec := view.PlayerEconomy(playerTeam)
-	pad := ctx.S(10)
-	yMid := bar.Y + ctx.S(7)
+	accent := ui.TeamAccent(playerTeam)
+	menuClicked := false
 
 	// 1. Stored resource bar + numeric readout
-	barX := pad
-	barW := ctx.S(140)
-	barH := ctx.S(20)
+	barW := float32(136)
+	if twoRow {
+		barW = 104
+	}
+	resRect := tb.Row1Left(barW).InsetXY(0, ctx.S(3))
 	frac := float32(0)
 	if ec.Cap > 0 {
 		frac = float32(vec.Clamp(ec.Stored/ec.Cap, 0, 1))
@@ -100,106 +110,201 @@ func (h *hudState) drawTopBar(
 	if ec.Efficiency < 0.995 {
 		fillCol = rl.NewColor(232, 92, 74, 235)
 	}
-	ctx.ProgressBar(ui.R(barX, yMid, barW, barH), frac, fillCol)
-	rl.DrawRectangleLines(int32(barX), int32(yMid), int32(barW), int32(barH), ctx.Style.PanelBorder)
+	ctx.ProgressBar(resRect, frac, fillCol)
+	rl.DrawRectangleLines(int32(resRect.X), int32(resRect.Y), int32(resRect.W), int32(resRect.H), ctx.Style.PanelBorder)
 	resTxt := fmt.Sprintf("%.0f / %.0f", math.Round(ec.Stored), ec.Cap)
-	ctx.CenteredBoldLabel(ui.R(barX, yMid, barW, barH), resTxt, 13, rl.RayWhite)
+	if twoRow {
+		resTxt = fmt.Sprintf("%.0f/%.0f", math.Round(ec.Stored), ec.Cap)
+	}
+	ctx.CenteredBoldLabel(resRect, resTxt, 12, rl.RayWhite)
 
 	// 2. +income / -demand / efficiency %
-	x := barX + barW + ctx.S(10)
-	ui.DrawMonoText(fmt.Sprintf("+%.1f", ec.IncomeRate), int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), ctx.Style.Good)
-	x += ctx.S(50)
+	incR := tb.Row1Left(40)
+	ui.DrawMonoText(fmt.Sprintf("+%.1f", ec.IncomeRate), int32(incR.X), int32(incR.Y+ctx.S(5)), ctx.FontSize(13), ctx.Style.Good)
 	demCol := ctx.Style.TextMuted
 	if ec.DemandRate > 0.05 {
 		demCol = rl.NewColor(248, 186, 78, 255)
 	}
-	ui.DrawMonoText(fmt.Sprintf("-%.1f", ec.DemandRate), int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), demCol)
-	x += ctx.S(52)
+	demR := tb.Row1Left(42)
+	ui.DrawMonoText(fmt.Sprintf("-%.1f", ec.DemandRate), int32(demR.X), int32(demR.Y+ctx.S(5)), ctx.FontSize(13), demCol)
 	effPct := int(math.Round(vec.Clamp(ec.Efficiency, 0, 1) * 100.0))
 	effCol := ctx.Style.Good
 	if effPct < 100 {
 		effCol = ctx.Style.Danger
 	}
-	ui.DrawMonoText(fmt.Sprintf("%3d%%", effPct), int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), effCol)
+	effR := tb.Row1Left(36)
+	ui.DrawMonoText(fmt.Sprintf("%3d%%", effPct), int32(effR.X), int32(effR.Y+ctx.S(5)), ctx.FontSize(13), effCol)
 
 	// 3. Sector count
-	x += ctx.S(48)
-	rl.DrawLine(int32(x), int32(bar.Y+6), int32(x), int32(bar.Y+bar.H-6), ctx.Style.PanelBorder)
-	x += ctx.S(10)
+	tb.Row1Divider()
 	secTxt := fmt.Sprintf("Sectors %d/%d", ec.SectorsOwned, ec.TotalSectors)
-	ctx.BoldLabel(x, yMid+ctx.S(2), secTxt, 14, ui.TeamAccent(playerTeam))
+	if twoRow {
+		secTxt = fmt.Sprintf("Sec %d/%d", ec.SectorsOwned, ec.TotalSectors)
+	}
+	secR := tb.Row1LeftPx(ui.MeasureTextBold(secTxt, ctx.FontSize(13)).X + ctx.S(4))
+	ctx.BoldLabel(secR.X, secR.Y+ctx.S(5), secTxt, 13, accent)
 
 	// 4. Match clock (MM:SS)
-	x += ctx.S(104)
-	rl.DrawLine(int32(x), int32(bar.Y+6), int32(x), int32(bar.Y+bar.H-6), ctx.Style.PanelBorder)
-	x += ctx.S(10)
+	tb.Row1Divider()
 	tickRate := view.GameData().Physics.TickRate
 	if tickRate <= 0 {
 		tickRate = 30
 	}
 	totalSec := int(view.Tick()) / tickRate
-	clockTxt := fmt.Sprintf("%02d:%02d", totalSec/60, totalSec%60)
-	ui.DrawMonoText(clockTxt, int32(x), int32(yMid+ctx.S(2)), ctx.FontSize(14), ctx.Style.TextPrimary)
+	clockR := tb.Row1Left(44)
+	ui.DrawMonoText(fmt.Sprintf("%02d:%02d", totalSec/60, totalSec%60), int32(clockR.X), int32(clockR.Y+ctx.S(5)), ctx.FontSize(13), ctx.Style.TextPrimary)
+
+	// Row 1 right side: Menu + Help
+	menuRect := tb.Row1Right(64)
+	if ctx.Button(menuRect, "Menu", false, accent) {
+		menuClicked = true
+	}
+	ctx.RegisterHoverTooltip(ui.TooltipSpec{
+		ID:     "topbar_menu",
+		Anchor: menuRect,
+		Title:  "Pause Menu [Esc]",
+		Lines:  []string{"Pause match, adjust Settings, Restart, or return to Title"},
+		Accent: accent,
+	})
+
+	helpW := float32(70)
+	helpLbl := "? Help"
+	if twoRow {
+		helpW = 48
+		helpLbl = "?"
+	}
+	helpRect := tb.Row1Right(helpW)
+	if ctx.Button(helpRect, helpLbl, *showHelp, accent) {
+		*showHelp = !*showHelp
+	}
+	ctx.RegisterHoverTooltip(ui.TooltipSpec{
+		ID:     "topbar_help",
+		Anchor: helpRect,
+		Title:  "Controls Reference [?]",
+		Lines:  []string{"Toggle keyboard & mouse/trackpad quick reference"},
+		Accent: accent,
+	})
 
 	// 5. Defence placement buttons ([B] Turret, [N] Howitzer) + Idle Factory ('.') counter
-	x += ctx.S(52)
 	if !spectator {
 		turDef := view.GameData().Units.Units["gun_turret"]
 		turLabel := fmt.Sprintf("[B] Turret (%.0f)", turDef.Cost)
-		btnRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(126), ctx.S(26))
-		if ctx.Button(btnRect, turLabel, h.armedDefenceKey == "gun_turret", ui.TeamAccent(playerTeam)) {
+		turW := float32(120)
+		if twoRow {
+			turLabel = fmt.Sprintf("[B] Tur %.0f", turDef.Cost)
+			turW = 86
+		}
+		btnRect := tb.CtrlLeft(turW)
+		if ctx.Button(btnRect, turLabel, h.armedDefenceKey == "gun_turret", accent) {
 			h.toggleDefence("gun_turret", sel)
 		}
-		x += ctx.S(132)
+		ctx.RegisterHoverTooltip(buildDefenceTooltipSpec("topbar_turret", btnRect, "gun_turret", view.GameData(), accent))
 
 		if howDef, hasHow := view.GameData().Units.Units["howitzer_turret"]; hasHow {
 			howLabel := fmt.Sprintf("[N] Howitzer (%.0f)", howDef.Cost)
-			howRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(142), ctx.S(26))
-			if ctx.Button(howRect, howLabel, h.armedDefenceKey == "howitzer_turret", ui.TeamAccent(playerTeam)) {
+			howW := float32(136)
+			if twoRow {
+				howLabel = fmt.Sprintf("[N] How %.0f", howDef.Cost)
+				howW = 92
+			}
+			howRect := tb.CtrlLeft(howW)
+			if ctx.Button(howRect, howLabel, h.armedDefenceKey == "howitzer_turret", accent) {
 				h.toggleDefence("howitzer_turret", sel)
 			}
-			x += ctx.S(148)
+			ctx.RegisterHoverTooltip(buildDefenceTooltipSpec("topbar_howitzer", howRect, "howitzer_turret", view.GameData(), accent))
 		}
 
 		idleFacs := collectIdleFactories(snaps, playerTeam)
 		facAccent := rl.NewColor(246, 186, 68, 255)
-		facActive := len(idleFacs) > 0
-		facRect := ui.R(x, bar.Y+ctx.S(4), ctx.S(82), ctx.S(26))
-		if ctx.Button(facRect, fmt.Sprintf("[.] Fac %d", len(idleFacs)), facActive, facAccent) {
+		facW := float32(78)
+		if twoRow {
+			facW = 68
+		}
+		facRect := tb.CtrlLeft(facW)
+		if ctx.Button(facRect, fmt.Sprintf("[.] Fac %d", len(idleFacs)), len(idleFacs) > 0, facAccent) {
 			h.cycleIdleFactory(idleFacs, sel, cam)
 		}
+		ctx.RegisterHoverTooltip(ui.TooltipSpec{
+			ID:     "topbar_idle_fac",
+			Anchor: facRect,
+			Title:  "Idle Factories [.]",
+			Lines:  []string{"Cycle camera & selection through idle friendly HQ/factories"},
+			Accent: facAccent,
+		})
 	}
 
-	// 6. Right side: PAUSED badge + clickable camera pitch preset button + Help button
-	helpW := ctx.S(76)
-	helpRect := ui.R(ctx.ScreenW-helpW-ctx.S(10), bar.Y+ctx.S(4), helpW, ctx.S(26))
-	if ctx.Button(helpRect, "? Help", *showHelp, ui.TeamAccent(playerTeam)) {
-		*showHelp = !*showHelp
-	}
-	rightX := helpRect.X
+	// 6. View toggles (Pitch, Isolines) + PAUSED badge on right side
 	if cam != nil {
-		pitchW := ctx.S(78)
-		pitchRect := ui.R(rightX-pitchW-ctx.S(8), bar.Y+ctx.S(4), pitchW, ctx.S(26))
-		pitchLbl := fmt.Sprintf("[V] %.0fd", math.Round(cam.PitchDeg))
-		if ctx.Button(pitchRect, pitchLbl, false, ui.TeamAccent(playerTeam)) {
+		pitchW := float32(72)
+		if twoRow {
+			pitchW = 64
+		}
+		pitchRect := tb.CtrlRight(pitchW)
+		if ctx.Button(pitchRect, fmt.Sprintf("[V] %.0f°", math.Round(cam.PitchDeg)), false, accent) {
 			cam.CyclePitch()
 		}
-		rightX = pitchRect.X
+		ctx.RegisterHoverTooltip(ui.TooltipSpec{
+			ID:     "topbar_pitch",
+			Anchor: pitchRect,
+			Title:  "Camera Tilt [V / Q / E]",
+			Lines:  []string{"Cycle camera angle presets (70° / 60° / 80°)"},
+			Accent: accent,
+		})
 	}
 	if tr != nil {
-		isoW := ctx.S(86)
-		isoRect := ui.R(rightX-isoW-ctx.S(8), bar.Y+ctx.S(4), isoW, ctx.S(26))
+		isoW := float32(82)
+		if twoRow {
+			isoW = 72
+		}
+		isoRect := tb.CtrlRight(isoW)
 		isoMode := tr.ContourMode()
 		isoLbl := fmt.Sprintf("[I] Iso %s", isoMode.Label())
-		if ctx.Button(isoRect, isoLbl, isoMode == render.ContourDense, ui.TeamAccent(playerTeam)) {
+		if twoRow {
+			isoLbl = fmt.Sprintf("[I] %s", isoMode.Label())
+		}
+		if ctx.Button(isoRect, isoLbl, isoMode == render.ContourDense, accent) {
 			tr.CycleContourMode()
 		}
-		rightX = isoRect.X
+		ctx.RegisterHoverTooltip(ui.TooltipSpec{
+			ID:     "topbar_iso",
+			Anchor: isoRect,
+			Title:  "Terrain Isolines [I]",
+			Lines:  []string{"Cycle elevation contour density: 1x / 2x / Off"},
+			Accent: accent,
+		})
 	}
 	if paused {
-		pw := ctx.S(82)
-		pRect := ui.R(rightX-pw-ctx.S(8), bar.Y+ctx.S(4), pw, ctx.S(26))
-		ctx.Badge(pRect, "PAUSED", rl.NewColor(210, 62, 54, 235), rl.RayWhite)
+		ctx.Badge(tb.CtrlRight(74), "PAUSED", rl.NewColor(210, 62, 54, 235), rl.RayWhite)
+	}
+	return tb.TotalHeight(), menuClicked
+}
+
+func buildDefenceTooltipSpec(id string, anchor ui.Rect, typeKey string, gd *data.GameData, accent rl.Color) ui.TooltipSpec {
+	uDef, ok := gd.Units.Units[typeKey]
+	if !ok {
+		return ui.TooltipSpec{ID: id, Anchor: anchor, Title: typeKey, Accent: accent}
+	}
+	flow := 0.0
+	if uDef.BuildSec > 0 {
+		flow = uDef.Cost / uDef.BuildSec
+	}
+	lines := []string{
+		fmt.Sprintf("Cost %.0f  ·  Build %.0fs (%.1f/s)  ·  HP %.0f  ·  Class %s", uDef.Cost, uDef.BuildSec, flow, uDef.HP, uDef.Class),
+	}
+	if wDef, hasW := gd.Weapons.Weapons[uDef.Weapon]; hasW {
+		dmgTxt := fmt.Sprintf("%.0f", wDef.Damage)
+		if wDef.Salvo > 1 {
+			dmgTxt = fmt.Sprintf("%dx%.0f", wDef.Salvo, wDef.Damage)
+		}
+		lines = append(lines, fmt.Sprintf("Weapon: %s dmg / %.2fs  ·  Range %.0fu", dmgTxt, wDef.ReloadSec, wDef.Range))
+	}
+	lines = append(lines, "Place in owned sectors (max 3/sector, outside flag ring)")
+	return ui.TooltipSpec{
+		ID:     id,
+		Anchor: anchor,
+		Title:  uDef.Name,
+		Lines:  lines,
+		Accent: accent,
 	}
 }
 
@@ -260,44 +365,14 @@ func (h *hudState) drawFactoryPopup(
 		buildable = view.BuildableUnits()
 	}
 	rows := factoryPopupRowCount(len(buildable))
-	cellW := ctx.S(124)
-	cellH := ctx.S(48)
-	gapX := ctx.S(8)
-	gapY := ctx.S(8)
-	slotH := ctx.S(34)
-
+	gridH := float32(rows)*48 + float32(rows-1)*8
 	popW := ctx.S(276)
-	popH := ctx.S(38) + float32(rows)*(cellH+gapY) + ctx.S(4) + ctx.S(16) + slotH + ctx.S(24)
-	px := anchorRect.X + anchorRect.W + ctx.S(14)
-	if px+popW > ctx.ScreenW-ctx.S(10) {
-		px = anchorRect.X - popW - ctx.S(14)
-	}
-	py := anchorRect.Y - ctx.S(16)
-	if px < ctx.S(10) {
-		px = ctx.S(10)
-	}
-	if py < topOffset+ctx.S(8) {
-		py = topOffset + ctx.S(8)
-	}
-	if py+popH > ctx.ScreenH-ctx.S(10) {
-		py = ctx.ScreenH - popH - ctx.S(10)
-	}
-	// Never cover the minimap in the top-right corner
-	if minimapRect.W > 0 && minimapRect.H > 0 {
-		overlapsX := px < minimapRect.X+minimapRect.W && px+popW > minimapRect.X
-		overlapsY := py < minimapRect.Y+minimapRect.H && py+popH > minimapRect.Y
-		if overlapsX && overlapsY {
-			if minimapRect.X-popW-ctx.S(10) >= ctx.S(10) {
-				px = minimapRect.X - popW - ctx.S(10)
-			} else if minimapRect.Y+minimapRect.H+ctx.S(8)+popH <= ctx.ScreenH-ctx.S(10) {
-				py = minimapRect.Y + minimapRect.H + ctx.S(8)
-			}
-		}
-	}
+	popH := ctx.S(20 + 24 + 8 + gridH + 8 + 16 + 34 + 20)
 
-	panel := ui.R(px, py, popW, popH)
+	panel := ctx.PopupNear(anchorRect, popW, popH, topOffset, minimapRect)
 	ctx.Panel(panel)
 	accent := ui.TeamAccent(playerTeam)
+	col := ctx.VBox(panel.Inset(ctx.S(10)), 6)
 
 	// Header: Title + flow draw + Repeat toggle
 	title := "VEHICLE FACTORY"
@@ -308,44 +383,43 @@ func (h *hudState) drawFactoryPopup(
 	} else if primary.TypeKey == "robot_factory" {
 		title = "ROBOT FACTORY"
 	}
-	ctx.BoldLabel(panel.X+ctx.S(10), panel.Y+ctx.S(7), title, 14, accent)
-	flowStr := "IDLE"
-	flowCol := ctx.Style.TextMuted
-	if totalDraw > 0.05 {
-		flowStr = fmt.Sprintf("-%.1f/s", totalDraw)
-		flowCol = rl.NewColor(248, 186, 78, 255)
-	}
-	ctx.Label(panel.X+ctx.S(128), panel.Y+ctx.S(9), flowStr, 12, flowCol)
-
-	repRect := ui.R(panel.X+panel.W-ctx.S(72), panel.Y+ctx.S(5), ctx.S(64), ctx.S(20))
+	hdr := ctx.HBox(col.CutTop(22), 6)
 	repLbl := "Repeat"
 	if anyRepeat {
 		repLbl = "Repeat*"
 	}
-	if ctx.Button(repRect, repLbl, anyRepeat, accent) {
+	if ctx.Button(hdr.CutRight(64), repLbl, anyRepeat, accent) {
 		world.Enqueue(sim.Command{
 			Kind:    sim.CmdToggleRepeat,
 			Player:  playerTeam,
 			UnitIDs: facIDs,
 		})
 	}
+	flowStr := "IDLE"
+	flowCol := ctx.Style.TextMuted
+	if totalDraw > 0.05 {
+		flowStr = fmt.Sprintf("-%.1f/s", totalDraw)
+		flowCol = rl.NewColor(248, 186, 78, 255)
+	}
+	flowR := hdr.CutRightPx(ui.MeasureText(flowStr, ctx.FontSize(12)).X + ctx.S(4))
+	titleR := hdr.Remaining()
+	ctx.BoldLabel(titleR.X, titleR.Y+ctx.S(2), title, 14, accent)
+	ctx.Label(flowR.X, flowR.Y+ctx.S(4), flowStr, 12, flowCol)
 
-	rl.DrawLine(int32(panel.X+ctx.S(8)), int32(panel.Y+ctx.S(30)), int32(panel.X+panel.W-ctx.S(8)), int32(panel.Y+ctx.S(30)), ctx.Style.PanelBorder)
+	col.Divider()
 
-	// 2-column grid of Phase 1 playable unit build buttons
+	// 2-column grid of producible unit cards
 	gd := view.GameData()
-	gridX := panel.X + ctx.S(10)
-	gridY := panel.Y + ctx.S(38)
+	gridRect := col.CutTop(gridH)
+	grid := ctx.Grid(gridRect, 2, 48, 8, 8)
 
-	for idx, key := range buildable {
+	for _, key := range buildable {
 		uDef, ok := gd.Units.Units[key]
 		if !ok {
 			continue
 		}
 		canBuild, unlockRem, _ := view.CanBuildUnit(playerTeam, key)
-		colIdx := idx % 2
-		rowIdx := idx / 2
-		r := ui.R(gridX+float32(colIdx)*(cellW+gapX), gridY+float32(rowIdx)*(cellH+gapY), cellW, cellH)
+		r := grid.Next()
 		cardAccent := accent
 		if !canBuild {
 			cardAccent = ctx.Style.PanelBorder
@@ -365,6 +439,66 @@ func (h *hudState) drawFactoryPopup(
 		}
 		ctx.Label(r.X+ctx.S(40), r.Y+ctx.S(9), shortUnitLabel(key, uDef.Name), 12, lblCol)
 		ctx.Label(r.X+ctx.S(40), r.Y+ctx.S(27), subTxt, 11, ctx.Style.TextMuted)
+		// 0.4 s UI-only hover tooltip with full combat/economy stats and counter hints
+		var tipLines []string
+		flowRate := 0.0
+		if uDef.BuildSec > 0 {
+			flowRate = uDef.Cost / uDef.BuildSec
+		}
+		tipLines = append(tipLines, fmt.Sprintf("Cost %.0f  •  %.0fs (%.1f/s)", uDef.Cost, uDef.BuildSec, flowRate))
+		classStr := string(uDef.Class)
+		if classStr == "" {
+			classStr = "S"
+		}
+		tipLines = append(tipLines, fmt.Sprintf("HP %.0f  •  Mass %.0f (%s)  •  Spd %.1f", uDef.HP, uDef.Mass, classStr, uDef.Speed))
+		if uDef.Weapon != "" {
+			if wDef, hasW := gd.Weapons.Weapons[uDef.Weapon]; hasW {
+				dmgTxt := fmt.Sprintf("DMG %.0f", wDef.Damage)
+				if wDef.Salvo > 1 {
+					dmgTxt = fmt.Sprintf("DMG %dx%.0f", wDef.Salvo, wDef.Damage)
+				}
+				rngTxt := fmt.Sprintf("Rng %.0f", wDef.Range)
+				if wDef.MinRange > 0 {
+					rngTxt = fmt.Sprintf("Rng %.0f-%.0f", wDef.MinRange, wDef.Range)
+				}
+				tipLines = append(tipLines, fmt.Sprintf("%s  •  Reload %.1fs  •  %s", dmgTxt, wDef.ReloadSec, rngTxt))
+				var hints []string
+				if wDef.ArmoredMult > 0 && wDef.ArmoredMult < 0.6 {
+					hints = append(hints, "Anti-soft / scout")
+				}
+				if wDef.HighArc || wDef.Kind == "artillery" {
+					hints = append(hints, "Indirect fire")
+				}
+				if wDef.SetupSec > 0 {
+					hints = append(hints, fmt.Sprintf("%.1fs deploy", wDef.SetupSec))
+				}
+				if uDef.DirectionalArmor {
+					hints = append(hints, "Directional armor")
+				} else if uDef.IsSoftArmor() {
+					hints = append(hints, "Light armor")
+				}
+				if len(hints) > 0 {
+					tipLines = append(tipLines, strings.Join(hints, "  •  "))
+				}
+			}
+		}
+		if !canBuild {
+			if unlockRem > 0.5 {
+				rem := int(math.Ceil(unlockRem))
+				tipLines = append(tipLines, fmt.Sprintf("Locked: unlocks in %d:%02d", rem/60, rem%60))
+			} else {
+				tipLines = append(tipLines, "Unit cap reached")
+			}
+		}
+		if r.Contains(ctx.MouseX, ctx.MouseY) {
+			ctx.RegisterHoverTooltip(ui.TooltipSpec{
+				ID:     "fac_unit_" + key,
+				Anchor: r,
+				Title:  uDef.Name,
+				Lines:  tipLines,
+				Accent: cardAccent,
+			})
+		}
 		if clicked && canBuild {
 			world.Enqueue(sim.Command{
 				Kind:    sim.CmdQueueUnit,
@@ -376,17 +510,14 @@ func (h *hudState) drawFactoryPopup(
 	}
 
 	// Queue strip (5 slots, right-click or left-click a filled slot to dequeue)
-	qY := gridY + float32(rows)*(cellH+gapY) + ctx.S(4)
-	ctx.Label(panel.X+ctx.S(10), qY, "QUEUE (click slot to cancel)", 11, ctx.Style.TextMuted)
-	slotY := qY + ctx.S(16)
+	qLblR := col.CutTop(14)
+	ctx.Label(qLblR.X, qLblR.Y, "QUEUE (click slot to cancel)", 11, ctx.Style.TextMuted)
 	maxQ := gd.Economy.FactoryMaxQueue
 	if maxQ <= 0 {
 		maxQ = 5
 	}
-	slotW := ctx.S(48)
-	slotGap := ctx.S(4)
-	for s := 0; s < maxQ; s++ {
-		sr := ui.R(panel.X+ctx.S(10)+float32(s)*(slotW+slotGap), slotY, slotW, slotH)
+	slotCols := ctx.EqualCols(col.CutTop(34), maxQ, 4)
+	for s, sr := range slotCols {
 		hover := sr.Contains(ctx.MouseX, ctx.MouseY)
 		if hover {
 			ctx.ConsumedMouse = true
@@ -420,7 +551,8 @@ func (h *hudState) drawFactoryPopup(
 		}
 	}
 
-	ctx.Label(panel.X+ctx.S(10), panel.Y+panel.H-ctx.S(18), "Right-click ground to set rally point", 11, ctx.Style.TextMuted)
+	hintR := col.CutTop(14)
+	ctx.Label(hintR.X, hintR.Y, "Right-click ground to set rally point", 11, ctx.Style.TextMuted)
 }
 
 // drawTurretPlacement2D draws the green/red placement ghost, status tooltip, and live weapon range
@@ -696,18 +828,15 @@ func drawDominationBanner(ctx *ui.Context, view sim.View, topOffset float32, tim
 		uint8(185+pulse*70),
 	)
 
-	pw := ctx.S(336)
-	ph := ctx.S(42)
-	panel := ui.R((ctx.ScreenW-pw)*0.5, topOffset+ctx.S(8), pw, ph)
+	panel := ctx.DockRect(ui.AnchorTopCenter, ctx.S(336), ctx.S(42), 0, 8, topOffset)
 	rl.DrawRectangle(int32(panel.X), int32(panel.Y), int32(panel.W), int32(panel.H), rl.NewColor(10, 14, 20, 236))
 	rl.DrawRectangle(int32(panel.X), int32(panel.Y), 4, int32(panel.H), accent)
 	rl.DrawRectangle(int32(panel.X+panel.W-4), int32(panel.Y), 4, int32(panel.H), accent)
 	rl.DrawRectangleLinesEx(rl.NewRectangle(panel.X, panel.Y, panel.W, panel.H), float32(1.5+0.9*pulse), borderCol)
 
-	ctx.CenteredBoldLabel(ui.R(panel.X, panel.Y+ctx.S(3), panel.W, ctx.S(24)), label, 16, rl.RayWhite)
-
-	barPad := ctx.S(12)
-	barRect := ui.R(panel.X+barPad, panel.Y+panel.H-ctx.S(10), panel.W-barPad*2, ctx.S(5))
+	col := ctx.VBox(panel.InsetXY(ctx.S(12), ctx.S(4)), 3)
+	ctx.CenteredBoldLabel(col.CutTop(22), label, 16, rl.RayWhite)
+	barRect := col.CutTop(5)
 	ctx.ProgressBar(barRect, frac, accent)
 	rl.DrawRectangleLines(int32(barRect.X), int32(barRect.Y), int32(barRect.W), int32(barRect.H), rl.NewColor(54, 68, 86, 210))
 }
@@ -773,15 +902,14 @@ func drawMatchResultOverlay(ctx *ui.Context, view sim.View, playerTeam int) bool
 // starts paused so the player can orient, queue units, and issue opening orders before starting.
 // Returns true when the player clicks the Start button.
 func drawOpeningPauseBanner(ctx *ui.Context, topOffset float32, playerTeam int) bool {
-	pw := ctx.S(528)
-	ph := ctx.S(36)
-	panel := ui.R((ctx.ScreenW-pw)*0.5, topOffset+ctx.S(10), pw, ph)
+	panel := ctx.DockRect(ui.AnchorTopCenter, ctx.S(528), ctx.S(36), 0, 10, topOffset)
 	ctx.Panel(panel)
 	accent := ui.TeamAccent(playerTeam)
 	rl.DrawRectangle(int32(panel.X), int32(panel.Y), 4, int32(panel.H), accent)
 
-	ctx.Label(panel.X+ctx.S(14), panel.Y+ctx.S(10), "Match paused — queue units & give opening orders", 13, ctx.Style.TextPrimary)
-	btnW := ctx.S(136)
-	btn := ui.R(panel.X+panel.W-btnW-ctx.S(8), panel.Y+ctx.S(5), btnW, ctx.S(26))
-	return ctx.Button(btn, "[Space] Start Match", true, accent)
+	hb := ctx.HBox(panel.InsetXY(ctx.S(12), ctx.S(5)), 10)
+	btnR := hb.CutRight(136)
+	lblR := hb.Remaining()
+	ctx.Label(lblR.X+ctx.S(2), lblR.Y+ctx.S(5), "Match paused — queue units & give opening orders", 13, ctx.Style.TextPrimary)
+	return ctx.Button(btnR, "[Space] Start Match", true, accent)
 }

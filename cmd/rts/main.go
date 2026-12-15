@@ -44,6 +44,9 @@ func run() (exitCode int) {
 	inputFlag := flag.String("input", "auto", "input mode: auto | mouse | trackpad")
 	pitchFlag := flag.Float64("pitch", 0, "camera pitch in degrees (default from physics.json, 90 = straight down)")
 	isolinesFlag := flag.String("isolines", "1x", "terrain isoline density: 1x (rare, default) | 2x (dense) | off (none)")
+	uiScaleFlag := flag.Float64("ui-scale", 0, "UI scale multiplier 0.75..2.0 (0 = use saved setting or 1.0)")
+	screenFlag := flag.String("screen", "", "optional initial/screenshot screen: start | setup | settings | results | match")
+	quickStartFlag := flag.Bool("quickstart", false, "skip Start Screen and launch straight into a match")
 	screenshotFlag := flag.String("screenshot", "", "render one frame to PNG and exit")
 	ticksFlag := flag.Int("ticks", 0, "simulation ticks to step before taking -screenshot or stopping -headless")
 	cameraFlag := flag.String("camera", "", "optional camera override x,y,zoom")
@@ -392,6 +395,189 @@ func run() (exitCode int) {
 	}
 
 	spectator := *aiVsAIFlag || replayDump != nil
+	initialScreen := strings.ToLower(strings.TrimSpace(*screenFlag))
+	directLaunch := *quickStartFlag || *sandboxFlag || *sceneFlag != "" || *staticFlag || *replayFlag != "" ||
+		*screenshotFlag != "" || *aiVsAIFlag || *noAIFlag || visited["map"] || anyMapGenFlag || visited["preset"] || visited["biome"]
+	if initialScreen == "" && !directLaunch {
+		initialScreen = "start"
+	}
+
+	buildRefineCfg := func(name string, seed int64) mapgen.RefineConfig {
+		rcfg := mapgen.DefaultRefineConfig(name, seed)
+		rcfg.LevelHeight = gd.Physics.HeightLevelUnits
+		rcfg.WaterLevel = gd.Physics.WaterLevel
+		rcfg.GentleMaxSlope = gd.Physics.GentleMaxSlope
+		rcfg.MaxSlope = gd.Physics.MaxSlope
+		rcfg.HomeSectorIncome = gd.Economy.HomeSectorIncome
+		rcfg.SectorIncome = gd.Economy.SectorIncome
+		if rock, ok := gd.Obstacles.Obstacles["rock"]; ok && rock.Height > 0 {
+			rcfg.RockHeight = rock.Height
+		}
+		return rcfg
+	}
+
+	loadPreviewFn := func(req client.MatchLaunchRequest) client.MapPreviewResult {
+		var pkg *mapfmt.MapPackage
+		var issues []mapgen.ValidationIssue
+		var err error
+		seed := req.Seed
+		if seed <= 0 {
+			seed = req.Params.Seed
+		}
+		if seed <= 0 {
+			seed = 42
+		}
+		switch req.Source {
+		case client.MapSourceProcedural:
+			p := req.Params
+			if p.Preset == "" {
+				p.Preset = "medium"
+			}
+			if p.Biome == "" {
+				p.Biome = "abandoned_earth"
+			}
+			if p.Generator == "" {
+				p.Generator = "geomorph"
+			}
+			if p.Seed <= 0 {
+				p.Seed = seed
+			}
+			p.CandidateBudget = 1
+			name := p.CanonicalSpec()
+			p.Name = name
+			rcfg := buildRefineCfg(name, p.Seed)
+			pkg, issues, err = mapgen.GenerateMap(p, rcfg)
+			if err == nil && pkg != nil {
+				pkg.Meta.Name = name
+			}
+		case client.MapSourceBuiltin, client.MapSourcePath:
+			pkg, err = loadMap(req.MapName, seed, mapParams, "", gd)
+		default:
+			pkg, err = loadMap("phase2_main", seed, mapParams, "", gd)
+		}
+		if err != nil || pkg == nil {
+			if err == nil {
+				err = fmt.Errorf("map package is empty")
+			}
+			return client.MapPreviewResult{Err: err}
+		}
+		rcfg := buildRefineCfg(pkg.Meta.Name, seed)
+		img := mapgen.RenderPreview(pkg, issues, rcfg)
+		fairness := ""
+		if v, ok := pkg.Meta.Parameters["fairnessScore"]; ok {
+			fairness = fmt.Sprintf("%v", v)
+		}
+		return client.MapPreviewResult{
+			Pkg:      pkg,
+			Image:    img,
+			Issues:   issues,
+			MapName:  pkg.Meta.Name,
+			Fairness: fairness,
+		}
+	}
+
+	startMatchFn := func(req client.MatchLaunchRequest) (*client.MatchSession, error) {
+		seed := req.Seed
+		if seed <= 0 {
+			seed = req.Params.Seed
+		}
+		if seed <= 0 {
+			seed = 42
+		}
+		pkg := req.PrebuiltPkg
+		if pkg == nil {
+			pr := loadPreviewFn(req)
+			if pr.Err != nil {
+				return nil, pr.Err
+			}
+			pkg = pr.Pkg
+		}
+		ter := terrain.New(pkg, gd)
+		w := sim.NewWorld(ter, gd, sim.WorldConfig{Seed: seed, PhysFactory: factory})
+		w.SpawnStarterSquads()
+
+		var players []ai.Player
+		isReplay := len(req.ReplayCommands) > 0
+		isSpec := req.PlayerSide < 0 || isReplay
+		pTeam := req.PlayerSide
+		if pTeam != 0 && pTeam != 1 {
+			pTeam = 0
+		}
+		if isReplay {
+			players = buildReplayPlayers(req.ReplayCommands)
+		} else {
+			mastery, aggr := client.DifficultyToAI(req.Difficulty, req.Mastery, req.Aggression)
+			if isSpec {
+				p0, err := ai.Create(*aiFlag, ai.BuildOptions{Team: 0, Seed: seed, Mastery: mastery, Aggression: aggr, AIvsAI: true})
+				if err != nil {
+					w.Destroy()
+					return nil, err
+				}
+				p1, err := ai.Create(*aiFlag, ai.BuildOptions{Team: 1, Seed: seed, Mastery: mastery, Aggression: aggr, AIvsAI: true})
+				if err != nil {
+					w.Destroy()
+					return nil, err
+				}
+				players = []ai.Player{p0, p1}
+			} else {
+				aiTeam := 1 - pTeam
+				opp, err := ai.Create(*aiFlag, ai.BuildOptions{Team: aiTeam, Seed: seed, Mastery: mastery, Aggression: aggr, AIvsAI: false})
+				if err != nil {
+					w.Destroy()
+					return nil, err
+				}
+				players = []ai.Player{opp}
+			}
+		}
+
+		var dbg []ai.DebugProvider
+		for _, p := range players {
+			if dp, ok := p.(ai.DebugProvider); ok {
+				dbg = append(dbg, dp)
+			}
+		}
+
+		var beforeStep func(*sim.World) float64
+		var resetAI func()
+		if len(players) > 0 {
+			beforeStep = func(sw *sim.World) float64 {
+				t0 := time.Now()
+				for _, p := range players {
+					for _, cmd := range p.Step(sw) {
+						sw.Enqueue(cmd)
+					}
+				}
+				return float64(time.Since(t0).Microseconds()) / 1000.0
+			}
+			resetAI = func() {
+				for _, p := range players {
+					p.Reset(seed)
+				}
+			}
+		}
+
+		resetWorld := func() (*sim.World, error) {
+			ter2 := terrain.New(pkg, gd)
+			nw := sim.NewWorld(ter2, gd, sim.WorldConfig{Seed: seed, PhysFactory: factory})
+			nw.SpawnStarterSquads()
+			return nw, nil
+		}
+
+		return &client.MatchSession{
+			World:            w,
+			MapName:          pkg.Meta.Name,
+			MapHash:          pkg.HeightmapHash(),
+			Seed:             seed,
+			PlayerTeam:       pTeam,
+			Spectator:        isSpec,
+			IsReplay:         isReplay,
+			ResetWorld:       resetWorld,
+			OnBeforeStep:     beforeStep,
+			OnReset:          resetAI,
+			AIDebugProviders: dbg,
+		}, nil
+	}
+
 	cfg := client.AppConfig{
 		Title:              title,
 		Width:              int32(*widthFlag),
@@ -399,18 +585,27 @@ func run() (exitCode int) {
 		InputMode:          parseInputMode(*inputFlag),
 		PitchDeg:           *pitchFlag,
 		InitialContourMode: parseContourMode(*isolinesFlag),
+		UIScale:            float32(*uiScaleFlag),
+		InitialScreen:      initialScreen,
 		ScreenshotPath:     *screenshotFlag,
-		ScreenshotTicks:  *ticksFlag,
-		World:            world,
-		Sandbox:          isSandbox,
-		Spectator:        spectator,
-		StartPaused:      world != nil && !isSandbox && !spectator && !*staticFlag && *screenshotFlag == "",
-		SceneName:        *sceneFlag,
-		ResetWorld:       resetFn,
-		OnBeforeStep:     onBeforeStep,
-		OnReset:          onReset,
-		Telemetry:        sess,
-		AIDebugProviders: debugProviders,
+		ScreenshotTicks:    *ticksFlag,
+		World:              world,
+		PlayerTeam:         0,
+		MapName:            mapName,
+		Seed:               *seedFlag,
+		Sandbox:            isSandbox,
+		Spectator:          spectator,
+		StartPaused:        world != nil && !isSandbox && !spectator && !*staticFlag && *screenshotFlag == "",
+		SceneName:          *sceneFlag,
+		ResetWorld:         resetFn,
+		OnBeforeStep:       onBeforeStep,
+		OnReset:            onReset,
+		Telemetry:          sess,
+		AIDebugProviders:   debugProviders,
+		BuiltinMaps:        data.ListEmbeddedMaps(),
+		InitialParams:      mapParams,
+		StartMatchFn:       startMatchFn,
+		LoadPreviewFn:      loadPreviewFn,
 	}
 
 	if hasDefaultCam {

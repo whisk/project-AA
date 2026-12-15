@@ -513,9 +513,9 @@ The smallest version that still feels like this game: territory, flow economy an
 - **Engineers:** defence building (replacing the phase 1 top-bar placement), repairs, bridge rebuilding.
 - **Fog of war:** visibility grids, line of sight over the occluder raster (terrain, obstacles, tree canopy), spotting rules for artillery, `-reveal`.
 - **Feedback:** alerts and pings, sight circles *(weapon range rings & Shift order queueing already shipped)*.
-### Phase 4: UI polish and screens (~8-15 h)
-- Full minimap (fog, pings), context cursors *(interactive minimap with sizes/right-click orders, fixed bottom-left hover/selection inspector dock with stance pills, universal factory build timers, always-visible control group badges, and `?` help overlay already shipped)*.
-- Setup, pause, settings and results screens, stats recording.
+### Phase 4: UI polish and screens (~8-15 h) *(shipped, excluding Fog-of-War settings deferred to Phase 3)*
+- Full Start Screen (with Quick Start + remembered Map Size/Difficulty), Custom Match & Map Generator Setup (all `GenerateParams` sliders + built-in/saved maps + live async 2D preview + AI difficulty & Blue/Red/AI-vs-AI side), Pause Menu, Persistent 4-tab Settings (Controls, Display & HUD, rebindable Keybindings with conflict Swap/Replace, Audio), and End-of-Match Results & Analytics (Summary/Unit Breakdown, 5s Timeline Graphs, Inspect Battlefield, Restart, and deterministic Watch Replay).
+- In-match HUD polish: `75%–200%` UI scaling (supersampled TrueType atlas + responsive 2-row compact top bar), clickable fading alert feed + expanding minimap pings + `Tab` jump-to-alert, native-cursor vector action badges, fixed bottom-right Sector & Terrain corner readout, `0.4 s` UI-only factory card & top-bar hover tooltips, and macOS-native `sendEvent:` tap-to-click / text-editing reliability across every screen and modal.
 ### Phase 5: strong AI (~25-60 h)
 1. **Part 1:** belief state, fairness limits, shared analysis, the strategy, operations and tactics layers, AI sandbox scenes *(AI registry `-ai` and raylib-free `F1–F4`/`F7` debug overlay contract already shipped)*.
 2. **Part 2:** `World.Clone`/`NewRegionWorld`, combat lookahead, adaptation, tuning *(parallel headless `cmd/tourney` already shipped)*.

@@ -431,7 +431,12 @@ func (w *World) updateMatchWinner(dt float64) {
 					req = domRequired
 				}
 				if req > 0 && owned >= req {
+					prevHold := w.ruleHoldSec[idx][p]
 					w.ruleHoldSec[idx][p] += dt
+					if prevHold == 0 && w.ruleHoldSec[idx][p] > 0 {
+						w.emitAlert(SeverityWarn, "domination_started", p, 0, w.teamHQOrCenterPos(1-p),
+							fmt.Sprintf("%s domination countdown started!", teamDisplayName(p)))
+					}
 					if w.ruleHoldSec[idx][p]+1e-6 >= holdReq {
 						w.winner = p
 						winReason = string(wc.Mode)
@@ -462,6 +467,7 @@ func (w *World) updateMatchWinner(dt float64) {
 	}
 
 	if w.winner >= 0 {
+		w.stats.winReason = winReason
 		w.emitEvent(SeverityInfo, "match_end", w.winner, 0, vec.Vec2{},
 			fmt.Sprintf("match ended winner=%d mode=%s", w.winner, winReason))
 	}
