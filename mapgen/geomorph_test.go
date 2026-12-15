@@ -1008,3 +1008,70 @@ func TestGeomorphFluvialContinuumDepthAndFloodplains(t *testing.T) {
 			highEroRelH, lowEroRelH)
 	}
 }
+
+func TestGeomorphMountainsCrossMapEdges(t *testing.T) {
+	seeds := []int64{7, 19, 42, 77, 108}
+	edgeMountainSeeds := 0
+
+	for _, seed := range seeds {
+		p := DefaultGenerateParams("small", "abandoned_earth", seed)
+		p.Generator = "geomorph"
+		p.MountainAmount = 0.60
+		p.MountainHeight = 0.72
+		p.CandidateBudget = 2
+		cfg := DefaultRefineConfig("edge_mtn", seed)
+
+		pkg, issues, err := GenerateMap(p, cfg)
+		if err != nil {
+			t.Fatalf("seed %d: GenerateMap failed: %v", seed, err)
+		}
+		for _, iss := range issues {
+			if iss.Severity == "error" {
+				t.Errorf("seed %d: validation error: %s", seed, iss)
+			}
+		}
+
+		W, H := pkg.Meta.Width, pkg.Meta.Height
+		wl := pkg.Meta.WaterLevel
+		maxBorderRel := -1e9
+		highBorderPx := 0
+		totalBorderPx := 2*W + 2*H - 4
+
+		checkEdge := func(x, y int) {
+			rel := float64(pkg.Heights[y*W+x]) - wl
+			if rel > maxBorderRel {
+				maxBorderRel = rel
+			}
+			if rel >= 8.0 {
+				highBorderPx++
+			}
+		}
+		for x := 0; x < W; x++ {
+			checkEdge(x, 0)
+			checkEdge(x, H-1)
+		}
+		for y := 1; y < H-1; y++ {
+			checkEdge(0, y)
+			checkEdge(W-1, y)
+		}
+
+		// Also check interior peak relief so we know mountains actually exist on the map.
+		maxInteriorRel := -1e9
+		for _, hv := range pkg.Heights {
+			if rel := float64(hv) - wl; rel > maxInteriorRel {
+				maxInteriorRel = rel
+			}
+		}
+		borderFrac := 100.0 * float64(highBorderPx) / float64(totalBorderPx)
+		t.Logf("seed=%d maxBorderRel=+%.2fm maxInteriorRel=+%.2fm borderHigh(>=8m)=%.1f%%",
+			seed, maxBorderRel, maxInteriorRel, borderFrac)
+
+		if maxBorderRel >= 10.0 && highBorderPx >= 24 {
+			edgeMountainSeeds++
+		}
+	}
+
+	if edgeMountainSeeds < 4 {
+		t.Errorf("expected mountains to naturally cross map edges on at least 4/%d seeds, got %d", len(seeds), edgeMountainSeeds)
+	}
+}

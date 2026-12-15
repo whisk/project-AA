@@ -1108,22 +1108,32 @@ func gmTalusRelax(heights []float32, W, H int, wl, maxSlope, mtnHeight float64, 
 	tmp := make([]float32, len(heights))
 	for pass := 0; pass < passes; pass++ {
 		copy(tmp, heights)
-		for y := 1; y < H-1; y++ {
+		for y := 0; y < H; y++ {
 			row := y * W
-			for x := 1; x < W-1; x++ {
+			for x := 0; x < W; x++ {
 				idx := row + x
 				h0 := float64(heights[idx])
 				if h0 < wl-0.25 {
 					continue
 				}
 				maxDiff := 0.0
-				for _, hn := range [4]float64{
-					float64(heights[idx-1]),
-					float64(heights[idx+1]),
-					float64(heights[idx-W]),
-					float64(heights[idx+W]),
-				} {
-					if diff := h0 - hn; diff > maxDiff {
+				if x > 0 {
+					if diff := h0 - float64(heights[idx-1]); diff > maxDiff {
+						maxDiff = diff
+					}
+				}
+				if x < W-1 {
+					if diff := h0 - float64(heights[idx+1]); diff > maxDiff {
+						maxDiff = diff
+					}
+				}
+				if y > 0 {
+					if diff := h0 - float64(heights[idx-W]); diff > maxDiff {
+						maxDiff = diff
+					}
+				}
+				if y < H-1 {
+					if diff := h0 - float64(heights[idx+W]); diff > maxDiff {
 						maxDiff = diff
 					}
 				}

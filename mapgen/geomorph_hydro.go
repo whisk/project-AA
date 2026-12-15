@@ -289,9 +289,6 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 			if estMask > 0.05 {
 				tect *= (1.0 - estMask*0.92)
 			}
-			// Gently taper right at the outer 4-cell map edge so borders stay clean
-			edgeMargin := math.Min(math.Min(wx, float64(W)-wx), math.Min(wy, float64(H)-wy))
-			tect *= vec.Lerp(0.65, 1.0, vec.Smoothstep(0, 48.0, edgeMargin))
 			rawTect[idx] = tect
 		}
 	}
@@ -488,14 +485,24 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 		for i := range gh.Recv {
 			gh.Recv[i] = -1
 		}
-		// Seed map border cells (plus estuary deep water edge) as base-level outlets
+		// Seed map border cells (plus estuary deep water edge) as base-level outlets.
+		// When main rivers enter from the upland border (-TiltDir), keep that inflow edge
+		// from acting as a backward drainage sink so border inlets always flow across the map.
 		for gy := 0; gy < ch; gy++ {
+			wy := (float64(gy) + 0.5) * gmCellSize
 			for gx := 0; gx < cw; gx++ {
 				isBorder := gx == 0 || gx == cw-1 || gy == 0 || gy == ch-1
 				idx := gy*cw + gx
 				isBay := gh.EstuaryMask[idx] > 0.75
 				if !isBorder && !isBay {
 					continue
+				}
+				if isBorder && !isBay && wantMainRiver {
+					wx := (float64(gx) + 0.5) * gmCellSize
+					downProj := ((wx-cxMid)*tiltDir.X + (wy-cyMid)*tiltDir.Y) / (mapDiag * 0.5)
+					if downProj < -0.28 {
+						continue
+					}
 				}
 				visited[idx] = true
 				heap.Push(&pq, pfNode{idx: int32(idx), elev: gh.Elev[idx]})
@@ -599,8 +606,28 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 		upliftStep := rawPeakAmp * 0.085 / float64(steps)
 		for k := 0; k < len(order); k++ {
 			i := order[k]
+			if gh.EstuaryMask[i] > 0.45 {
+				continue
+			}
 			r := gh.Recv[i]
-			if r < 0 || gh.EstuaryMask[i] > 0.45 {
+			if r < 0 {
+				// Map-border cells with tectonic uplift continue mountain ridges cleanly off-map
+				// instead of lagging behind interior uplift, while high-discharge border gullies
+				// still incise gently toward an off-map continuation slope.
+				if gh.Uplift[i] > 0 {
+					oldH := gh.Elev[i]
+					c := kf[i] * dt * math.Pow(gh.FlowArea[i], 0.45) / gmCellSize
+					offElev := math.Max(wl+0.26, oldH-2.0)
+					newH := (oldH + gh.Uplift[i]*upliftStep + c*offElev) / (1.0 + c)
+					minFloor := wl + 0.26
+					if carvedProtoLakes && oldH < wl+0.26 {
+						minFloor = oldH
+					}
+					if newH < minFloor {
+						newH = minFloor
+					}
+					gh.Elev[i] = newH
+				}
 				continue
 			}
 			cx, cy := int(i)%cw, int(i)/cw
@@ -636,15 +663,63 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 
 		// 4. Nonlinear hillslope diffusion & alluvial valley-floor widening
 		copy(tmpElev, gh.Elev)
-		for gy := 1; gy < ch-1; gy++ {
+		for gy := 0; gy < ch; gy++ {
 			row := gy * cw
-			for gx := 1; gx < cw-1; gx++ {
+			wy := (float64(gy) + 0.5) * gmCellSize
+			for gx := 0; gx < cw; gx++ {
 				idx := row + gx
 				if gh.EstuaryMask[idx] > 0.35 {
 					continue
 				}
 				h0 := gh.Elev[idx]
-				avg := 0.25 * (gh.Elev[idx-1] + gh.Elev[idx+1] + gh.Elev[idx-cw] + gh.Elev[idx+cw])
+				var avg, maxNSed float64
+				if gx > 0 && gx < cw-1 && gy > 0 && gy < ch-1 {
+					avg = 0.25 * (gh.Elev[idx-1] + gh.Elev[idx+1] + gh.Elev[idx-cw] + gh.Elev[idx+cw])
+					if gh.Uplift[idx] < 0.18 {
+						maxNSed = math.Max(math.Max(gh.Sediment[idx-1], gh.Sediment[idx+1]), math.Max(gh.Sediment[idx-cw], gh.Sediment[idx+cw]))
+					}
+				} else {
+					// Keep pinned lowland outlet cells anchored at base level; let upland/mountain
+					// border cells diffuse smoothly with their in-bounds neighbors (open Neumann edge).
+					if gh.Uplift[idx] < 0.05 {
+						wx := (float64(gx) + 0.5) * gmCellSize
+						downProj := ((wx-cxMid)*tiltDir.X + (wy-cyMid)*tiltDir.Y) / (mapDiag * 0.5)
+						if downProj > 0.22 {
+							continue
+						}
+					}
+					sumH := 0.0
+					cnt := 0.0
+					if gx > 0 {
+						sumH += gh.Elev[idx-1]
+						cnt++
+						if gh.Sediment[idx-1] > maxNSed {
+							maxNSed = gh.Sediment[idx-1]
+						}
+					}
+					if gx < cw-1 {
+						sumH += gh.Elev[idx+1]
+						cnt++
+						if gh.Sediment[idx+1] > maxNSed {
+							maxNSed = gh.Sediment[idx+1]
+						}
+					}
+					if gy > 0 {
+						sumH += gh.Elev[idx-cw]
+						cnt++
+						if gh.Sediment[idx-cw] > maxNSed {
+							maxNSed = gh.Sediment[idx-cw]
+						}
+					}
+					if gy < ch-1 {
+						sumH += gh.Elev[idx+cw]
+						cnt++
+						if gh.Sediment[idx+cw] > maxNSed {
+							maxNSed = gh.Sediment[idx+cw]
+						}
+					}
+					avg = sumH / cnt
+				}
 				lap := avg - h0
 				// Stronger smoothing in sediment-filled valleys -> broad flat tank-friendly European floodplains!
 				locDiff := diffRate * (1.0 + vec.Lerp(0.55, 1.45, p.Erosion)*math.Min(1.2, gh.Sediment[idx]))
@@ -653,11 +728,8 @@ func buildGeomorphHydro(p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *g
 				}
 				nh := h0 + lap*locDiff
 				// Spread alluvial sediment laterally across low-uplift valley bottoms during diffusion
-				if gh.Uplift[idx] < 0.18 {
-					maxNSed := math.Max(math.Max(gh.Sediment[idx-1], gh.Sediment[idx+1]), math.Max(gh.Sediment[idx-cw], gh.Sediment[idx+cw]))
-					if maxNSed > gh.Sediment[idx] {
-						gh.Sediment[idx] = vec.Lerp(gh.Sediment[idx], maxNSed, 0.14+0.22*p.Erosion)
-					}
+				if gh.Uplift[idx] < 0.18 && maxNSed > gh.Sediment[idx] {
+					gh.Sediment[idx] = vec.Lerp(gh.Sediment[idx], maxNSed, 0.14+0.22*p.Erosion)
 				}
 				if lap > 0.04 {
 					gh.Sediment[idx] = math.Min(1.5, gh.Sediment[idx]+lap*0.22)
