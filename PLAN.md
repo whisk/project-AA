@@ -416,7 +416,7 @@ mapgen preview  data/files/maps/name/|sketch.txt -out preview.png
  
 `-screenshot out.png` (combined with `-scene`, `-seed`, `-ticks`, an optional `-camera x,y,zoom`, `-ui-scale` and `-screen setup|settings|results|match`) runs the sim to the given tick, renders one frame to an off-screen `RenderTexture2D` (flipping the OpenGL image vertically with `ImageFlipVertical`), saves it as a PNG and exits. Set `FLAG_WINDOW_HIDDEN` before `InitWindow` so automated runs on macOS/desktop acquire an OpenGL 3.3 context without flashing a window or stealing focus. Use it to check rendering and height readability without anyone watching the screen. On a headless Linux machine, run it under Xvfb with Mesa (llvmpipe) to get an OpenGL 3.3 context.
  
-F5 toggles a performance overlay: fps, sim tick time, AI time, body count.
+F5 toggles a performance overlay: fps, sim tick time, AI time, body count. F9 freezes the current frame, captures a clean PNG screenshot and full replayable JSON snapshot (`.rts-logs/snapshot-YYYYMMDD-HHMMSS-NN.{json,png}` with camera/cursor/selection/nearby-unit context, a short typed feedback comment, and a forward-compatible `clipWindow` seam for future past/future `±N`-second recording). Every match/session retains its own permanent `.rts-logs/session-YYYYMMDD-HHMMSS-NN.json` log alongside the rolling `.rts-logs/latest.json` mirror.
  
 ## Sandbox mode
  

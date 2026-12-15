@@ -10,16 +10,18 @@ import (
 
 // gmZone describes one geography-first territory sector in the standalone "geomorph" generator.
 type gmZone struct {
-	ID          int
-	Name        string
-	Poly        []vec.Vec2 // CCW convex/quasi-convex sector polygon
-	Centroid    vec.Vec2
-	HubPos      vec.Vec2 // naturally flat fluvial terrace / crossroads hub
-	HomePlayer  int      // -1 neutral, 0 Blue HQ, 1 Red HQ
-	HasFactory  bool
-	FactoryKind string // "vehicle" | "robot"
-	HasFlag     bool
-	IsIsland    bool
+	ID               int
+	Name             string
+	Poly             []vec.Vec2 // CCW convex/quasi-convex sector polygon
+	Centroid         vec.Vec2
+	HubPos           vec.Vec2 // naturally flat dry terrace hub (clear of rivers, lakes & brooks)
+	HomePlayer       int      // -1 neutral, 0 Blue HQ, 1 Red HQ
+	HasFactory       bool
+	FactoryKind      string  // "vehicle" | "robot"
+	HasFlag          bool
+	IsIsland         bool
+	PlannedBuildings int     // continuous settlement size decided pre-roads (0=wilderness, 1-2=outpost, 3-5=mid town, 6-8=large town)
+	Demand           float64 // continuous road traffic/economic demand weight (>= 0)
 }
 
 // gmRoadEdge connects two neighboring zones in the strategic road graph.
@@ -132,10 +134,12 @@ func buildGeomorphZones(gh *geomorphHydro, p GenerateParams, cfg RefineConfig, r
 	// 5. Build strategic road graph first so factories pair using TRUE road-graph shortest-path distances!
 	edges := buildGeomorphRoadGraph(zones, adj, hq0, hq1, gh, p, rng)
 
-	// 6. Compute road-graph Dijkstra distances from HQ0 & HQ1 and assign strictly distance-matched factories!
+	// 6. Compute road-graph Dijkstra distances from HQ0 & HQ1, assign strictly distance-matched factories,
+	//    and assign continuous settlement sizes & road-traffic demand weights BEFORE Stage 7 road planning!
 	gDist0 := gmZoneGraphDijkstra(len(zones), edges, hq0)
 	gDist1 := gmZoneGraphDijkstra(len(zones), edges, hq1)
 	assignGeomorphFactories(zones, hq0, hq1, gDist0, gDist1, p, rng)
+	assignGeomorphZoneDemands(zones, p, rng)
 	if p.RoadAmount >= 0.25 {
 		for i := range edges {
 			if edges[i].InMST && (zones[edges[i].A].HasFactory || zones[edges[i].B].HasFactory) {
@@ -415,13 +419,35 @@ func findNaturalTerraceHub(poly []vec.Vec2, centroid vec.Vec2, gh *geomorphHydro
 			if gh.EstuaryMask[idx] > 0.08 || gh.LakeOwner[idx] > 0 || gh.Elev[idx] < gh.WaterLevel+0.85 {
 				continue
 			}
-			// Must keep clear of river centerlines and lakeshores
+			// Must keep clear of river centerlines, brooks/springs, and lakeshores
 			riverClear := true
 			for _, rv := range gh.Rivers {
 				for k := 0; k < len(rv.Points); k += 2 {
 					if pt.DistSq(rv.Points[k]) < (rv.HalfWidths[k]+28.0)*(rv.HalfWidths[k]+28.0) {
 						riverClear = false
 						break
+					}
+				}
+				if !riverClear {
+					break
+				}
+			}
+			if !riverClear {
+				continue
+			}
+			for _, br := range gh.Brooks {
+				clr := br.HalfWidth + 26.0
+				clrSq := clr * clr
+				for k := 0; k < len(br.Points); k++ {
+					if pt.DistSq(br.Points[k]) < clrSq {
+						riverClear = false
+						break
+					}
+				}
+				if riverClear && br.HasSpring {
+					sClr := br.HalfWidth*1.8 + 26.0
+					if pt.DistSq(br.SpringPos) < sClr*sClr {
+						riverClear = false
 					}
 				}
 				if !riverClear {
@@ -921,4 +947,47 @@ func segmentsProperlyIntersect(a, b, c, d vec.Vec2) bool {
 	d3 := cross(a, b, c)
 	d4 := cross(a, b, d)
 	return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+}
+
+// assignGeomorphZoneDemands decides each zone's continuous settlement size (PlannedBuildings) and
+// continuous road-traffic economic Demand BEFORE Stage 7 road planning, so roads only connect real
+// destinations (small/mid/large towns, factories, HQs) while wilderness sectors stay authentically
+// roadless unless a regional through-corridor happens to pass through.
+func assignGeomorphZoneDemands(zones []gmZone, p GenerateParams, rng *splitMixRNG) {
+	for i := range zones {
+		z := &zones[i]
+		if z.HomePlayer >= 0 {
+			z.PlannedBuildings = int(math.Round(vec.Lerp(0.0, 3.5, p.CityAmount)))
+			z.Demand = 1.20
+			continue
+		}
+		if z.HasFactory {
+			z.PlannedBuildings = clampInt(int(math.Round(vec.Lerp(1.0, 5.5, p.CityAmount))), 1, 6)
+			z.Demand = 0.92 + 0.03*float64(z.PlannedBuildings)
+			continue
+		}
+		if p.CityAmount <= 0.04 {
+			z.PlannedBuildings = 0
+			z.Demand = 0.0
+			continue
+		}
+		roll := rng.Float64()
+		emptyProb := vec.Clamp(0.46-0.42*p.CityAmount, 0.05, 0.72)
+		outpostProb := emptyProb + 0.30
+		if roll < emptyProb {
+			// Open wilderness/rural sector: no settlement, zero autonomous road demand
+			z.PlannedBuildings = 0
+			z.Demand = 0.0
+		} else if roll < outpostProb {
+			// Small 1-2 building outpost/depot: low-to-moderate road demand
+			z.PlannedBuildings = 1 + rng.Intn(2)
+			z.Demand = 0.24 + 0.09*float64(z.PlannedBuildings) + rng.Range(-0.04, 0.06)
+		} else {
+			// Mid-to-large commercial/industrial town (3-8 buildings): continuous demand scaling
+			maxB := clampInt(int(math.Round(vec.Lerp(2.0, 8.0, p.CityAmount))), 2, 8)
+			minB := minInt(3, maxB)
+			z.PlannedBuildings = minB + rng.Intn(maxB-minB+1)
+			z.Demand = 0.44 + 0.07*float64(z.PlannedBuildings) + rng.Range(-0.05, 0.07)
+		}
+	}
 }

@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/whisk/project-aa/mapfmt"
+	"github.com/whisk/project-aa/vec"
 )
 
 func TestGeomorphVsClassicIndependenceAndTelemetry(t *testing.T) {
@@ -373,5 +376,250 @@ func TestGeomorphHugePerformanceBudget(t *testing.T) {
 	t.Logf("huge (2048x1536) completed in %s | %s", elapsed.Round(time.Millisecond), tele.FormatSummaryLine())
 	if elapsed > 12*time.Second {
 		t.Errorf("huge map generation exceeded 12s budget: %s", elapsed)
+	}
+}
+
+func TestGeomorphNaturalnessAndBridgeInvariants(t *testing.T) {
+	cases := []struct {
+		name       string
+		preset     string
+		waterStyle string
+		seed       int64
+	}{
+		{name: "user_large_seed", preset: "large", waterStyle: "auto", seed: 355643000},
+		{name: "user_bridge_seed", preset: "large", waterStyle: "auto", seed: 870845000},
+		{name: "user_deadend_seed", preset: "large", waterStyle: "auto", seed: 874952000},
+		{name: "large_rivers", preset: "large", waterStyle: "rivers", seed: 42},
+		{name: "medium_rivers", preset: "medium", waterStyle: "rivers", seed: 42},
+		{name: "medium_mixed", preset: "medium", waterStyle: "mixed", seed: 1337},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := DefaultGenerateParams(tc.preset, "abandoned_earth", tc.seed)
+			p.Generator = "geomorph"
+			p.WaterStyle = tc.waterStyle
+			cfg := DefaultRefineConfig("inv_"+tc.name, tc.seed)
+
+			pkg, issues, err := GenerateMap(p, cfg)
+			if err != nil {
+				t.Fatalf("GenerateMap: %v", err)
+			}
+			for _, iss := range issues {
+				if iss.Severity == "error" {
+					t.Errorf("validation error: %s", iss)
+				}
+			}
+
+			W, H := pkg.Meta.Width, pkg.Meta.Height
+			sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+			wl := pkg.Meta.WaterLevel
+			sampleH := func(x, y float64) float64 {
+				ix := clampInt(int(math.Round(x)), 0, W-1)
+				iy := clampInt(int(math.Round(y)), 0, H-1)
+				return float64(pkg.Heights[iy*W+ix])
+			}
+
+			// 1. 2D Bridge Soffit Clearance & Full-Width Dry Abutments
+			for _, br := range pkg.Meta.Bridges {
+				span := br.EndPos.Sub(br.StartPos)
+				spanLen := span.Len()
+				if spanLen < 4.0 {
+					continue
+				}
+				dir := span.Scale(1.0 / spanLen)
+				perp := vec.V2(-dir.Y, dir.X)
+				halfW := math.Max(1.0, br.Width*0.5-0.6)
+				deckAt := func(u float64) float64 {
+					base := br.DeckZStart*(1.0-u) + br.DeckZEnd*u
+					arch := 4.0 * u * (1.0 - u) * math.Max(0, br.CrownZ-0.5*(br.DeckZStart+br.DeckZEnd))
+					return base + arch
+				}
+
+				// Both ends across full bridge width must sit on dry ground (no corner water gap)
+				for _, endPt := range []vec.Vec2{br.StartPos, br.EndPos} {
+					for _, side := range []float64{-halfW, 0, halfW} {
+						pt := endPt.Add(perp.Scale(side))
+						if h := sampleH(pt.X, pt.Y); h < wl+0.05 {
+							t.Errorf("bridge %d abutment corner (%.1f,%.1f) below water+0.05: h=%.2f wl=%.2f",
+								br.ID, pt.X, pt.Y, h, wl)
+						}
+					}
+				}
+
+				// Interior bridge continuity: both ends must continue into real road (or exit map border),
+				// never dead-ending immediately off an abutment into empty grass/water!
+				hasRoadNear := func(pt vec.Vec2) bool {
+					if pt.X < 6 || pt.X > float64(W-6) || pt.Y < 6 || pt.Y > float64(H-6) {
+						return true // exits cleanly at map border
+					}
+					cx0 := clampInt(int(pt.X-10.0)/2, 0, sw-1)
+					cx1 := clampInt(int(pt.X+10.0)/2, 0, sw-1)
+					cy0 := clampInt(int(pt.Y-10.0)/2, 0, sh-1)
+					cy1 := clampInt(int(pt.Y+10.0)/2, 0, sh-1)
+					for cy := cy0; cy <= cy1; cy++ {
+						for cx := cx0; cx <= cx1; cx++ {
+							s := pkg.Surfaces[cy*sw+cx]
+							if s == SurfRoad || s == SurfGravelRoad || s == SurfConcrete {
+								return true
+							}
+						}
+					}
+					return false
+				}
+				if !hasRoadNear(br.StartPos.Sub(dir.Scale(12.0))) {
+					t.Errorf("bridge %d start abutment (%.1f,%.1f) dead-ends without continuing road!",
+						br.ID, br.StartPos.X, br.StartPos.Y)
+				}
+				if !hasRoadNear(br.EndPos.Add(dir.Scale(12.0))) {
+					t.Errorf("bridge %d end abutment (%.1f,%.1f) dead-ends without continuing road!",
+						br.ID, br.EndPos.X, br.EndPos.Y)
+				}
+
+				// Interior span terrain must stay strictly below deck surface (no terrain overlap/clipping)
+				maxUnderDepth := 0.0
+				for k := 1; k <= 9; k++ {
+					u := float64(k) / 10.0
+					cPt := br.StartPos.Add(span.Scale(u))
+					dz := deckAt(u)
+					if d := wl - sampleH(cPt.X, cPt.Y); d > maxUnderDepth {
+						maxUnderDepth = d
+					}
+					for _, side := range []float64{-halfW, 0, halfW} {
+						pt := cPt.Add(perp.Scale(side))
+						if h := sampleH(pt.X, pt.Y); h > dz-0.05 {
+							t.Errorf("bridge %d terrain pokes into deck at u=%.2f side=%.1f: h=%.2f deckZ=%.2f",
+								br.ID, u, side, h, dz)
+						}
+					}
+				}
+				// Shallow brook span sanity: never build a >60u longitudinal viaduct over a shallow fordable brook!
+				if maxUnderDepth <= 0.56 && spanLen > 60.0 {
+					t.Errorf("bridge %d spans %.1fu over shallow brook (maxDepth=%.2f) — longitudinal viaduct!",
+						br.ID, spanLen, maxUnderDepth)
+				}
+			}
+
+			// 1B. Hard 2D OBB Non-Overlap Invariant: no two bridges may physically intersect or collide!
+			for i := 0; i < len(pkg.Meta.Bridges); i++ {
+				bi := pkg.Meta.Bridges[i]
+				for j := i + 1; j < len(pkg.Meta.Bridges); j++ {
+					bj := pkg.Meta.Bridges[j]
+					if gmBridgeOBBsOverlap(bi.StartPos, bi.EndPos, bi.Width*0.5, bj, 1.5) {
+						t.Errorf("bridges %d and %d physically overlap! b%d=(%.1f,%.1f)->(%.1f,%.1f) b%d=(%.1f,%.1f)->(%.1f,%.1f)",
+							bi.ID, bj.ID,
+							bi.ID, bi.StartPos.X, bi.StartPos.Y, bi.EndPos.X, bi.EndPos.Y,
+							bj.ID, bj.StartPos.X, bj.StartPos.Y, bj.EndPos.X, bj.EndPos.Y)
+					}
+				}
+			}
+
+			// 2. Closed-Canopy Forest Floor Invariant: every SurfForestFloor cell has >= 3 living canopy trees within 15.5u
+			forestCells := 0
+			badForestCells := 0
+			for cy := 0; cy < sh; cy++ {
+				wy := float64(cy*2 + 1)
+				for cx := 0; cx < sw; cx++ {
+					if pkg.Surfaces[cy*sw+cx] != SurfForestFloor {
+						continue
+					}
+					forestCells++
+					wx := float64(cx*2 + 1)
+					nearTrees := 0
+					for _, tr := range pkg.Meta.Trees {
+						if tr.Species == "snag" {
+							continue
+						}
+						dx, dy := tr.Pos.X-wx, tr.Pos.Y-wy
+						if dx*dx+dy*dy <= 15.5*15.5 {
+							nearTrees++
+							if nearTrees >= 3 {
+								break
+							}
+						}
+					}
+					if nearTrees < 3 {
+						badForestCells++
+					}
+				}
+			}
+			if badForestCells > 0 {
+				t.Errorf("found %d/%d SurfForestFloor cells with <3 living canopy trees within 15.5u (isolated tree halo!)",
+					badForestCells, forestCells)
+			}
+
+			// 3. No Grass-Below-Rock Bank Inversion: no SurfGround cell at waterline (wd <= 6u)
+			//    may sit strictly downslope of a rocky/scree bank cell
+			waterMask := make([]bool, sw*sh)
+			cellH := make([]float64, sw*sh)
+			for cy := 0; cy < sh; cy++ {
+				wy0, wy1 := cy*2, minInt(H-1, cy*2+1)
+				for cx := 0; cx < sw; cx++ {
+					wx0, wx1 := cx*2, minInt(W-1, cx*2+1)
+					hv := 0.25 * (float64(pkg.Heights[wy0*W+wx0]) + float64(pkg.Heights[wy0*W+wx1]) +
+						float64(pkg.Heights[wy1*W+wx0]) + float64(pkg.Heights[wy1*W+wx1]))
+					idx := cy*sw + cx
+					cellH[idx] = hv
+					if pkg.Surfaces[idx] == SurfWater {
+						waterMask[idx] = true
+					}
+				}
+			}
+			waterDist := make([]float32, sw*sh)
+			computeWaterDistanceField(waterMask, waterDist, sw, sh)
+
+			inversions := 0
+			for cy := 1; cy < sh-1; cy++ {
+				for cx := 1; cx < sw-1; cx++ {
+					idx := cy*sw + cx
+					if pkg.Surfaces[idx] != SurfGround || waterDist[idx] > 6.0 {
+						continue
+					}
+					h0 := cellH[idx]
+					wd0 := waterDist[idx]
+					for dy := -1; dy <= 1; dy++ {
+						for dx := -1; dx <= 1; dx++ {
+							if dx == 0 && dy == 0 {
+								continue
+							}
+							nIdx := (cy+dy)*sw + (cx + dx)
+							ns := pkg.Surfaces[nIdx]
+							if (ns == SurfScree || ns == SurfRock) && cellH[nIdx] > h0+0.12 && waterDist[nIdx] > wd0+0.5 {
+								inversions++
+								goto nextCell
+							}
+						}
+					}
+				nextCell:
+				}
+			}
+			if inversions > 0 {
+				t.Errorf("found %d grass-below-rock bank inversions (wd<=6u SurfGround downslope of SurfScree/SurfRock)", inversions)
+			}
+
+			// 4. Extended-Domain Edge Roads: any highway reaching within 8u of the map edge must touch the border cell cleanly
+			nearEdgeRoad := 0
+			borderEdgeRoad := 0
+			for cy := 0; cy < sh; cy++ {
+				for cx := 0; cx < sw; cx++ {
+					s := pkg.Surfaces[cy*sw+cx]
+					if s != SurfRoad {
+						continue
+					}
+					edgeDistCells := minInt(minInt(cx, sw-1-cx), minInt(cy, sh-1-cy))
+					if edgeDistCells == 0 {
+						borderEdgeRoad++
+					} else if edgeDistCells <= 4 {
+						nearEdgeRoad++
+					}
+				}
+			}
+			if nearEdgeRoad > 0 && borderEdgeRoad == 0 {
+				t.Errorf("found %d highway cells near map edge (<=8u) but 0 touching border row/col (road terminates before edge!)", nearEdgeRoad)
+			}
+
+			t.Logf("%s: bridges=%d forestCells=%d edgeBorderRoad=%d inversions=%d",
+				tc.name, len(pkg.Meta.Bridges), forestCells, borderEdgeRoad, inversions)
+		})
 	}
 }

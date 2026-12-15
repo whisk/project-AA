@@ -21,6 +21,7 @@ type gmTerrain struct {
 	DeepWaterDist []float32 // SW * SH Chamfer distance to deep non-wadeable water
 	TWI           []float32 // SW * SH normalized Topographic Wetness Index [0..1]
 	Moisture      []float32 // SW * SH unified climate + TWI moisture [0..1]
+	MacroSlope2u  []float32 // SW * SH pre-carve tectonic/hillslope slope (before stream bathymetry)
 	Sediment2u    []float32 // SW * SH upsampled alluvial/colluvial sediment thickness
 	PointBar      []float32 // SW * SH inner meander point-bar strength [0..1]
 	RiverBranch2u []int16   // SW * SH branchID (>0 trunk/tributary river, <0 brook, 0 none)
@@ -53,6 +54,7 @@ func buildGeomorphTerrain(gh *geomorphHydro, zl *gmZoneLayout, p GenerateParams,
 		DeepWaterDist: make([]float32, sw*sh),
 		TWI:           make([]float32, sw*sh),
 		Moisture:      make([]float32, sw*sh),
+		MacroSlope2u:  make([]float32, sw*sh),
 		Sediment2u:    make([]float32, sw*sh),
 		PointBar:      make([]float32, sw*sh),
 		RiverBranch2u: make([]int16, sw*sh),
@@ -104,6 +106,14 @@ func buildGeomorphTerrain(gh *geomorphHydro, zl *gmZoneLayout, p GenerateParams,
 	// Gently level only steep micro-bumps right at zone hubs (small radius; hubs already sit on natural terraces!)
 	for _, z := range zl.Zones {
 		gmFlattenTerracePad(gt.Heights, W, H, z.HubPos, 24.0, 40.0, wl+1.2)
+	}
+
+	// Capture pre-carve macro hillslope gradient so upland bedrock/talus classification reflects
+	// genuine tectonic/mountain slopes rather than incised fluvial bank bevels.
+	for cy := 0; cy < sh; cy++ {
+		for cx := 0; cx < sw; cx++ {
+			gt.MacroSlope2u[cy*sw+cx] = float32(cellMaxSlope(gt.Heights, W, H, cx*2, cy*2))
+		}
 	}
 
 	// --- STAGE 5B: Bathymetry Carving (Contour Lakes, Trunk Rivers, Playable Islands, Eyots, Brooks, Oxbows & Fords) ---
@@ -254,8 +264,7 @@ func (gt *gmTerrain) carveRiversAndConfluences(gh *geomorphHydro) {
 						}
 					} else if d < outerBank {
 						v := (d - hwVar) / math.Max(1e-4, outerBank-hwVar)
-						w := v * (0.30 + v*(2.40-1.70*v))
-						target = vec.Lerp(wl, valH, w)
+						target = vec.Lerp(wl, valH, gmBankProfile(v))
 					} else {
 						target = valH
 					}
@@ -302,7 +311,7 @@ func (gt *gmTerrain) carveRiversAndConfluences(gh *geomorphHydro) {
 					target = vec.Lerp(bedH, wl, nd*nd*(1.5-0.5*nd))
 				} else {
 					v := (nd - 1.0) / 0.55
-					target = vec.Lerp(wl, cur, v*(0.30+v*(2.40-1.70*v)))
+					target = vec.Lerp(wl, cur, gmBankProfile(v))
 				}
 				if target < cur {
 					gt.Heights[row+x] = float32(target)
@@ -358,7 +367,7 @@ func (gt *gmTerrain) sculptIslandsAndEyots(gh *geomorphHydro, seed int64) {
 						}
 					} else if ndOut >= 1.0 && ndOut < 1.35 {
 						v := (ndOut - 1.0) / 0.35
-						bankH := vec.Lerp(wl, cur, v*(0.30+v*(2.40-1.70*v)))
+						bankH := vec.Lerp(wl, cur, gmBankProfile(v))
 						if bankH < cur {
 							gt.Heights[row+x] = float32(bankH)
 						}
@@ -450,7 +459,7 @@ func (gt *gmTerrain) carveBrooksAndSprings(gh *geomorphHydro, seed int64) {
 						}
 					} else {
 						v := (d - br.HalfWidth) / bankW
-						target = vec.Lerp(wl, cur, v*(0.30+v*(2.40-1.70*v)))
+						target = vec.Lerp(wl, cur, gmBankProfile(v))
 					}
 					if target < cur {
 						gt.Heights[row+x] = float32(target)
@@ -482,7 +491,7 @@ func (gt *gmTerrain) carveBrooksAndSprings(gh *geomorphHydro, seed int64) {
 						target = vec.Lerp(wl-0.68, wl, u*u*(1.5-0.5*u))
 					} else {
 						v := (d - effR) / 10.0
-						target = vec.Lerp(wl, cur, v*(0.30+v*(2.40-1.70*v)))
+						target = vec.Lerp(wl, cur, gmBankProfile(v))
 					}
 					if target < cur {
 						gt.Heights[row+x] = float32(target)
@@ -526,7 +535,7 @@ func (gt *gmTerrain) carveDetachedOxbows(gh *geomorphHydro) {
 					target = vec.Lerp(wl-ox.Depth, wl, u*u*(1.5-0.5*u))
 				} else {
 					v := (d - effTube) / 9.0
-					target = vec.Lerp(wl, cur, v*(0.30+v*(2.40-1.70*v)))
+					target = vec.Lerp(wl, cur, gmBankProfile(v))
 				}
 				if target < cur {
 					gt.Heights[row+x] = float32(target)
@@ -662,9 +671,9 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 	rockStrength := math.Pow(vec.Clamp(p.RockAmount, 0, 1), 2.35)
 	if p.RockAmount > 0.50 {
 		tHi := (p.RockAmount - 0.50) / 0.50
-		rockStrength = vec.Lerp(0.14, 1.00, math.Pow(tHi, 1.35))
+		rockStrength = vec.Lerp(0.11, 1.00, math.Pow(tHi, 1.35))
 	} else {
-		rockStrength = 0.14 * (p.RockAmount / 0.50)
+		rockStrength = 0.11 * (p.RockAmount / 0.50)
 	}
 
 	climFreq := 1.0 / vec.Lerp(155.0, 340.0, p.FeatureScale)
@@ -688,8 +697,8 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 			}
 
 			slope := cellMaxSlope(gt.Heights, W, H, cx*2, cy*2)
+			macroSlope := float64(gt.MacroSlope2u[idx])
 			wd := float64(gt.WaterDist[idx])
-			dwd := float64(gt.DeepWaterDist[idx])
 			sed := vec.Clamp(bilinearSample4u(gh.Sediment, gh.CW, gh.CH, fx4, fy4), 0, 1.2)
 			gt.Sediment2u[idx] = float32(sed)
 			flowA := math.Max(16.0, bilinearSample4u(gh.FlowArea, gh.CW, gh.CH, fx4, fy4))
@@ -708,20 +717,23 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 			m := vec.Clamp(0.46*nClim+0.14*nDet+0.20*twiNorm*flat+0.16*waterProx*flat+(p.Humidity-0.50)*0.98, 0, 1)
 			gt.Moisture[idx] = float32(m)
 
-			// 1. Sheer exposed mountain bedrock & alpine crests
-			if slope > maxSlope*1.02 || (hv > gt.BaseH+16.5 && slope > gentle*1.40) || hv > gt.BaseH+26.0 {
+			// 1. Sheer exposed mountain bedrock & alpine crests (uses pre-carve macroSlope for mountains,
+			//    and extreme post-carve cliffs for deep canyon walls)
+			if macroSlope > maxSlope*1.02 || slope > maxSlope*1.12 || (hv > gt.BaseH+16.5 && macroSlope > gentle*1.40) || hv > gt.BaseH+26.0 {
 				gt.Surfaces[idx] = SurfRock
 				continue
 			}
 
-			// 2. Cliff-base talus aprons, dry Order-0 highland gullies & RockAmount outcrops -> SurfScree / SurfRock
+			// 2. Upland cliff-base talus aprons (driven by pre-carve macroSlope so incised lowland stream
+			//    bevels never trigger mid-bank scree stripes above grassy waterlines!), dry Order-0 highland
+			//    gullies, and RockAmount outcrops -> SurfScree / SurfRock
 			nRock := 0.5 + 0.5*FBM2D(wx*rockFreq+11.3, wy*rockFreq-43.7, seedRock, 3)
-			talus := slope > maxSlope*0.74 && slope <= maxSlope*1.02
+			talus := macroSlope > maxSlope*0.74 && macroSlope <= maxSlope*1.02
 			if talus && (p.RockAmount >= 0.14 || hv > gt.BaseH+7.0) {
 				gt.Surfaces[idx] = SurfScree
 				continue
 			}
-			if gully > 0.38 && slope > 0.16 && p.RockAmount >= 0.18 {
+			if gully > 0.38 && macroSlope > 0.16 && p.RockAmount >= 0.18 {
 				gt.Surfaces[idx] = SurfScree
 				continue
 			}
@@ -795,26 +807,59 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 				}
 			}
 
-			// 5. Temperate River & Estuary Beach Diversity (grassy banks, sandy inner point-bars, swampy backwaters, stony cut-banks)
+			// 5. Coherent Fluvial Banks (Rivers, Estuary & Brooks):
+			//    Bank profile (gmBankProfile) and bank material are coupled so:
+			//    - Cliffy/incised banks wear SurfRock/SurfScree continuously from waterline to bank rim
+			//    - Humid low-slope reaches form continuous marsh/swamp floodplains right to the water
+			//    - Inner meander point-bars & sandy reaches form wide SurfSand beaches with a grass buffer behind
+			//    - Gentle non-swampy river/brook banks wear a natural pebble (SurfScree) or sand (SurfSand)
+			//      waterline strand so bare green meadow grass never abuts raw channel water abruptly.
 			pb := float64(gt.PointBar[idx])
-			if lkKind == 0 && dwd < 18.0 {
+			if lkKind == 0 && wd < 18.0 {
 				reachN := FBM2D(wx*reachFreq+71.3, wy*reachFreq-49.1, seedDetail+409, 2)
-				// Sunny sandy river beaches & inner meander point-bars on low-to-mid Humidity
-				if p.Humidity <= 0.66 && (pb > 0.26 || (reachN < -0.14 && nClim < 0.56)) {
-					if wd < 7.5+3.0*shoreNoise+2.5*pb && dwd < 14.0 && slope < gentle*1.35 {
+				// 5A. Cliffy / incised rocky bank or stony reach -> continuous rock/scree right into the waterline
+				isCliffyBank := slope > gentle*1.45 && wd < 9.5+2.0*shoreNoise
+				isRockyReach := p.Humidity >= 0.14 && p.Humidity <= 0.86 && (reachN > 0.40 || macroSlope > gentle*1.05) && p.RockAmount >= 0.22 && wd < 6.0+2.2*shoreNoise
+				if isCliffyBank || isRockyReach {
+					if slope > maxSlope*0.88 {
+						gt.Surfaces[idx] = SurfRock
+					} else {
+						gt.Surfaces[idx] = SurfScree
+					}
+					continue
+				}
+				// 5B. Swampy / marshy lowland floodplain reach (strictly zero sand!)
+				if p.Humidity >= 0.26 && m > 0.59 && flat > 0.46 && pb < 0.30 && reachN >= -0.08 && slope < gentle*0.92 {
+					if wd < 13.0+3.5*shoreNoise {
+						if m > 0.68 || wd < 4.5 {
+							gt.Surfaces[idx] = SurfSwamp
+						} else {
+							gt.Surfaces[idx] = SurfMarsh
+						}
+						continue
+					}
+				}
+				// 5C. Sunny sandy river beaches & inner meander point-bars on low-to-mid Humidity
+				if p.Humidity <= 0.66 && (pb > 0.24 || (reachN < -0.14 && nClim < 0.56)) && slope < gentle*1.30 {
+					if wd < 7.5+3.0*shoreNoise+2.5*pb {
 						gt.Surfaces[idx] = SurfSand
 						continue
 					}
-					if wd < 20.0 {
+					if wd < 18.0 {
 						// Grass buffer behind sandy beach so sand & marsh never touch
 						gt.Surfaces[idx] = SurfGround
 						continue
 					}
-				} else if p.Humidity >= 0.16 && p.Humidity <= 0.84 && (reachN > 0.42 || (slope > 0.24 && p.RockAmount >= 0.25)) {
-					if wd < 6.8+2.6*shoreNoise && dwd < 14.0 {
+				}
+				// 5D. Natural waterline strand along gentle river & brook banks (pebble scree or wet sand rim)
+				strandW := 2.8 + 1.1*shoreNoise
+				if wd < strandW {
+					if p.Humidity <= 0.65 && m < 0.58 && (sed > 0.18 || reachN < 0.18) {
+						gt.Surfaces[idx] = SurfSand
+					} else {
 						gt.Surfaces[idx] = SurfScree
-						continue
 					}
+					continue
 				}
 			}
 
@@ -833,12 +878,68 @@ func (gt *gmTerrain) classifyPhysicalSurfaces(gh *geomorphHydro, p GenerateParam
 		}
 	}
 
-	// 7. Strict dry/wet separation (>= 6u grass/scree buffer between SurfSand and SurfMarsh/SurfSwamp)
-	enforceGeomorphDryWetSeparation(gt.Surfaces, sw, sh, p.Humidity)
+	// 7. Downslope talus gravity invariant: rocky/scree bank cells always propagate scree downslope
+	//    to the waterline so grass never sits underneath rock on a river/brook/lake bank.
+	enforceGeomorphDownslopeTalus(gt.Surfaces, cellH, gt.WaterDist, sw, sh)
+
+	// 8. Strict dry/wet separation (>= 6u buffer between SurfSand and SurfMarsh/SurfSwamp)
+	enforceGeomorphDryWetSeparation(gt.Surfaces, gt.WaterDist, sw, sh, p.Humidity)
 }
 
-func enforceGeomorphDryWetSeparation(surfaces []uint8, sw, sh int, humidity float64) {
-	// Any SurfSand within 3 cells (6u) of SurfMarsh/SurfSwamp (or vice versa) converts to SurfGround buffer.
+// gmBankProfile maps normalized bank distance v in [0, 1] (0 = waterline, 1 = bank rim)
+// to a concave-slope bank rise whose steepest grade sits directly at the waterline (no flat
+// grass shelf at the bottom of incised banks) and blends C1-smoothly into the terrace at v = 1.
+func gmBankProfile(v float64) float64 {
+	v = vec.Clamp(v, 0, 1)
+	return 1.0 - math.Pow(1.0-v, 1.65)
+}
+
+// enforceGeomorphDownslopeTalus propagates SurfScree downslope from any bank rock/scree cell
+// toward lower water-adjacent grass cells (wd <= 10u), mathematically preventing "grass-rock-grass"
+// bank inversions on rivers, brooks, lakes, and canyons.
+func enforceGeomorphDownslopeTalus(surfaces []uint8, cellH []float64, waterDist []float32, sw, sh int) {
+	isRocky := func(s uint8) bool { return s == SurfScree || s == SurfRock }
+	next := make([]uint8, len(surfaces))
+	for pass := 0; pass < 8; pass++ {
+		copy(next, surfaces)
+		changed := false
+		for cy := 1; cy < sh-1; cy++ {
+			for cx := 1; cx < sw-1; cx++ {
+				idx := cy*sw + cx
+				if surfaces[idx] != SurfGround || waterDist[idx] > 10.0 {
+					continue
+				}
+				h0 := cellH[idx]
+				wd0 := waterDist[idx]
+				foundUpslopeRock := false
+				for dy := -1; dy <= 1 && !foundUpslopeRock; dy++ {
+					for dx := -1; dx <= 1; dx++ {
+						if dx == 0 && dy == 0 {
+							continue
+						}
+						nIdx := (cy+dy)*sw + (cx + dx)
+						if isRocky(surfaces[nIdx]) && cellH[nIdx] > h0+0.08 && waterDist[nIdx] > wd0+0.15 {
+							foundUpslopeRock = true
+							break
+						}
+					}
+				}
+				if foundUpslopeRock {
+					next[idx] = SurfScree
+					changed = true
+				}
+			}
+		}
+		copy(surfaces, next)
+		if !changed {
+			break
+		}
+	}
+}
+
+func enforceGeomorphDryWetSeparation(surfaces []uint8, waterDist []float32, sw, sh int, humidity float64) {
+	// Any SurfSand within 3 cells (6u) of SurfMarsh/SurfSwamp converts to SurfScree right at the
+	// waterline (wet pebble shingle is naturally compatible with marsh) or SurfGround further inland.
 	isWet := func(s uint8) bool { return s == SurfMarsh || s == SurfSwamp }
 	nearWet := make([]bool, sw*sh)
 	for cy := 0; cy < sh; cy++ {
@@ -863,8 +964,9 @@ func enforceGeomorphDryWetSeparation(surfaces []uint8, sw, sh int, humidity floa
 	}
 	for i, s := range surfaces {
 		if s == SurfSand && nearWet[i] {
-			if humidity < 0.48 {
-				// In dry maps, convert encroaching marsh edge to grass instead; here simple buffer keeps both separated!
+			if waterDist[i] <= 4.5 {
+				surfaces[i] = SurfScree
+			} else if humidity < 0.48 {
 				surfaces[i] = SurfGround
 			} else {
 				surfaces[i] = SurfGround
@@ -912,6 +1014,26 @@ func syncGeomorphWaterSurfaces(heights []float32, surfaces []uint8, W, H int, wa
 			}
 		}
 	}
+
+	// Re-verify downslope talus monotonicity on the final heightmap/waterline after roads,
+	// bridges, and settlements finish grading so zero grass-below-rock bank inversions remain.
+	waterMask := make([]bool, sw*sh)
+	cellH := make([]float64, sw*sh)
+	for cy := 0; cy < sh; cy++ {
+		wy0, wy1 := cy*2, minInt(H-1, cy*2+1)
+		for cx := 0; cx < sw; cx++ {
+			wx0, wx1 := cx*2, minInt(W-1, cx*2+1)
+			idx := cy*sw + cx
+			cellH[idx] = 0.25 * (float64(heights[wy0*W+wx0]) + float64(heights[wy0*W+wx1]) +
+				float64(heights[wy1*W+wx0]) + float64(heights[wy1*W+wx1]))
+			if surfaces[idx] == SurfWater {
+				waterMask[idx] = true
+			}
+		}
+	}
+	waterDist := make([]float32, sw*sh)
+	computeWaterDistanceField(waterMask, waterDist, sw, sh)
+	enforceGeomorphDownslopeTalus(surfaces, cellH, waterDist, sw, sh)
 }
 
 // --- Interpolation & terrain smoothing helpers local to geomorph_terrain ---

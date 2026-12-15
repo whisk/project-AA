@@ -11,6 +11,34 @@ type modifierState struct {
 	cmd   bool
 }
 
+type modalKeyCode int
+
+const (
+	modalKeyNone modalKeyCode = iota
+	modalKeyLeft
+	modalKeyRight
+	modalKeyUp
+	modalKeyDown
+	modalKeyHome
+	modalKeyEnd
+	modalKeyBackspace
+	modalKeyDelete
+	modalKeyPaste
+	modalKeyClearLine
+	modalKeyLineStart
+	modalKeyLineEnd
+	modalKeyKillEnd
+	modalKeyDelWord
+)
+
+type modalKeyEvent struct {
+	code  modalKeyCode
+	shift bool
+	alt   bool
+	ctrl  bool
+	cmd   bool
+}
+
 type trackpadTapEvents struct {
 	leftDownCount  int
 	leftUpCount    int
@@ -31,6 +59,9 @@ type trackpadTapEvents struct {
 func installTrackpadMonitor()                {}
 func removeTrackpadMonitor()                 {}
 func drainTrackpadEvents() trackpadTapEvents { return trackpadTapEvents{} }
+func hasNativeModalKeys() bool             { return false }
+func setNativeModalActive(active bool)     {}
+func drainModalKeyEvents() []modalKeyEvent { return nil }
 
 func currentModifiers() modifierState {
 	if !rl.IsWindowFocused() {

@@ -28,14 +28,52 @@ typedef struct {
     int cmd;
 } ModifierFlags;
 
+typedef struct {
+    int code;
+    int shift;
+    int alt;
+    int ctrl;
+    int cmd;
+} ModalKeyEvent;
+
 void rtsInstallTrackpadMonitor(void);
 void rtsRemoveTrackpadMonitor(void);
+void rtsSetModalActive(int active);
 TrackpadTapEvents rtsDrainTrackpadEvents(void);
 ModifierFlags rtsCurrentModifiers(void);
+int rtsDrainModalKeys(ModalKeyEvent *out, int maxCount);
 */
 import "C"
 
 import rl "github.com/gen2brain/raylib-go/raylib"
+
+type modalKeyCode int
+
+const (
+	modalKeyNone modalKeyCode = iota
+	modalKeyLeft
+	modalKeyRight
+	modalKeyUp
+	modalKeyDown
+	modalKeyHome
+	modalKeyEnd
+	modalKeyBackspace
+	modalKeyDelete
+	modalKeyPaste
+	modalKeyClearLine
+	modalKeyLineStart
+	modalKeyLineEnd
+	modalKeyKillEnd
+	modalKeyDelWord
+)
+
+type modalKeyEvent struct {
+	code  modalKeyCode
+	shift bool
+	alt   bool
+	ctrl  bool
+	cmd   bool
+}
 
 type trackpadTapEvents struct {
 	leftDownCount  int
@@ -100,4 +138,33 @@ func drainTrackpadEvents() trackpadTapEvents {
 		leftDownAlt:    ev.leftDownAlt != 0,
 		leftDownCtrl:   ev.leftDownCtrl != 0,
 	}
+}
+
+func hasNativeModalKeys() bool { return true }
+
+func setNativeModalActive(active bool) {
+	if active {
+		C.rtsSetModalActive(1)
+	} else {
+		C.rtsSetModalActive(0)
+	}
+}
+
+func drainModalKeyEvents() []modalKeyEvent {
+	var buf [64]C.ModalKeyEvent
+	n := int(C.rtsDrainModalKeys(&buf[0], 64))
+	if n <= 0 {
+		return nil
+	}
+	out := make([]modalKeyEvent, n)
+	for i := 0; i < n; i++ {
+		out[i] = modalKeyEvent{
+			code:  modalKeyCode(buf[i].code),
+			shift: buf[i].shift != 0,
+			alt:   buf[i].alt != 0,
+			ctrl:  buf[i].ctrl != 0,
+			cmd:   buf[i].cmd != 0,
+		}
+	}
+	return out
 }

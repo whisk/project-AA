@@ -72,23 +72,137 @@ type MapSummary struct {
 	Mapgen                any              `json:"mapgen,omitempty"`
 }
 
+// SnapshotRef is a lightweight cross-link stored in SessionMeta.Snapshots so any game log
+// indexes all F9 feedback snapshots captured during that session.
+type SnapshotRef struct {
+	ID       string  `json:"id"`
+	Tick     int64   `json:"tick"`
+	TimeSec  float64 `json:"timeSec"`
+	Comment  string  `json:"comment,omitempty"`
+	JSONFile string  `json:"jsonFile"`
+	PNGFile  string  `json:"pngFile,omitempty"`
+}
+
+// CameraSnapshot records exact camera coordinates (usable with ./rts -camera X,Y,OrthoHeight).
+type CameraSnapshot struct {
+	X           float64 `json:"x"`
+	Y           float64 `json:"y"`
+	OrthoHeight float64 `json:"orthoHeight"`
+	PitchDeg    float64 `json:"pitchDeg"`
+}
+
+// WindowSnapshot captures logical screen and HiDPI render framebuffer dimensions.
+type WindowSnapshot struct {
+	ScreenW int `json:"screenW"`
+	ScreenH int `json:"screenH"`
+	RenderW int `json:"renderW"`
+	RenderH int `json:"renderH"`
+}
+
+// CursorWorldInfo records terrain, bridge, and sector properties directly under the cursor.
+type CursorWorldInfo struct {
+	X               float64 `json:"x"`
+	Y               float64 `json:"y"`
+	Z               float64 `json:"z"`
+	RawZ            float64 `json:"rawZ"`
+	Surface         string  `json:"surface,omitempty"`
+	Slope           float64 `json:"slope"`
+	SectorID        int     `json:"sectorId"`
+	SectorName      string  `json:"sectorName,omitempty"`
+	OnBridge        bool    `json:"onBridge,omitempty"`
+	BridgeID        int     `json:"bridgeId,omitempty"`
+	BridgeSegmentID int     `json:"bridgeSegmentId,omitempty"`
+}
+
+// SnapshotUnitInfo is a compact diagnostic digest of a selected, hovered, or cursor-nearby entity.
+type SnapshotUnitInfo struct {
+	ID         uint32   `json:"id"`
+	TypeKey    string   `json:"typeKey"`
+	Kind       string   `json:"kind"`
+	Team       int      `json:"team"`
+	Pos        vec.Vec2 `json:"pos"`
+	Z          float64  `json:"z"`
+	Vel        vec.Vec2 `json:"vel,omitempty"`
+	Angle      float64  `json:"angle"`
+	HP         float64  `json:"hp"`
+	MaxHP      float64  `json:"maxHp"`
+	Behavior   string   `json:"behavior,omitempty"`
+	Order      string   `json:"order,omitempty"`
+	FireStance string   `json:"fireStance,omitempty"`
+	MoveStance string   `json:"moveStance,omitempty"`
+	TargetID   uint32   `json:"targetId,omitempty"`
+	Airborne   bool     `json:"airborne,omitempty"`
+	Wreck      bool     `json:"wreck,omitempty"`
+}
+
+// ClientSnapshotContext captures the complete visual, UI, cursor, and entity context at F9 capture time.
+type ClientSnapshotContext struct {
+	Camera           CameraSnapshot     `json:"camera"`
+	Window           WindowSnapshot     `json:"window"`
+	Paused           bool               `json:"paused"`
+	GameSpeed        float64            `json:"gameSpeed"`
+	Isolines         string             `json:"isolines,omitempty"`
+	PerfMode         int                `json:"perfMode,omitempty"`
+	ActiveAIOverlays []string           `json:"activeAiOverlays,omitempty"`
+	ArmedOrder       string             `json:"armedOrder,omitempty"`
+	ArmedDefence     string             `json:"armedDefence,omitempty"`
+	CursorScreen     vec.Vec2           `json:"cursorScreen"`
+	CursorWorld      *CursorWorldInfo   `json:"cursorWorld,omitempty"`
+	SelectedUnitIDs  []uint32           `json:"selectedUnitIds,omitempty"`
+	HoveredUnitID    uint32             `json:"hoveredUnitId,omitempty"`
+	HoveredFactoryID uint32             `json:"hoveredFactoryId,omitempty"`
+	FocusUnits       []SnapshotUnitInfo `json:"focusUnits,omitempty"`
+}
+
+// SnapshotClipWindow records the temporal recording bounds around a snapshot trigger.
+// Currently emitted in "instant" mode (StartTick == TriggerTick == EndTick); designed so a future
+// ±N-second rolling clip recorder can populate PastSec/FutureSec/StartTick/EndTick/KeyframeFile
+// without breaking existing snapshot readers or -replay.
+type SnapshotClipWindow struct {
+	Mode         string  `json:"mode"` // "instant" | "rolling_window"
+	PastSec      float64 `json:"pastSec,omitempty"`
+	FutureSec    float64 `json:"futureSec,omitempty"`
+	StartTick    int64   `json:"startTick"`
+	TriggerTick  int64   `json:"triggerTick"`
+	EndTick      int64   `json:"endTick"`
+	KeyframeFile string  `json:"keyframeFile,omitempty"`
+}
+
+// SnapshotDetails attaches human feedback, paired PNG path, live client state, and temporal window
+// metadata to an F9 debug snapshot dump.
+type SnapshotDetails struct {
+	ID               string                `json:"id"`
+	SessionID        string                `json:"sessionId"`
+	CapturedAt       string                `json:"capturedAt"`
+	Comment          string                `json:"comment,omitempty"`
+	ScreenshotFile   string                `json:"screenshotFile,omitempty"`
+	TriggerTick      int64                 `json:"triggerTick"`
+	TriggerTimeSec   float64               `json:"triggerTimeSec"`
+	TriggerStateHash string                `json:"triggerStateHash,omitempty"`
+	Client           ClientSnapshotContext `json:"client"`
+	ClipWindow       SnapshotClipWindow    `json:"clipWindow"`
+}
+
 // SessionMeta captures match identity and termination status.
 type SessionMeta struct {
-	StartedAt   string      `json:"startedAt"`
-	UpdatedAt   string      `json:"updatedAt"`
-	MapName     string      `json:"mapName"`
-	MapWidth    int         `json:"mapWidth"`
-	MapHeight   int         `json:"mapHeight"`
-	Map         *MapSummary `json:"map,omitempty"`
-	Seed        int64       `json:"seed"`
-	Mode        string   `json:"mode"`
-	PhysBackend string   `json:"physBackend"`
-	AIProfiles  []string `json:"aiProfiles,omitempty"`
-	Winner      int      `json:"winner"`
-	FinalTick   int64    `json:"finalTick"`
-	FinalHash   string   `json:"finalHash,omitempty"`
-	ExitReason  string   `json:"exitReason,omitempty"`
-	PanicStack  string   `json:"panicStack,omitempty"`
+	SessionID   string        `json:"sessionId,omitempty"`
+	SessionFile string        `json:"sessionFile,omitempty"`
+	StartedAt   string        `json:"startedAt"`
+	UpdatedAt   string        `json:"updatedAt"`
+	MapName     string        `json:"mapName"`
+	MapWidth    int           `json:"mapWidth"`
+	MapHeight   int           `json:"mapHeight"`
+	Map         *MapSummary   `json:"map,omitempty"`
+	Seed        int64         `json:"seed"`
+	Mode        string        `json:"mode"`
+	PhysBackend string        `json:"physBackend"`
+	AIProfiles  []string      `json:"aiProfiles,omitempty"`
+	Winner      int           `json:"winner"`
+	FinalTick   int64         `json:"finalTick"`
+	FinalHash   string        `json:"finalHash,omitempty"`
+	ExitReason  string        `json:"exitReason,omitempty"`
+	PanicStack  string        `json:"panicStack,omitempty"`
+	Snapshots   []SnapshotRef `json:"snapshots,omitempty"`
 }
 
 // FrameProfile holds per-frame client timing and GC telemetry.
@@ -181,10 +295,11 @@ type LiveSummary struct {
 	LastDumpPath    string  `json:"lastDumpPath,omitempty"`
 }
 
-// SessionDump is the atomic JSON payload saved to .rts-logs/latest.json and F9 snapshots.
+// SessionDump is the atomic JSON payload saved to .rts-logs/session-*.json, latest.json, and F9 snapshots.
 // Anomalies and Spikes are placed near the top for rapid inspection.
 type SessionDump struct {
 	Meta      SessionMeta       `json:"meta"`
+	Snapshot  *SnapshotDetails  `json:"snapshot,omitempty"`
 	Summary   LiveSummary       `json:"summary"`
 	Anomalies []AnomalyRecord   `json:"anomalies"`
 	Spikes    []SpikeRecord     `json:"spikes"`
@@ -204,8 +319,10 @@ type Session struct {
 	mu      sync.Mutex
 	flushMu sync.Mutex
 
-	cfg  SessionConfig
-	meta SessionMeta
+	cfg         SessionConfig
+	meta        SessionMeta
+	sessionFile string // persistent per-session log basename (e.g. session-20261214-221015-01.json)
+	snapSeq     int    // monotonic fallback sequence for collision-free snapshot naming
 
 	simRing   [ringCapacity]simRingEntry
 	simHead   int
@@ -254,9 +371,13 @@ func NewSession(cfg SessionConfig) *Session {
 		cfg.FlushInterval = 15 * time.Second
 	}
 	now := time.Now()
+	sessID, sessFile := allocateUniqueFile(cfg.Dir, "session", now, ".json")
 	s := &Session{
-		cfg: cfg,
+		cfg:         cfg,
+		sessionFile: sessFile,
 		meta: SessionMeta{
+			SessionID:   sessID,
+			SessionFile: sessFile,
 			StartedAt:   now.UTC().Format(time.RFC3339),
 			UpdatedAt:   now.UTC().Format(time.RFC3339),
 			MapName:     cfg.MapName,
@@ -274,6 +395,38 @@ func NewSession(cfg SessionConfig) *Session {
 		lastFlush:    now,
 	}
 	return s
+}
+
+// SessionPath returns the permanent per-game log file path (e.g. .rts-logs/session-YYYYMMDD-HHMMSS-01.json).
+func (s *Session) SessionPath() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	sf := s.sessionFile
+	s.mu.Unlock()
+	if sf == "" {
+		return s.LatestPath()
+	}
+	return filepath.Join(s.cfg.Dir, sf)
+}
+
+// Dir returns the directory where session logs and snapshots are written.
+func (s *Session) Dir() string {
+	if s == nil {
+		return ".rts-logs"
+	}
+	return s.cfg.Dir
+}
+
+// SessionID returns the unique identifier for the current match/session log.
+func (s *Session) SessionID() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.meta.SessionID
 }
 
 // LatestPath returns the full path of the rolling latest-run log file.
@@ -295,6 +448,10 @@ func (s *Session) ResetForNewMatch(seed int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
+	sessID, sessFile := allocateUniqueFile(s.cfg.Dir, "session", now, ".json")
+	s.sessionFile = sessFile
+	s.meta.SessionID = sessID
+	s.meta.SessionFile = sessFile
 	s.meta.StartedAt = now.UTC().Format(time.RFC3339)
 	s.meta.UpdatedAt = s.meta.StartedAt
 	if seed != 0 {
@@ -305,6 +462,7 @@ func (s *Session) ResetForNewMatch(seed int64) {
 	s.meta.FinalHash = ""
 	s.meta.ExitReason = ""
 	s.meta.PanicStack = ""
+	s.meta.Snapshots = nil
 	s.simHead = 0
 	s.simCount = 0
 	s.simMaxMS = 0
@@ -692,11 +850,14 @@ func (s *Session) snapshotDumpLocked(reason, panicStack string) SessionDump {
 		Stats:     append([]MatchStatsPoint(nil), s.stats...),
 		Commands:  append([]sim.Command(nil), s.commands...),
 	}
+	if len(s.meta.Snapshots) > 0 {
+		dump.Meta.Snapshots = append([]SnapshotRef(nil), s.meta.Snapshots...)
+	}
 	return dump
 }
 
-// FlushAsync snapshots state under a brief lock and writes latest.json atomically on a
-// background goroutine so the main render/sim loop never stalls on disk I/O.
+// FlushAsync snapshots state under a brief lock and writes both the permanent per-session log
+// (session-*.json) and latest.json atomically on a background goroutine so the main loop never stalls.
 func (s *Session) FlushAsync() {
 	if s == nil || !s.cfg.Enabled {
 		return
@@ -709,26 +870,31 @@ func (s *Session) FlushAsync() {
 	s.asyncPending = true
 	s.lastFlush = time.Now()
 	dump := s.snapshotDumpLocked("periodic", "")
-	dst := s.LatestPath()
+	sessDst := filepath.Join(s.cfg.Dir, s.sessionFile)
+	latestDst := s.LatestPath()
 	s.mu.Unlock()
 
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.flushMu.Lock()
-		err := writeDumpAtomic(dst, &dump)
+		err := writeDumpAtomic(sessDst, &dump)
+		if err == nil && latestDst != "" && latestDst != sessDst {
+			_ = writeDumpAtomic(latestDst, &dump)
+		}
 		s.flushMu.Unlock()
 
 		s.mu.Lock()
 		s.asyncPending = false
 		if err == nil {
-			s.lastDumpPath = dst
+			s.lastDumpPath = sessDst
 		}
 		s.mu.Unlock()
 	}()
 }
 
-// FlushSync waits for any pending async flush and atomically writes latest.json synchronously.
+// FlushSync waits for any pending async flush and atomically writes both the permanent per-session
+// log (session-*.json) and latest.json synchronously.
 // Safe to call from defer, OS signal handlers, and panic recovery.
 func (s *Session) FlushSync(reason, panicStack string) (string, error) {
 	if s == nil || !s.cfg.Enabled {
@@ -748,40 +914,108 @@ func (s *Session) FlushSync(reason, panicStack string) (string, error) {
 		})
 	}
 	dump := s.snapshotDumpLocked(reason, panicStack)
-	dst := s.LatestPath()
+	sessDst := filepath.Join(s.cfg.Dir, s.sessionFile)
+	latestDst := s.LatestPath()
 	s.lastFlush = time.Now()
 	s.mu.Unlock()
 
 	s.flushMu.Lock()
-	err := writeDumpAtomic(dst, &dump)
+	err := writeDumpAtomic(sessDst, &dump)
+	if err == nil && latestDst != "" && latestDst != sessDst {
+		_ = writeDumpAtomic(latestDst, &dump)
+	}
 	s.flushMu.Unlock()
 	if err == nil {
 		s.mu.Lock()
-		s.lastDumpPath = dst
+		s.lastDumpPath = sessDst
 		s.mu.Unlock()
 	}
-	return dst, err
+	return sessDst, err
 }
 
-// SaveNamedSnapshot writes a frozen timestamped snapshot (.rts-logs/snapshot-YYYYMMDD-HHMMSS.json)
-// AND updates latest.json (used by F9 manual bug dumps).
-func (s *Session) SaveNamedSnapshot(reason string) (string, error) {
+// AllocateSnapshotPaths returns a collision-free snapshot ID plus paired JSON and PNG file paths
+// inside the session's log directory (e.g. snapshot-20261214-221042-01.{json,png}).
+func (s *Session) AllocateSnapshotPaths(at time.Time) (id, jsonPath, pngPath string) {
+	if s == nil {
+		return "", "", ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if at.IsZero() {
+		at = time.Now()
+	}
+	s.snapSeq++
+	id, jsonFile := allocateUniqueFile(s.cfg.Dir, "snapshot", at, ".json")
+	jsonPath = filepath.Join(s.cfg.Dir, jsonFile)
+	pngPath = filepath.Join(s.cfg.Dir, id+".png")
+	return id, jsonPath, pngPath
+}
+
+// SaveSnapshot writes a frozen F9 snapshot JSON (with optional user comment, paired PNG filename,
+// client/cursor/unit context, and forward-compatible ClipWindow metadata), appends a SnapshotRef
+// to the active session log, and updates both session-*.json and latest.json.
+func (s *Session) SaveSnapshot(reason string, details SnapshotDetails, explicitJSONPath string) (string, error) {
 	if s == nil {
 		return "", fmt.Errorf("telemetry session is nil")
 	}
 	s.wg.Wait()
+	now := time.Now()
+
 	s.mu.Lock()
+	snapPath := explicitJSONPath
+	if snapPath == "" {
+		s.snapSeq++
+		id, jsonFile := allocateUniqueFile(s.cfg.Dir, "snapshot", now, ".json")
+		if details.ID == "" {
+			details.ID = id
+		}
+		snapPath = filepath.Join(s.cfg.Dir, jsonFile)
+	} else if details.ID == "" {
+		base := filepath.Base(snapPath)
+		details.ID = base[:len(base)-len(filepath.Ext(base))]
+	}
+	if details.SessionID == "" {
+		details.SessionID = s.meta.SessionID
+	}
+	if details.CapturedAt == "" {
+		details.CapturedAt = now.UTC().Format(time.RFC3339)
+	}
+	if details.ClipWindow.Mode == "" {
+		details.ClipWindow = SnapshotClipWindow{
+			Mode:        "instant",
+			StartTick:   details.TriggerTick,
+			TriggerTick: details.TriggerTick,
+			EndTick:     details.TriggerTick,
+		}
+	}
+	// Record cross-link in parent session metadata before snapshotting.
+	ref := SnapshotRef{
+		ID:       details.ID,
+		Tick:     details.TriggerTick,
+		TimeSec:  details.TriggerTimeSec,
+		Comment:  details.Comment,
+		JSONFile: filepath.Base(snapPath),
+		PNGFile:  details.ScreenshotFile,
+	}
+	s.meta.Snapshots = append(s.meta.Snapshots, ref)
+
 	dump := s.snapshotDumpLocked(reason, "")
-	ts := time.Now().Format("20060102-150405")
-	snapPath := filepath.Join(s.cfg.Dir, fmt.Sprintf("snapshot-%s.json", ts))
-	latestPath := s.LatestPath()
-	s.lastFlush = time.Now()
+	detCopy := details
+	dump.Snapshot = &detCopy
+
+	sessDump := s.snapshotDumpLocked("snapshot_taken", "")
+	sessDst := filepath.Join(s.cfg.Dir, s.sessionFile)
+	latestDst := s.LatestPath()
+	s.lastFlush = now
 	s.mu.Unlock()
 
 	s.flushMu.Lock()
 	err := writeDumpAtomic(snapPath, &dump)
-	if err == nil {
-		_ = writeDumpAtomic(latestPath, &dump)
+	if err == nil && s.cfg.Enabled {
+		_ = writeDumpAtomic(sessDst, &sessDump)
+		if latestDst != "" && latestDst != sessDst {
+			_ = writeDumpAtomic(latestDst, &sessDump)
+		}
 	}
 	s.flushMu.Unlock()
 	if err == nil {
@@ -790,6 +1024,60 @@ func (s *Session) SaveNamedSnapshot(reason string) (string, error) {
 		s.mu.Unlock()
 	}
 	return snapPath, err
+}
+
+// SaveNamedSnapshot writes a frozen timestamped snapshot (.rts-logs/snapshot-YYYYMMDD-HHMMSS-NN.json)
+// and updates the active session log and latest.json.
+func (s *Session) SaveNamedSnapshot(reason string) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("telemetry session is nil")
+	}
+	s.mu.Lock()
+	tick := s.meta.FinalTick
+	tickRate := maxInt(1, s.lastTickRate)
+	hash := s.meta.FinalHash
+	s.mu.Unlock()
+
+	return s.SaveSnapshot(reason, SnapshotDetails{
+		TriggerTick:      tick,
+		TriggerTimeSec:   round2(float64(tick) / float64(tickRate)),
+		TriggerStateHash: hash,
+		ClipWindow: SnapshotClipWindow{
+			Mode:        "instant",
+			StartTick:   tick,
+			TriggerTick: tick,
+			EndTick:     tick,
+		},
+	}, "")
+}
+
+var (
+	allocMu       sync.Mutex
+	reservedPaths = make(map[string]struct{})
+)
+
+// allocateUniqueFile reserves a collision-free `<prefix>-YYYYMMDD-HHMMSS-NN<ext>` filename in dir,
+// safe against both existing files on disk and rapid same-second calls before first flush.
+func allocateUniqueFile(dir, prefix string, at time.Time, ext string) (id, filename string) {
+	allocMu.Lock()
+	defer allocMu.Unlock()
+	ts := at.Format("20060102-150405")
+	for seq := 1; seq <= 999; seq++ {
+		candID := fmt.Sprintf("%s-%s-%02d", prefix, ts, seq)
+		candFile := candID + ext
+		full := filepath.Clean(filepath.Join(dir, candFile))
+		if _, used := reservedPaths[full]; used {
+			continue
+		}
+		if _, err := os.Stat(full); os.IsNotExist(err) {
+			reservedPaths[full] = struct{}{}
+			return candID, candFile
+		}
+	}
+	candID := fmt.Sprintf("%s-%s-%d", prefix, ts, at.UnixNano()%1_000_000)
+	candFile := candID + ext
+	reservedPaths[filepath.Clean(filepath.Join(dir, candFile))] = struct{}{}
+	return candID, candFile
 }
 
 // LoadDump reads a previously saved SessionDump (.rts-logs/latest.json or snapshot-*.json)

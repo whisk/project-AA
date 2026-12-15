@@ -68,7 +68,7 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool) {
 		{"Space / ;", "Active Pause / Single-step while paused (Sandbox: .)"},
 		{"[ / ]", "Decrease / increase sim speed (0.5x .. 3.0x)"},
 		{"F1-F4, F7", "Toggle AI debug overlays (Threat/Tasks/Posture/Plans/Belief)"},
-		{"F5 / F6 / F9", "Cycle telemetry / Mouse vs Trackpad / Save debug log"},
+		{"F5 / F6 / F9", "Cycle telemetry / Mouse vs Trackpad / Snapshot (PNG + note)"},
 	})
 
 	if sandbox {

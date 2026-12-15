@@ -182,6 +182,62 @@ func addSlopedDeckBox(mb *MeshBuilder, center vec.Vec2, z0Bot, z0Top, z1Bot, z1T
 	mb.AddQuad(b3, t3, t0, b0, colSide)
 }
 
+// addSlopedHighwayDeckWithCoplanarDash emits a closed sloped bridge deck box whose top face is
+// partitioned into exact coplanar quads (asphalt lanes + flush center lane dash). Because every
+// vertex lies on the exact linear deck plane z(u) = lerp(z0Top, z1Top, u), the lane dashes can
+// never float above sloped spans, never Z-fight, and never cast spurious 3D shadows.
+func addSlopedHighwayDeckWithCoplanarDash(
+	mb *MeshBuilder,
+	center vec.Vec2,
+	z0Bot, z0Top, z1Bot, z1Top float64,
+	dir, perp vec.Vec2,
+	halfL, halfW, dashHalfW float64,
+	colAsphalt, colLine, colSide rl.Color,
+) {
+	topPt := func(u, lat float64) vec.Vec3 {
+		s := (u*2.0 - 1.0) * halfL
+		p := center.Add(dir.Scale(s)).Add(perp.Scale(lat))
+		z := z0Top + (z1Top-z0Top)*u
+		return vec.V3(p.X, z, p.Y)
+	}
+	addTopStrip := func(u0, u1, w0, w1 float64, col rl.Color) {
+		q0 := topPt(u0, w0)
+		q1 := topPt(u1, w0)
+		q2 := topPt(u1, w1)
+		q3 := topPt(u0, w1)
+		mb.AddQuad(q0, q3, q2, q1, col)
+	}
+
+	// Coplanar top face partitioned into left lane, center dashed strip, and right lane:
+	addTopStrip(0.0, 1.0, -halfW, -dashHalfW, colAsphalt)
+	addTopStrip(0.0, 0.25, -dashHalfW, dashHalfW, colAsphalt)
+	addTopStrip(0.25, 0.75, -dashHalfW, dashHalfW, colLine)
+	addTopStrip(0.75, 1.0, -dashHalfW, dashHalfW, colAsphalt)
+	addTopStrip(0.0, 1.0, dashHalfW, halfW, colAsphalt)
+
+	// Bottom and 4 outer girder side faces
+	p0 := center.Add(dir.Scale(-halfL)).Add(perp.Scale(-halfW))
+	p1 := center.Add(dir.Scale(+halfL)).Add(perp.Scale(-halfW))
+	p2 := center.Add(dir.Scale(+halfL)).Add(perp.Scale(+halfW))
+	p3 := center.Add(dir.Scale(-halfL)).Add(perp.Scale(+halfW))
+
+	b0 := vec.V3(p0.X, z0Bot, p0.Y)
+	b1 := vec.V3(p1.X, z1Bot, p1.Y)
+	b2 := vec.V3(p2.X, z1Bot, p2.Y)
+	b3 := vec.V3(p3.X, z0Bot, p3.Y)
+
+	t0 := vec.V3(p0.X, z0Top, p0.Y)
+	t1 := vec.V3(p1.X, z1Top, p1.Y)
+	t2 := vec.V3(p2.X, z1Top, p2.Y)
+	t3 := vec.V3(p3.X, z0Top, p3.Y)
+
+	mb.AddQuad(b0, b1, b2, b3, colSide)
+	mb.AddQuad(b0, t0, t1, b1, colSide)
+	mb.AddQuad(b1, t1, t2, b2, colSide)
+	mb.AddQuad(b2, t2, t3, b3, colSide)
+	mb.AddQuad(b3, t3, t0, b0, colSide)
+}
+
 func buildBridgeMesh(ter *terrain.Terrain, b *terrain.BridgeState) (cachedBridgeMesh, bool) {
 	if b == nil || len(b.Segments) == 0 {
 		return cachedBridgeMesh{}, false
@@ -226,15 +282,16 @@ func buildBridgeMesh(ter *terrain.Terrain, b *terrain.BridgeState) (cachedBridge
 	perp1 := vec.V2(-last.Sin, last.Cos)
 
 	addAbutment := func(anchor vec.Vec2, outDir, perp vec.Vec2, deckZ, halfW float64) {
-		bedZ := ter.RawHeightAt(anchor.X, anchor.Y) - 1.2
-		abutCenter := anchor.Add(outDir.Scale(1.4))
-		addWorldBox(&mb, abutCenter, bedZ, deckZ-0.06, outDir, perp, 2.2, halfW+1.15, colConcreteDark)
-		// Flared concrete wingwalls anchoring abutment cleanly into bank earth
+		bedZ := ter.RawHeightAt(anchor.X, anchor.Y) - 1.5
+		abutCenter := anchor.Add(outDir.Scale(1.1))
+		// Foundation block tucked strictly below deck top (deckZ - 0.14) so it never Z-fights the approach asphalt
+		addWorldBox(&mb, abutCenter, bedZ, deckZ-0.14, outDir, perp, 1.4, halfW+0.95, colConcreteDark)
+		// Tapered parapet end-caps sloping cleanly down into the bank shoulder (flush with deck parapets)
 		for _, sgn := range [2]float64{-1, 1} {
-			wPos := abutCenter.Add(outDir.Scale(1.2)).Add(perp.Scale(sgn * (halfW + 0.95)))
-			addWorldBox(&mb, wPos, bedZ, deckZ+0.78, outDir, perp, 2.6, 0.55, colConcrete)
+			wPos := anchor.Add(outDir.Scale(1.3)).Add(perp.Scale(sgn * (halfW + 0.45)))
+			addSlopedDeckBox(&mb, wPos, bedZ, deckZ+0.88, bedZ, deckZ+0.12, outDir, perp, 1.3, 0.48, colConcrete, colConcreteDark)
 		}
-		expand(abutCenter, halfW+4.0)
+		expand(abutCenter, halfW+3.5)
 	}
 	addAbutment(first.Pos.Sub(dir0.Scale(first.HalfL)), dir0.Neg(), perp0, first.DeckZ0, first.HalfW)
 	addAbutment(last.Pos.Add(dir1.Scale(last.HalfL)), dir1, perp1, last.DeckZ1, last.HalfW)
@@ -307,25 +364,24 @@ func buildBridgeMesh(ter *terrain.Terrain, b *terrain.BridgeState) (cachedBridge
 			deckCol = colConcreteDark
 		}
 
-		// Structural deck & box-girder underside (slightly overlapping +/- 0.12u so joints look seamless)
-		addSlopedDeckBox(&mb, seg.Pos, seg.DeckZ0-0.56, seg.DeckZ0, seg.DeckZ1-0.56, seg.DeckZ1, dir, perp, seg.HalfL+0.12, seg.HalfW, deckCol, girderCol)
-
+		// Exact flush structural deck & box-girder underside (exact seg.HalfL endpoints -> zero Z-fighting overlap!)
 		if !isCountry {
-			// Highway viaduct: faded center dashed lane line + concrete Jersey barrier side parapets
-			addSlopedDeckBox(&mb, seg.Pos, seg.DeckZ0, seg.DeckZ0+0.04, seg.DeckZ1, seg.DeckZ1+0.04, dir, perp, seg.HalfL*0.48, 0.22, colAsphaltLine, colAsphaltLine)
+			// Highway viaduct: coplanar flush center dashed lane line + concrete Jersey barrier side parapets
+			addSlopedHighwayDeckWithCoplanarDash(&mb, seg.Pos, seg.DeckZ0-0.56, seg.DeckZ0, seg.DeckZ1-0.56, seg.DeckZ1, dir, perp, seg.HalfL, seg.HalfW, 0.24, deckCol, colAsphaltLine, girderCol)
 			for _, sgn := range [2]float64{-1, 1} {
 				pPos := seg.Pos.Add(perp.Scale(sgn * (seg.HalfW + 0.45)))
-				addSlopedDeckBox(&mb, pPos, seg.DeckZ0-0.40, seg.DeckZ0+0.92, seg.DeckZ1-0.40, seg.DeckZ1+0.92, dir, perp, seg.HalfL+0.08, 0.50, colConcrete, colConcreteDark)
+				addSlopedDeckBox(&mb, pPos, seg.DeckZ0-0.40, seg.DeckZ0+0.88, seg.DeckZ1-0.40, seg.DeckZ1+0.88, dir, perp, seg.HalfL, 0.48, colConcrete, colConcreteDark)
 			}
 		} else {
+			addSlopedDeckBox(&mb, seg.Pos, seg.DeckZ0-0.56, seg.DeckZ0, seg.DeckZ1-0.56, seg.DeckZ1, dir, perp, seg.HalfL, seg.HalfW, deckCol, girderCol)
 			// Country steel-truss bridge: rusted steel side curb beams, vertical truss posts & top rail
 			for _, sgn := range [2]float64{-1, 1} {
 				sideOff := perp.Scale(sgn * (seg.HalfW + 0.38))
 				pPos := seg.Pos.Add(sideOff)
 				// Lower steel curb girder
-				addSlopedDeckBox(&mb, pPos, seg.DeckZ0-0.38, seg.DeckZ0+0.42, seg.DeckZ1-0.38, seg.DeckZ1+0.42, dir, perp, seg.HalfL+0.08, 0.40, colRustSteel, colRustDark)
+				addSlopedDeckBox(&mb, pPos, seg.DeckZ0-0.38, seg.DeckZ0+0.42, seg.DeckZ1-0.38, seg.DeckZ1+0.42, dir, perp, seg.HalfL, 0.40, colRustSteel, colRustDark)
 				// Elevated rusted steel top truss chord
-				addSlopedDeckBox(&mb, pPos, seg.DeckZ0+1.55, seg.DeckZ0+1.90, seg.DeckZ1+1.55, seg.DeckZ1+1.90, dir, perp, seg.HalfL+0.06, 0.24, colRustSteel, colRustDark)
+				addSlopedDeckBox(&mb, pPos, seg.DeckZ0+1.55, seg.DeckZ0+1.90, seg.DeckZ1+1.55, seg.DeckZ1+1.90, dir, perp, seg.HalfL, 0.24, colRustSteel, colRustDark)
 				// Vertical truss posts along segment
 				for _, u := range [3]float64{-0.75, 0.0, 0.75} {
 					postPos := pPos.Add(dir.Scale(u * seg.HalfL))

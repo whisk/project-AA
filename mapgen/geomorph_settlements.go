@@ -309,28 +309,9 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			dirCenter = dirCenter.Norm()
 		}
 
-		// Determine how many buildings belong in this zone (natural mix: empty 0, small 1-2, town 3-8!).
-		targetBuildings := 0
-		if z.HomePlayer >= 0 {
-			// Home HQ compounds have 1-3 adjacent support buildings at CityAmount=0.5.
-			targetBuildings = int(math.Round(vec.Lerp(0.0, 3.5, p.CityAmount)))
-		} else if z.HasFactory {
-			// Factory compounds are multi-building industrial clusters (2-5 adjacent buildings around the plaza).
-			targetBuildings = clampInt(int(math.Round(vec.Lerp(1.0, 5.5, p.CityAmount))), 1, 6)
-		} else if p.CityAmount > 0.04 {
-			roll := rng.Float64()
-			emptyProb := vec.Clamp(0.46-0.42*p.CityAmount, 0.05, 0.72)
-			outpostProb := emptyProb + 0.32
-			if roll < emptyProb {
-				targetBuildings = 0 // empty wilderness/rural zone
-			} else if roll < outpostProb {
-				targetBuildings = 1 + rng.Intn(2) // 1-2 building outpost
-			} else {
-				maxB := clampInt(int(math.Round(vec.Lerp(2.0, 8.0, p.CityAmount))), 2, 8)
-				minB := minInt(3, maxB)
-				targetBuildings = minB + rng.Intn(maxB-minB+1)
-			}
-		}
+		// Use pre-road continuous settlement sizing decided in Stage 4 (0=wilderness, 1-2=outpost, 3-8=town)
+		// so the road network and settlements stay 100% consistent!
+		targetBuildings := z.PlannedBuildings
 
 		// Paint concrete or weathered-asphalt plaza around factory/multi-building hubs (skipping roundabouts).
 		if !hasRoundabout && (z.HasFactory || z.HomePlayer >= 0 || targetBuildings >= 3) {

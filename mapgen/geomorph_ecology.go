@@ -705,11 +705,11 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 	targetTrees := int(math.Round((90.0 + 1600.0*p.Vegetation) * areaScale * (0.05 + 0.95*aridFactor) * rockDamp))
 	targetTrees = clampInt(targetTrees, 0, int(3200*areaScale))
 
-	// Spacing between tree trunks: looser in arid/low vegetation, denser in woodland groves.
-	minTreeGap := vec.Lerp(7.2, 4.4, p.Vegetation)
+	// Spacing between tree trunks: looser in arid/low vegetation, denser inside woodland groves.
+	minTreeGap := vec.Lerp(6.4, 3.8, p.Vegetation)
 	treeHash := newGMSpatialHash(W, H, 16.0)
 
-	addTree := func(pos vec.Vec2, species string, trunkR, canopyH float64, paintFloor bool) bool {
+	addTree := func(pos vec.Vec2, species string, trunkR, canopyH float64) bool {
 		if !gmInsideMap(pos, W, H, 10.0) {
 			return false
 		}
@@ -729,25 +729,6 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 		eco.TreeSpeciesCount[species]++
 		treeHash.add(pos, trunkR)
 		nextTreeID++
-
-		// Paint SurfForestFloor (ID 15) beneath mature deep-soil woodland interiors!
-		if paintFloor && p.Humidity > 0.16 {
-			cx := clampInt(int(pos.X)/2, 0, sw-1)
-			cy := clampInt(int(pos.Y)/2, 0, sh-1)
-			for dy := -3; dy <= 3; dy++ {
-				ny := clampInt(cy+dy, 0, sh-1)
-				for dx := -3; dx <= 3; dx++ {
-					nx := clampInt(cx+dx, 0, sw-1)
-					if dx*dx+dy*dy > 10 {
-						continue
-					}
-					idx := ny*sw + nx
-					if gt.Surfaces[idx] == SurfGround && rn.RoadMask2u[idx] == 0 && !rn.BridgeMask2u[idx] {
-						gt.Surfaces[idx] = SurfForestFloor
-					}
-				}
-			}
-		}
 		return true
 	}
 
@@ -785,15 +766,16 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 			if surf == SurfSwamp && rng.Float64() < 0.35 {
 				species = "snag"
 			}
-			if addTree(pos, species, rng.Range(0.95, 1.35), rng.Range(7.8, 11.4), false) {
+			if addTree(pos, species, rng.Range(0.95, 1.35), rng.Range(7.8, 11.4)) {
 				ripPlaced++
 			}
 		}
 	}
 
 	// 2. Patchy woodland groves + scattered clearings + snag trees in mires/battlegrounds.
-	woodThresh := vec.Lerp(0.68, 0.28, p.Vegetation)
-	attempts := targetTrees * 14
+	//    Higher contrast between dense groves and open meadows creates recognizable closed-canopy woods.
+	woodThresh := vec.Lerp(0.73, 0.34, p.Vegetation)
+	attempts := targetTrees * 22
 	for t := 0; t < attempts && len(eco.Trees) < targetTrees; t++ {
 		pos := vec.V2(rng.Range(12, float64(W)-12), rng.Range(12, float64(H)-12))
 		sx := clampInt(int(pos.X)/2, 0, sw-1)
@@ -825,7 +807,7 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 		if p.Humidity <= 0.12 {
 			if gt.WaterDist[idx] > 14.0 {
 				if rng.Float64() < 0.04 {
-					addTree(pos, "snag", rng.Range(0.75, 1.05), rng.Range(5.5, 8.2), false)
+					addTree(pos, "snag", rng.Range(0.75, 1.05), rng.Range(5.5, 8.2))
 				}
 				continue
 			}
@@ -840,7 +822,13 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 		patchVal := n + elevBonus
 		if patchVal < woodThresh {
 			// Rare solitary tree in open meadows
-			if rng.Float64() > 0.05*p.Vegetation {
+			if rng.Float64() > 0.045*p.Vegetation {
+				continue
+			}
+		} else {
+			// Concentrate trees inside real woodland grove cores rather than scattering thinly everywhere
+			groveProb := vec.Lerp(0.22, 1.0, vec.Smoothstep(woodThresh, woodThresh+0.18, patchVal))
+			if rng.Float64() > groveProb {
 				continue
 			}
 		}
@@ -906,8 +894,7 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 		if species == "snag" {
 			canopyH = rng.Range(5.6, 8.6)
 		}
-		paintFloor := isDeepInterior && (species == "oak" || species == "pine" || species == "cypress") && surf == SurfGround
-		addTree(pos, species, trunkR, canopyH, paintFloor)
+		addTree(pos, species, trunkR, canopyH)
 	}
 
 	// 3. Aggressive post-collapse pioneer saplings colonizing abandoned ruins & foundations!
@@ -967,7 +954,68 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 		}
 	}
 
+	// 4. Continuous canopy-cover SurfForestFloor pass: only closed-canopy groves (3+ overlapping
+	//    living tree crowns) form dark leaf-litter forest floors — never isolated halos under lone trees!
+	if p.Humidity > 0.16 && len(eco.Trees) >= 3 {
+		eco.paintGeomorphForestFloorFromCanopy(gt, rn, seedForest)
+	}
+
 	return nextTreeID
+}
+
+// paintGeomorphForestFloorFromCanopy accumulates a smooth 2u living-canopy cover field over all
+// placed trees (each living crown contributing <= 1.0 within its canopy shade radius) and paints
+// SurfForestFloor only where overlapping crowns exceed a closed-canopy threshold (>= 3 trees).
+func (eco *gmEcology) paintGeomorphForestFloorFromCanopy(gt *gmTerrain, rn *gmRoadNetwork, seed int64) {
+	sw, sh := gt.SW, gt.SH
+	cover := make([]float32, sw*sh)
+	const shadeR = 14.5
+	const innerR = 5.5
+	radCells := int(math.Ceil(shadeR / 2.0))
+
+	for _, tr := range eco.Trees {
+		if tr.Species == "snag" {
+			continue
+		}
+		tcx := int(tr.Pos.X) / 2
+		tcy := int(tr.Pos.Y) / 2
+		y0 := clampInt(tcy-radCells, 0, sh-1)
+		y1 := clampInt(tcy+radCells, 0, sh-1)
+		x0 := clampInt(tcx-radCells, 0, sw-1)
+		x1 := clampInt(tcx+radCells, 0, sw-1)
+		for cy := y0; cy <= y1; cy++ {
+			wy := float64(cy*2 + 1)
+			row := cy * sw
+			for cx := x0; cx <= x1; cx++ {
+				wx := float64(cx*2 + 1)
+				d := math.Hypot(wx-tr.Pos.X, wy-tr.Pos.Y)
+				if d >= shadeR {
+					continue
+				}
+				w := 1.0 - vec.Smoothstep(innerR, shadeR, d)
+				cover[row+cx] += float32(w)
+			}
+		}
+	}
+
+	for cy := 0; cy < sh; cy++ {
+		wy := float64(cy*2 + 1)
+		row := cy * sw
+		for cx := 0; cx < sw; cx++ {
+			idx := row + cx
+			if cover[idx] < 2.10 {
+				continue
+			}
+			if gt.Surfaces[idx] != SurfGround || rn.RoadMask2u[idx] != 0 || rn.BridgeMask2u[idx] {
+				continue
+			}
+			wx := float64(cx*2 + 1)
+			edgeN := FBM2D(wx*0.055+19.3, wy*0.055-31.7, seed+701, 2)
+			if float64(cover[idx]) >= 2.45+0.35*edgeN {
+				gt.Surfaces[idx] = SurfForestFloor
+			}
+		}
+	}
 }
 
 // placeWatersideReeds places 3D waterside reed clusters (variants 0..2: cattails, marsh sedge,

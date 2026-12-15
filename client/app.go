@@ -201,6 +201,8 @@ func Run(view sim.View, cfg AppConfig) error {
 	showHelp := false
 	var perf perfStats
 	var aiDebug aiDebugState
+	snapModal := newSnapshotModal()
+	defer snapModal.unload()
 	var toastText string
 	var toastTimer float64
 
@@ -242,45 +244,11 @@ func Run(view sim.View, cfg AppConfig) error {
 			}
 		}
 
-		if rl.IsKeyPressed(rl.KeyF5) {
-			perfMode = (perfMode + 1) % 3
-		}
-		if rl.IsKeyPressed(rl.KeyI) &&
-			!rl.IsKeyDown(rl.KeyLeftControl) && !rl.IsKeyDown(rl.KeyRightControl) &&
-			!rl.IsKeyDown(rl.KeyLeftSuper) && !rl.IsKeyDown(rl.KeyRightSuper) &&
-			!rl.IsKeyDown(rl.KeyLeftAlt) && !rl.IsKeyDown(rl.KeyRightAlt) {
-			m := sr.tr.CycleContourMode()
-			toastText = fmt.Sprintf("Isolines: %s", m.Label())
-			toastTimer = 1.6
-		}
-		aiDebug.handleHotkeys()
-		if rl.IsKeyPressed(rl.KeyF9) && cfg.Telemetry != nil {
-			if world != nil {
-				cfg.Telemetry.SetFinalState(world)
-			}
-			if path, err := cfg.Telemetry.SaveNamedSnapshot("manual_f9"); err == nil {
-				toastText = fmt.Sprintf("Saved debug snapshot: %s", path)
-				toastTimer = 3.2
-			} else {
-				toastText = fmt.Sprintf("Snapshot failed: %v", err)
-				toastTimer = 3.2
-			}
-		}
-		if rl.IsKeyPressed(rl.KeySlash) {
-			showHelp = !showHelp
-		}
+		var modalKeyAct snapshotModalAction
+		var act FrameActions
+		var hoverPos vec.Vec3
+		var hoverOK bool
 		escConsumed := false
-		if showHelp && rl.IsKeyPressed(rl.KeyEscape) {
-			showHelp = false
-			escConsumed = true
-		}
-		if !escConsumed && hud.armedDefenceKey != "" && rl.IsKeyPressed(rl.KeyEscape) {
-			hud.armedDefenceKey = ""
-			escConsumed = true
-		}
-		perf.update(dt)
-
-		act := input.Update(cam, dt)
 
 		fbW := float64(rl.GetRenderWidth())
 		fbH := float64(rl.GetRenderHeight())
@@ -292,8 +260,6 @@ func Run(view sim.View, cfg AppConfig) error {
 		}
 		aspect := fbW / math.Max(1, fbH)
 
-		hoverPos, hoverOK := cam.PickTerrain(act.MouseFBX, act.MouseFBY, fbW, fbH, ter)
-
 		// Reuse cached unit snapshots across non-step frames (60 fps vs 30 Hz sim / pause -> 0 allocs)
 		if !snapsValid {
 			refreshSnaps()
@@ -301,13 +267,60 @@ func Run(view sim.View, cfg AppConfig) error {
 		snapsPre := snapsBuf
 		sel.prune(snapsPre)
 
+		if snapModal.active {
+			// Strict input isolation: while typing a snapshot comment, block all game/camera/debug hotkeys
+			// while still draining native macOS trackpad tap-to-click events so modal buttons tap reliably.
+			modalKeyAct = snapModal.handleInput(dt)
+			act = input.UpdateModal()
+			perf.update(dt)
+		} else {
+			if rl.IsKeyPressed(rl.KeyF5) {
+				perfMode = (perfMode + 1) % 3
+			}
+			if rl.IsKeyPressed(rl.KeyI) &&
+				!rl.IsKeyDown(rl.KeyLeftControl) && !rl.IsKeyDown(rl.KeyRightControl) &&
+				!rl.IsKeyDown(rl.KeyLeftSuper) && !rl.IsKeyDown(rl.KeyRightSuper) &&
+				!rl.IsKeyDown(rl.KeyLeftAlt) && !rl.IsKeyDown(rl.KeyRightAlt) {
+				m := sr.tr.CycleContourMode()
+				toastText = fmt.Sprintf("Isolines: %s", m.Label())
+				toastTimer = 1.6
+			}
+			aiDebug.handleHotkeys()
+			if rl.IsKeyPressed(rl.KeySlash) {
+				showHelp = !showHelp
+			}
+			if showHelp && rl.IsKeyPressed(rl.KeyEscape) {
+				showHelp = false
+				escConsumed = true
+			}
+			if !escConsumed && hud.armedDefenceKey != "" && rl.IsKeyPressed(rl.KeyEscape) {
+				hud.armedDefenceKey = ""
+				escConsumed = true
+			}
+			perf.update(dt)
+
+			act = input.Update(cam, dt)
+			hoverPos, hoverOK = cam.PickTerrain(act.MouseFBX, act.MouseFBY, fbW, fbH, ter)
+
+			// F9: Freeze exact world/client context & arm clean pre-modal screen capture!
+			if rl.IsKeyPressed(rl.KeyF9) {
+				if cfg.Telemetry == nil {
+					toastText = "Snapshot unavailable (-no-log enabled)"
+					toastTimer = 2.6
+				} else {
+					snapModal.arm(view, world, ter, cam, sr.tr, aiDebug, sel, &hud, snapsPre, act, hoverPos, hoverOK, paused, speedLevels[speedIdx], perfMode)
+					paused = true
+				}
+			}
+		}
+
 		// Simulation controls (active pause, game speed, selection/orders, sandbox)
 		stepOnce := false
 		didStep := false
 		frameSimMS := 0.0
 		frameAIMS := 0.0
 		frameSimSteps := 0
-		if world != nil {
+		if world != nil && !snapModal.isOpen() {
 			if rl.IsKeyPressed(rl.KeySpace) {
 				paused = !paused
 				if !paused {
@@ -413,6 +426,10 @@ func Run(view sim.View, cfg AppConfig) error {
 					}
 				}
 				if nw := sandbox.handleInput(world, act, hoverPos, hoverOK, sel.count() > 0, cfg); nw != nil {
+					if cfg.Telemetry != nil {
+						cfg.Telemetry.SetFinalState(world)
+						cfg.Telemetry.ResetForNewMatch(0)
+					}
 					world.Destroy()
 					world = nw
 					view = world
@@ -488,16 +505,18 @@ func Run(view sim.View, cfg AppConfig) error {
 			hud.drawTurretPlacement2D(view, ter, cam, hoverPos, hoverOK, 0)
 		}
 		sel.drawOverlays2D(ter, view.GameData(), snaps, alpha, cam)
-		if sel.attackMoveArmed {
-			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(248, 86, 78, 240))
-		} else if sel.attackGroundArmed {
-			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(255, 166, 56, 245))
-		} else if sel.patrolArmed {
-			drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(74, 218, 242, 245))
+		if !snapModal.isOpen() {
+			if sel.attackMoveArmed {
+				drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(248, 86, 78, 240))
+			} else if sel.attackGroundArmed {
+				drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(255, 166, 56, 245))
+			} else if sel.patrolArmed {
+				drawAttackMoveReticle2D(act.MouseScreenX, act.MouseScreenY, rl.NewColor(74, 218, 242, 245))
+			}
 		}
 
 		// 2D screen-space HP, recharge, factory countdown, construction & control-group overlays
-		showAllHP := act.AltDown
+		showAllHP := !snapModal.isOpen() && act.AltDown
 		if len(snaps) > 0 {
 			overlayTeam := 0
 			if cfg.Sandbox {
@@ -505,7 +524,7 @@ func Run(view sim.View, cfg AppConfig) error {
 			}
 			drawUnitStatusBars(snaps, alpha, cam, sel, showAllHP, overlayTeam)
 		}
-		ctrlDown := rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl)
+		ctrlDown := !snapModal.isOpen() && (rl.IsKeyDown(rl.KeyLeftControl) || rl.IsKeyDown(rl.KeyRightControl))
 		drawBridgeStatusBars(ter, cam, hoverPos, hoverOK, ctrlDown || showAllHP)
 		sel.drawBoxSelect2D()
 		overlayMS := float64(time.Since(tOvl).Microseconds()) / 1000.0
@@ -513,7 +532,15 @@ func Run(view sim.View, cfg AppConfig) error {
 		tUI := time.Now()
 		uiCtx.BeginFrame(1.0)
 		uiCtx.SyncInput(act.MouseScreenX, act.MouseScreenY, act.SelectClick, act.OrderClick, act.LeftDown)
-		uiCtx.ShiftDown = act.ShiftDown
+		uiCtx.ShiftDown = !snapModal.isOpen() && act.ShiftDown
+		// While the F9 modal is active, suppress pointer hover/clicks on background HUD widgets
+		// and restore the live pointer state right before drawing the modal itself.
+		modalMouseX, modalMouseY := uiCtx.MouseX, uiCtx.MouseY
+		modalPressed, modalRight, modalDown := uiCtx.MousePressed, uiCtx.RightPressed, uiCtx.MouseDown
+		if snapModal.active {
+			uiCtx.MouseX, uiCtx.MouseY = -10000, -10000
+			uiCtx.MousePressed, uiCtx.RightPressed, uiCtx.MouseDown = false, false, false
+		}
 		showTopBar := world != nil && !cfg.Sandbox
 		topOffset := float32(0)
 		if showTopBar {
@@ -573,7 +600,7 @@ func Run(view sim.View, cfg AppConfig) error {
 			drawHelpHintBadge(uiCtx, showHelp)
 		}
 		if showTopBar && view.Winner() >= 0 {
-			if drawMatchResultOverlay(uiCtx, view, 0) && cfg.ResetWorld != nil {
+			if drawMatchResultOverlay(uiCtx, view, 0) && !snapModal.isOpen() && cfg.ResetWorld != nil {
 				if nw, err := cfg.ResetWorld(); err == nil && nw != nil {
 					if cfg.Telemetry != nil {
 						cfg.Telemetry.SetFinalState(world)
@@ -605,11 +632,46 @@ func Run(view sim.View, cfg AppConfig) error {
 		if showHelp {
 			drawHelpPanel(uiCtx, cfg.Sandbox)
 		}
+
+		// Capture clean live screen BEFORE drawing the F9 comment modal on the trigger frame!
+		skipFrameTelemetry := false
+		if snapModal.armCapture {
+			snapModal.captureScreenBeforeEndDrawing()
+			skipFrameTelemetry = true
+		} else if snapModal.active {
+			uiCtx.MouseX, uiCtx.MouseY = modalMouseX, modalMouseY
+			uiCtx.MousePressed, uiCtx.RightPressed, uiCtx.MouseDown = modalPressed, modalRight, modalDown
+			btnAct := snapModal.draw(uiCtx)
+			finalAct := modalKeyAct
+			if finalAct == snapshotActionNone {
+				finalAct = btnAct
+			}
+			switch finalAct {
+			case snapshotActionSave:
+				restorePaused := snapModal.wasPaused
+				if jPath, _, err := snapModal.commit(cfg.Telemetry, world); err == nil {
+					toastText = fmt.Sprintf("Saved snapshot: %s (+PNG)", jPath)
+					toastTimer = 3.5
+				} else {
+					toastText = fmt.Sprintf("Snapshot failed: %v", err)
+					toastTimer = 3.5
+				}
+				skipFrameTelemetry = true
+				paused = restorePaused
+			case snapshotActionCancel:
+				restorePaused := snapModal.wasPaused
+				snapModal.unload()
+				paused = restorePaused
+				toastText = "Snapshot canceled"
+				toastTimer = 1.6
+			}
+		}
+
 		uiHoveredLastFrame = uiCtx.ConsumedMouse
 		uiMS := float64(time.Since(tUI).Microseconds()) / 1000.0
 		rl.EndDrawing()
 
-		if cfg.Telemetry != nil {
+		if cfg.Telemetry != nil && !skipFrameTelemetry {
 			totalMS := float64(time.Since(tFrameStart).Microseconds()) / 1000.0
 			cfg.Telemetry.RecordFrame(telemetry.FrameProfile{
 				Tick:         view.Tick(),

@@ -168,6 +168,8 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 	altDown := mods.alt
 	ctrlDown := mods.ctrl
 	ev := drainTrackpadEvents()
+	// Discard any modal key events queued during normal gameplay so they never replay when opening F9.
+	drainModalKeyEvents()
 	tapAlt := altDown || ev.leftDownAlt
 	tapCtrl := ctrlDown || ev.leftDownCtrl
 
@@ -264,6 +266,39 @@ func (in *InputState) Update(cam *Camera, dt float64) FrameActions {
 		act.LeftReleased = true
 	}
 	in.prevLeftDown = act.LeftDown
+	return act
+}
+
+// UpdateModal drains native macOS trackpad tap-to-click events and reads live pointer/modifier
+// state without panning/zooming the camera or triggering battlefield clicks while a modal is open.
+func (in *InputState) UpdateModal() FrameActions {
+	focused := rl.IsWindowFocused()
+	mouse := rl.GetMousePosition()
+	ev := drainTrackpadEvents()
+	rawLeftDown := focused && rl.IsMouseButtonDown(rl.MouseButtonLeft)
+	rawLeftPressed := focused && rl.IsMouseButtonPressed(rl.MouseButtonLeft)
+	rawLeftReleased := rl.IsMouseButtonReleased(rl.MouseButtonLeft)
+	selClick, leftDown, leftRel := resolveLeftButtonActions(rawLeftPressed, rawLeftDown, rawLeftReleased, in.prevLeftDown, ev, false, false)
+
+	// Keep Shift/Alt/Ctrl/Cmd false on FrameActions while a modal owns keyboard input so
+	// battlefield overlays (e.g. Alt show-all-HP) never react to text-editing modifiers.
+	act := FrameActions{
+		SelectClick:  selClick,
+		LeftDown:     leftDown,
+		LeftReleased: leftRel,
+		MouseScreenX: mouse.X,
+		MouseScreenY: mouse.Y,
+		ClickStartX:  mouse.X,
+		ClickStartY:  mouse.Y,
+	}
+	if selClick && ev.leftDownCount > 0 {
+		act.MouseScreenX = ev.leftDownX
+		act.MouseScreenY = ev.leftDownY
+		act.ClickStartX = ev.leftDownX
+		act.ClickStartY = ev.leftDownY
+	}
+	in.prevLeftDown = leftDown
+	in.dragging = false
 	return act
 }
 

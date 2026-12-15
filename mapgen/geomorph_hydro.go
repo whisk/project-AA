@@ -1114,7 +1114,19 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 			if gh.EstuaryMask[cur] > 0.65 {
 				break
 			}
-			cur = gh.Recv[cur]
+			next := gh.Recv[cur]
+			if next < 0 {
+				// Extend cleanly through the outer border so brooks exit the map edge square.
+				extDir := pt.Sub(rawPts[maxInt(0, len(rawPts)-2)])
+				if extDir.LenSq() < 1e-4 {
+					extDir = gh.TiltDir
+				} else {
+					extDir = extDir.Norm()
+				}
+				rawPts = append(rawPts, pt.Add(extDir.Scale(12.0)))
+				break
+			}
+			cur = next
 		}
 		if len(rawPts) < 12 {
 			continue
@@ -1132,6 +1144,7 @@ func (gh *geomorphHydro) extractStreamsAndGullies(p GenerateParams, rng *splitMi
 			continue
 		}
 		pts := smoothPolylineOnly(rawPts, 3)
+		pts = gh.applyBrookMeanders(pts, p, rng, brookID)
 		pts = resamplePolylineOnly(pts, 6.5)
 		if len(pts) < 6 {
 			continue
@@ -1192,6 +1205,51 @@ func (gh *geomorphHydro) applyFloodplainMeanders(pts []vec.Vec2, areas []float64
 		cgx := clampInt(int(cand.X/gmCellSize), 0, gh.CW-1)
 		cgy := clampInt(int(cand.Y/gmCellSize), 0, gh.CH-1)
 		if gh.Uplift[cgy*gh.CW+cgx] < 0.24 && gh.LakeOwner[cgy*gh.CW+cgx] == 0 {
+			out[i] = cand
+		}
+	}
+	return smoothPolylineOnly(out, 2)
+}
+
+// applyBrookMeanders adds slope-damped organic sinuosity to Order-1 brooks so lowland streams
+// wind naturally through meadows instead of tracing 45-degree D8 grid diagonals, while staying
+// disciplined in steep mountain valleys and pinned cleanly at springheads & mouths.
+func (gh *geomorphHydro) applyBrookMeanders(pts []vec.Vec2, p GenerateParams, rng *splitMixRNG, brookID int) []vec.Vec2 {
+	if len(pts) < 8 {
+		return pts
+	}
+	out := make([]vec.Vec2, len(pts))
+	copy(out, pts)
+	baseAmp := vec.Lerp(5.5, 14.5, p.Erosion) * vec.Lerp(0.80, 1.20, p.FeatureScale)
+	waveLen := vec.Lerp(52.0, 94.0, p.FeatureScale)
+	phase0 := rng.Range(0, 2*math.Pi) + float64(-brookID)*1.91
+	phase1 := rng.Range(0, 2*math.Pi) + float64(-brookID)*0.73
+	cumDist := 0.0
+	for i := 2; i < len(pts)-2; i++ {
+		cumDist += pts[i].Dist(pts[i-1])
+		endFade := vec.Smoothstep(0.0, 0.16, float64(i)/float64(len(pts)-1)) *
+			vec.Smoothstep(0.0, 0.16, float64(len(pts)-1-i)/float64(len(pts)-1))
+		if endFade <= 0.01 {
+			continue
+		}
+		gx := clampInt(int(pts[i].X/gmCellSize), 0, gh.CW-1)
+		gy := clampInt(int(pts[i].Y/gmCellSize), 0, gh.CH-1)
+		idx := gy*gh.CW + gx
+		plainFactor := 1.0 - vec.Smoothstep(0.05, 0.30, gh.Uplift[idx])
+		if plainFactor <= 0.08 || gh.EstuaryMask[idx] > 0.25 {
+			continue
+		}
+		tan := pts[i+1].Sub(pts[i-1]).Norm()
+		perp := vec.V2(-tan.Y, tan.X)
+		th := 2.0*math.Pi*cumDist/waveLen + phase0
+		wave := 0.78*math.Sin(th) + 0.28*math.Sin(1.73*th+phase1)
+		disp := wave * baseAmp * plainFactor * endFade
+		cand := pts[i].Add(perp.Scale(disp))
+		cand.X = vec.Clamp(cand.X, 16, float64(gh.W-16))
+		cand.Y = vec.Clamp(cand.Y, 16, float64(gh.H-16))
+		cgx := clampInt(int(cand.X/gmCellSize), 0, gh.CW-1)
+		cgy := clampInt(int(cand.Y/gmCellSize), 0, gh.CH-1)
+		if gh.Uplift[cgy*gh.CW+cgx] < 0.28 && gh.LakeOwner[cgy*gh.CW+cgx] == 0 {
 			out[i] = cand
 		}
 	}

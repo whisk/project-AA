@@ -1,7 +1,6 @@
 package mapgen
 
 import (
-	"container/heap"
 	"math"
 	"sort"
 
@@ -9,9 +8,11 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-// gmRoadPath is one routed highway, gravel road, off-map stub, or bypass track in "geomorph".
+// gmRoadPath is one routed highway, gravel road, off-map arterial, or bypass track in "geomorph".
 type gmRoadPath struct {
-	Tier     int // 1 = SurfRoad asphalt highway, 2 = SurfGravelRoad country track
+	Tier     int    // class Rank (1 = primary arterial .. N = lightest track)
+	ClassID  string // gmRoadClass.ID ("highway", "gravel", ...)
+	MaskCode uint8  // RoadMask2u value (1 = paved arterial, 2 = gravel/track)
 	Points   []vec.Vec2
 	HalfW    float64
 	Surface  uint8
@@ -93,290 +94,28 @@ func buildGeomorphRoads(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, p Ge
 		BridgeMask2u: make([]bool, sw*sh),
 	}
 
-	// 1. Classify hub intersections: true ring roundabouts vs orthogonal town crossroads.
-	deg := make([]int, len(zl.Zones))
-	tier1Deg := make([]int, len(zl.Zones))
-	incEdges := make([][]int, len(zl.Zones))
-	for ei, e := range zl.Edges {
-		deg[e.A]++
-		deg[e.B]++
-		incEdges[e.A] = append(incEdges[e.A], ei)
-		incEdges[e.B] = append(incEdges[e.B], ei)
-		if e.Tier == 1 {
-			tier1Deg[e.A]++
-			tier1Deg[e.B]++
-		}
-	}
+	// 1. Build extensible N-class road registry & precomputed 4u economic A* environment.
+	classes := gmDefaultRoadClasses()
+	env := newGMRoadAStarEnv(gh, gt, classes, cfg)
 
-	maxRoundabouts := clampInt(len(zl.Zones)/5, 1, 3)
-	if p.RoadAmount < 0.25 {
-		maxRoundabouts = 0
-	}
-	roundaboutByZone := make(map[int]int)
-	crossroadByZone := make(map[int]int)
-
-	// Deterministic hub iteration sorted by distance from map center so central arterial hubs get roundabouts first.
-	hubOrder := make([]int, len(zl.Zones))
-	for i := range hubOrder {
-		hubOrder[i] = i
-	}
-	mapCenter := vec.V2(float64(gt.W)*0.5, float64(gt.H)*0.5)
-	sort.Slice(hubOrder, func(i, j int) bool {
-		di := zl.Zones[hubOrder[i]].HubPos.DistSq(mapCenter)
-		dj := zl.Zones[hubOrder[j]].HubPos.DistSq(mapCenter)
-		if math.Abs(di-dj) > 1e-4 {
-			return di < dj
-		}
-		return hubOrder[i] < hubOrder[j]
-	})
-
-	for _, zi := range hubOrder {
-		z := zl.Zones[zi]
-		if deg[zi] < 2 {
-			continue
-		}
-		// Compute dominant orthogonal axis from incident hub vectors.
-		axisAngle := gmDominantAxisAngle(zi, zl, incEdges[zi])
-
-		// Promote spacious 3+ way arterial hubs (non-HQ, clear of water/cliffs) to true ring roundabouts.
-		if len(rn.Roundabouts) < maxRoundabouts && z.HomePlayer < 0 &&
-			(tier1Deg[zi] >= 3 || (tier1Deg[zi] >= 2 && deg[zi] >= 3)) &&
-			gmHubClearForRoundabout(gt, z.HubPos, 30.0, cfg.MaxSlope) &&
-			rng.Float64() < vec.Lerp(0.35, 0.70, p.RoadAmount) {
-			rb := gmRoundabout{
-				Center: z.HubPos,
-				ZoneID: zi,
-				InnerR: 7.5,
-				OuterR: 23.0,
-			}
-			roundaboutByZone[zi] = len(rn.Roundabouts)
-			rn.Roundabouts = append(rn.Roundabouts, rb)
-			continue
-		}
-
-		cr := gmCrossroad{
-			Center:    z.HubPos,
-			ZoneID:    zi,
-			AxisAngle: axisAngle,
-			NumLegs:   deg[zi],
-		}
-		crossroadByZone[zi] = len(rn.Crossroads)
-		rn.Crossroads = append(rn.Crossroads, cr)
-	}
-
-	// 2. Build 4u branch-aware A* cost grid.
-	cw, ch := gh.CW, gh.CH
-	baseCost := make([]float64, cw*ch)
-	waterCell := make([]bool, cw*ch)
-	for cy := 0; cy < ch; cy++ {
-		wy := float64(cy)*gmCellSize + 2.0
-		sy := clampInt(int(wy)/2, 0, sh-1)
-		for cx := 0; cx < cw; cx++ {
-			wx := float64(cx)*gmCellSize + 2.0
-			sx := clampInt(int(wx)/2, 0, sw-1)
-			idx4 := cy*cw + cx
-			idx2 := sy*sw + sx
-
-			// Open sea estuary mouth and contour lakes are strictly forbidden; narrowing upper estuary
-			// gets high crossing cost so roads naturally bridge upstream instead of failing A*!
-			if gh.EstuaryMask[idx4] > 0.58 || gh.LakeOwner[idx4] > 0 || gt.LakeMask2u[idx2] > 0 {
-				baseCost[idx4] = 1e7
-				waterCell[idx4] = true
-				continue
-			}
-			if gh.EstuaryMask[idx4] > 0.28 {
-				baseCost[idx4] = 58.0
-				waterCell[idx4] = true
-				continue
-			}
-			// Buffer 1 cell around contour lakes so highways don't graze lakeshores.
-			nearLake := false
-			for dy := -1; dy <= 1 && !nearLake; dy++ {
-				ny := clampInt(cy+dy, 0, ch-1)
-				for dx := -1; dx <= 1; dx++ {
-					nx := clampInt(cx+dx, 0, cw-1)
-					if gh.LakeOwner[ny*cw+nx] > 0 || gh.EstuaryMask[ny*cw+nx] > 0.50 {
-						nearLake = true
-						break
-					}
-				}
-			}
-			if nearLake {
-				baseCost[idx4] = 85.0
-				continue
-			}
-
-			// River / brook water check
-			surf := gt.Surfaces[idx2]
-			h := gt.sampleHeight1u(wx, wy)
-			depth := gt.WaterLevel - h
-			if surf == SurfWater || depth > 0.30 {
-				waterCell[idx4] = true
-				if depth <= 0.52 && gt.RiverBranch2u[idx2] < 0 {
-					// Shallow fordable brook: low crossing cost!
-					baseCost[idx4] = 5.5
-				} else {
-					// Deep river: affordable to cross perpendicularly once, expensive to run longitudinally!
-					baseCost[idx4] = 17.0
-				}
-				continue
-			}
-
-			// Slope penalty guides roads through FastScape mountain saddles & valleys.
-			sl := gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(wx), int(wy), 3)
-			cost := 1.0
-			if sl > cfg.MaxSlope {
-				cost = 180.0 + (sl-cfg.MaxSlope)*240.0
-			} else if sl > cfg.GentleMaxSlope {
-				ratio := sl / math.Max(0.05, cfg.GentleMaxSlope)
-				cost = 1.0 + 14.0*(ratio-1.0)*(ratio-1.0)
-			} else {
-				cost = 1.0 + 1.8*(sl/math.Max(0.05, cfg.GentleMaxSlope))
-			}
-
-			// Gentle riverbank setback penalty: keeps highways on dry terraces rather than grazing banks.
-			wd := float64(gt.WaterDist[idx2])
-			if wd > 0 && wd < 14.0 && gt.DeepWaterDist[idx2] < 18.0 {
-				cost += 5.5 * (1.0 - wd/14.0)
-			}
-			// Soft wetland penalty
-			if surf == SurfSwamp {
-				cost += 3.2
-			} else if surf == SurfMarsh {
-				cost += 1.8
-			}
-			baseCost[idx4] = cost
-		}
-	}
-
-	// Track already-routed road cells on 4u grid to reward clean T-merges (shared trunks).
-	routedTier := make([]uint8, cw*ch)
-
-	// Sort edges: Tier-1 MST first, then Tier-1 loops, then Tier-2 MST, then Tier-2 loops.
-	edgeOrder := make([]int, len(zl.Edges))
-	for i := range edgeOrder {
-		edgeOrder[i] = i
-	}
-	sort.Slice(edgeOrder, func(i, j int) bool {
-		ea, eb := zl.Edges[edgeOrder[i]], zl.Edges[edgeOrder[j]]
-		if ea.Tier != eb.Tier {
-			return ea.Tier < eb.Tier
-		}
-		if ea.InMST != eb.InMST {
-			return ea.InMST
-		}
-		if math.Abs(ea.Cost-eb.Cost) > 1e-4 {
-			return ea.Cost < eb.Cost
-		}
-		return edgeOrder[i] < edgeOrder[j]
-	})
-
-	// Track per-hub outgoing road legs for acute (<50°) T-junction pre-merging.
-	hubLegs := make([][]gmRoadPath, len(zl.Zones))
-
-	for _, ei := range edgeOrder {
-		e := zl.Edges[ei]
-		start := zl.Zones[e.A].HubPos
-		end := zl.Zones[e.B].HubPos
-
-		// Check if start or end already has an outgoing leg within <50° of this edge's direction.
-		// If so, merge cleanly into that existing trunk ~48-65u away from the hub (crisp T-junction!).
-		actualStart := start
-		actualEnd := end
-		if mp, ok := gmFindAcuteMergePoint(start, end, hubLegs[e.A], 50.0*math.Pi/180.0); ok {
-			actualStart = mp
-		}
-		if mp, ok := gmFindAcuteMergePoint(end, start, hubLegs[e.B], 50.0*math.Pi/180.0); ok {
-			actualEnd = mp
-		}
-
-		// Route on 4u grid with A*.
-		rawPts := gmRouteRoadAStar(actualStart, actualEnd, e.Tier, cw, ch, baseCost, routedTier, waterCell)
-		if len(rawPts) < 2 {
-			rawPts = []vec.Vec2{actualStart, actualEnd}
-		}
-
-		// Enforce single-crossing discipline per river branch (eliminate U-turn bank loops).
-		rawPts = gmEliminateDoubleBranchCrossings(rawPts, gt, waterCell, cw, ch)
-
-		// Snap near existing bridges so two roads never build redundant parallel bridges 15u apart.
-		rawPts = gmSnapToNearbyBridge(rawPts, rn.Bridges, 28.0)
-
-		// Apply Tier-1 straight engineering simplification + smooth fillets, or Tier-2 contour spline.
-		var smoothPts []vec.Vec2
-		if e.Tier == 1 {
-			// Orthogonal crossroad entry alignment at endpoints (only if not merged mid-trunk or roundabout)
-			if actualStart == start {
-				if ci, ok := crossroadByZone[e.A]; ok {
-					rawPts = gmAlignEndpointOrthogonal(rawPts, true, rn.Crossroads[ci].AxisAngle, 34.0)
-				}
-			}
-			if actualEnd == end {
-				if ci, ok := crossroadByZone[e.B]; ok {
-					rawPts = gmAlignEndpointOrthogonal(rawPts, false, rn.Crossroads[ci].AxisAngle, 34.0)
-				}
-			}
-			simp := gmSimplifyRoadDry(rawPts, gt, 8.5)
-			smoothPts = gmFilletPolyline(simp, 18.0, 5)
-		} else {
-			simp := gmSimplifyRoadDry(rawPts, gt, 5.5)
-			smoothPts = gmFilletPolyline(simp, 11.0, 4)
-		}
-		smoothPts = gmResamplePolyline(smoothPts, 4.0)
-
-		// Extract 3D segmented bridges across deep water (and gravel splash fords across shallow brooks).
-		smoothPts = rn.extractBridgesAndFordsForPath(smoothPts, e.Tier, gh, gt, cfg)
-
-		// Record routed cells so later roads merge cleanly into shared trunks.
-		for _, pt := range smoothPts {
-			cx := clampInt(int(pt.X/gmCellSize), 0, cw-1)
-			cy := clampInt(int(pt.Y/gmCellSize), 0, ch-1)
-			if routedTier[cy*cw+cx] == 0 || uint8(e.Tier) < routedTier[cy*cw+cx] {
-				routedTier[cy*cw+cx] = uint8(e.Tier)
-			}
-		}
-
-		halfW := 7.5
-		surf := uint8(SurfRoad)
-		if e.Tier == 2 {
-			halfW = 5.5
-			surf = SurfGravelRoad
-		}
-		rp := gmRoadPath{
-			Tier:     e.Tier,
-			Points:   smoothPts,
-			HalfW:    halfW,
-			Surface:  surf,
-			FromZone: e.A,
-			ToZone:   e.B,
-		}
-		rn.Roads = append(rn.Roads, rp)
-		if actualStart == start {
-			hubLegs[e.A] = append(hubLegs[e.A], rp)
-		}
-		if actualEnd == end {
-			rev := rp
-			rev.Points = gmReversePoints(rp.Points)
-			hubLegs[e.B] = append(hubLegs[e.B], rev)
-		}
-	}
+	// 2. Plan & build through-battlefield regional highways + benefit-minus-cost settlement links
+	//    + actual crossroads & annular roundabouts.
+	rn.planAndBuildGeomorphRoadNetwork(gh, zl, gt, env, p, cfg, rng)
 
 	// 3. Connect playable bifurcated river islands to nearest dry road/hub if not already linked.
-	rn.connectPlayableIslands(gh, zl, gt, cw, ch, baseCost, routedTier, waterCell, cfg)
+	rn.connectPlayableIslands(gh, zl, gt, env, cfg)
 
-	// 4. Extend 1-3 outer arterial highways cleanly to the map edge ("outside world" stubs).
-	if p.RoadAmount >= 0.15 {
-		rn.addOffmapHighwayStubs(gh, zl, gt, cw, ch, baseCost, routedTier, waterCell, p, cfg, rng)
-	}
-
-	// 5. Apply exact WreckAmount bridge collapse calibration (0% at <=0.55 -> 100% at 1.0)
+	// 4. Apply exact WreckAmount bridge collapse calibration (0% at <=0.55 -> 100% at 1.0)
 	//    and carve XL-passable shallow gravel bypass wading fords beside every pre-collapsed bridge!
 	rn.applyWreckBridgeCollapseAndBypassFords(gt, p, rng)
 
-	// 6. Grade dry road embankments, paint asphalt/gravel surfaces, and paint annular roundabouts.
-	//    Strictly never raises terrain height or paints road surfaces inside any bridge's water span!
+	// 5. Grade dry road embankments, paint road surfaces (lowest rank first, arterial on top),
+	//    paint annular roundabouts, and re-enforce bridge soffit earthwork.
 	rn.gradeAndPaintRoads(gt, p, cfg)
 	rn.paintRoundabouts(gt, p)
+	for _, br := range rn.Bridges {
+		gmApplyBridgeCorridorEarthwork(gt, br)
+	}
 
 	// Mark BridgeMask2u for downstream settlement/ecology clearance.
 	rn.rebuildBridgeMask(gt)
@@ -398,119 +137,6 @@ func buildGeomorphRoads(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, p Ge
 	}
 
 	return rn
-}
-
-// gmRouteRoadAStar routes a branch-aware path on the 4u cost grid.
-func gmRouteRoadAStar(start, end vec.Vec2, tier, cw, ch int, baseCost []float64, routedTier []uint8, waterCell []bool) []vec.Vec2 {
-	sx := clampInt(int(start.X/gmCellSize), 0, cw-1)
-	sy := clampInt(int(start.Y/gmCellSize), 0, ch-1)
-	gx := clampInt(int(end.X/gmCellSize), 0, cw-1)
-	gy := clampInt(int(end.Y/gmCellSize), 0, ch-1)
-	sIdx := sy*cw + sx
-	gIdx := gy*cw + gx
-	if sIdx == gIdx {
-		return []vec.Vec2{start, end}
-	}
-
-	total := cw * ch
-	gScore := make([]float64, total)
-	parent := make([]int32, total)
-	for i := range gScore {
-		gScore[i] = 1e18
-		parent[i] = -1
-	}
-	gScore[sIdx] = 0
-
-	h := &gmAStarHeap{}
-	heap.Init(h)
-	heap.Push(h, gmAStarItem{
-		idx: int32(sIdx),
-		g:   0,
-		f:   math.Hypot(float64(gx-sx), float64(gy-sy)),
-	})
-
-	const maxIter = 45000
-	iter := 0
-	for h.Len() > 0 && iter < maxIter {
-		iter++
-		cur := heap.Pop(h).(gmAStarItem)
-		ci := int(cur.idx)
-		if ci == gIdx {
-			break
-		}
-		if cur.g > gScore[ci]+1e-6 {
-			continue
-		}
-		cx, cy := ci%cw, ci/cw
-		pIdx := parent[ci]
-		var prevDX, prevDY int
-		if pIdx >= 0 {
-			prevDX = cx - int(pIdx)%cw
-			prevDY = cy - int(pIdx)/cw
-		}
-
-		for d := 0; d < 8; d++ {
-			nx, ny := cx+d8DX[d], cy+d8DY[d]
-			if nx < 1 || nx >= cw-1 || ny < 1 || ny >= ch-1 {
-				continue
-			}
-			ni := ny*cw + nx
-			c := baseCost[ni]
-			if c >= 1e6 {
-				continue
-			}
-			// Encourage sharing already-routed road corridors for clean T-merges.
-			if rt := routedTier[ni]; rt > 0 && !waterCell[ni] {
-				if int(rt) <= tier {
-					c *= 0.45
-				} else {
-					c *= 0.65
-				}
-			}
-			stepLen := 1.0
-			if d8DX[d] != 0 && d8DY[d] != 0 {
-				stepLen = math.Sqrt2
-			}
-			// Heading continuity penalty keeps Tier-1 highways straight instead of hairpin zig-zags.
-			turnPen := 0.0
-			if pIdx >= 0 && (d8DX[d] != prevDX || d8DY[d] != prevDY) {
-				if tier == 1 {
-					turnPen = 0.95
-				} else {
-					turnPen = 0.24
-				}
-			}
-			// Extra penalty for entering water obliquely vs straight.
-			if waterCell[ni] && !waterCell[ci] {
-				c += 4.0
-			}
-
-			ng := cur.g + stepLen*c + turnPen
-			if ng < gScore[ni] {
-				gScore[ni] = ng
-				parent[ni] = int32(ci)
-				heur := math.Hypot(float64(gx-nx), float64(gy-ny)) * 0.92
-				heap.Push(h, gmAStarItem{idx: int32(ni), g: ng, f: ng + heur})
-			}
-		}
-	}
-
-	if parent[gIdx] < 0 {
-		return []vec.Vec2{start, end}
-	}
-
-	var rev []vec.Vec2
-	for cur := int32(gIdx); cur >= 0; cur = parent[cur] {
-		cx, cy := int(cur)%cw, int(cur)/cw
-		rev = append(rev, vec.V2(float64(cx)*gmCellSize+2.0, float64(cy)*gmCellSize+2.0))
-		if cur == int32(sIdx) {
-			break
-		}
-	}
-	pts := gmReversePoints(rev)
-	pts[0] = start
-	pts[len(pts)-1] = end
-	return pts
 }
 
 // gmFindAcuteMergePoint checks if any existing road leg leaves hub within maxAngle of (other - hub),
@@ -553,55 +179,58 @@ func gmFindAcuteMergePoint(hub, other vec.Vec2, existing []gmRoadPath, maxAngle 
 }
 
 // gmEliminateDoubleBranchCrossings removes unnatural meander double-crossings where a road crosses
-// the same river branch twice within 180u by keeping the direct dry chord when safe.
-func gmEliminateDoubleBranchCrossings(pts []vec.Vec2, gt *gmTerrain, waterCell []bool, cw, ch int) []vec.Vec2 {
-	if len(pts) < 12 {
-		return pts
-	}
-	type span struct {
-		start, end int
-		branch     int16
-	}
-	var spans []span
-	inSpan := false
-	curStart := 0
-	var curBr int16
-	for i, pt := range pts {
-		sx := clampInt(int(pt.X)/2, 0, gt.SW-1)
-		sy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
-		br := gt.RiverBranch2u[sy*gt.SW+sx]
-		isW := br > 0 && gt.sampleHeight1u(pt.X, pt.Y) < gt.WaterLevel-0.35
-		if isW && !inSpan {
-			inSpan = true
-			curStart = i
-			curBr = br
-		} else if !isW && inSpan {
-			spans = append(spans, span{start: curStart, end: i - 1, branch: curBr})
-			inSpan = false
+// the same river OR brook branch twice within ~220u by keeping the direct dry chord when safe.
+func gmEliminateDoubleBranchCrossings(pts []vec.Vec2, gt *gmTerrain, waterKind []uint8, cw, ch int) []vec.Vec2 {
+	for iter := 0; iter < 4 && len(pts) >= 10; iter++ {
+		type span struct {
+			start, end int
+			branch     int16
 		}
-	}
-	if inSpan {
-		spans = append(spans, span{start: curStart, end: len(pts) - 1, branch: curBr})
-	}
-	if len(spans) < 2 {
-		return pts
-	}
-	// If two consecutive spans cross the same river branch within 45 samples (~180u), shortcut between
-	// just before the first span and just after the second span if the straight chord is mostly dry.
-	for i := 0; i+1 < len(spans); i++ {
-		if spans[i].branch != spans[i+1].branch {
-			continue
+		var spans []span
+		inSpan := false
+		curStart := 0
+		var curBr int16
+		for i, pt := range pts {
+			sx := clampInt(int(pt.X)/2, 0, gt.SW-1)
+			sy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
+			br := gt.RiverBranch2u[sy*gt.SW+sx]
+			isW := br != 0 && gt.sampleHeight1u(pt.X, pt.Y) < gt.WaterLevel-0.25
+			if isW && !inSpan {
+				inSpan = true
+				curStart = i
+				curBr = br
+			} else if !isW && inSpan {
+				spans = append(spans, span{start: curStart, end: i - 1, branch: curBr})
+				inSpan = false
+			}
 		}
-		if spans[i+1].start-spans[i].end > 45 {
-			continue
+		if inSpan {
+			spans = append(spans, span{start: curStart, end: len(pts) - 1, branch: curBr})
 		}
-		a := maxInt(0, spans[i].start-2)
-		b := minInt(len(pts)-1, spans[i+1].end+2)
-		if gmChordMostlyDry(pts[a], pts[b], gt) {
-			out := make([]vec.Vec2, 0, len(pts))
-			out = append(out, pts[:a+1]...)
-			out = append(out, pts[b:]...)
-			return out
+		if len(spans) < 2 {
+			return pts
+		}
+		shortened := false
+		for i := 0; i+1 < len(spans); i++ {
+			if spans[i].branch != spans[i+1].branch {
+				continue
+			}
+			if spans[i+1].start-spans[i].end > 55 {
+				continue
+			}
+			a := maxInt(0, spans[i].start-2)
+			b := minInt(len(pts)-1, spans[i+1].end+2)
+			if gmChordMostlyDry(pts[a], pts[b], gt) {
+				out := make([]vec.Vec2, 0, len(pts))
+				out = append(out, pts[:a+1]...)
+				out = append(out, pts[b:]...)
+				pts = out
+				shortened = true
+				break
+			}
+		}
+		if !shortened {
+			break
 		}
 	}
 	return pts
@@ -625,17 +254,29 @@ func gmChordMostlyDry(a, b vec.Vec2, gt *gmTerrain) bool {
 	return wet <= 1
 }
 
-// gmSnapToNearbyBridge snaps a road crossing within radius of an existing bridge onto its approaches.
-func gmSnapToNearbyBridge(pts []vec.Vec2, bridges []mapfmt.BridgeSpec, snapR float64) []vec.Vec2 {
+// gmSnapToNearbyBridge snaps any road crossing that enters the full 2D corridor of an existing
+// bridge (checked against the entire bridge segment, not just its midpoint!) cleanly onto that
+// bridge's dry approach leads and deck centerline.
+func gmSnapToNearbyBridge(pts []vec.Vec2, bridges []mapfmt.BridgeSpec, snapPad float64) []vec.Vec2 {
 	if len(bridges) == 0 || len(pts) < 4 {
 		return pts
 	}
 	for _, br := range bridges {
+		span := br.EndPos.Sub(br.StartPos)
+		spanLen := span.Len()
+		if spanLen < 4.0 {
+			continue
+		}
+		dir := span.Scale(1.0 / spanLen)
 		mid := br.StartPos.Lerp(br.EndPos, 0.5)
+		hitR := br.Width*0.5 + snapPad
+		clearR := br.Width*0.5 + snapPad + 10.0
+
 		bestI := -1
-		bestD := snapR
+		bestD := hitR
 		for i, pt := range pts {
-			if d := pt.Dist(mid); d < bestD {
+			d, _ := gmDistPointToSegT(pt, br.StartPos, br.EndPos)
+			if d < bestD {
 				bestD = d
 				bestI = i
 			}
@@ -643,34 +284,86 @@ func gmSnapToNearbyBridge(pts []vec.Vec2, bridges []mapfmt.BridgeSpec, snapR flo
 		if bestI < 0 {
 			continue
 		}
-		// Find entry and exit indices outside bridge radius.
-		spanHalf := br.StartPos.Dist(br.EndPos)*0.5 + 14.0
+		// Walk outward from bestI until cleanly outside the bridge's extended envelope.
 		i0 := bestI
-		for i0 > 0 && pts[i0].Dist(mid) < spanHalf {
+		for i0 > 0 {
+			d, _ := gmDistPointToSegT(pts[i0], br.StartPos, br.EndPos)
+			if d >= clearR {
+				break
+			}
 			i0--
 		}
 		i1 := bestI
-		for i1 < len(pts)-1 && pts[i1].Dist(mid) < spanHalf {
+		for i1 < len(pts)-1 {
+			d, _ := gmDistPointToSegT(pts[i1], br.StartPos, br.EndPos)
+			if d >= clearR {
+				break
+			}
 			i1++
 		}
-		// Match direction along bridge.
+		// Only snap through the bridge if the road actually crosses from one end side to the other.
+		s0 := pts[i0].Sub(mid).Dot(dir)
+		s1 := pts[i1].Sub(mid).Dot(dir)
+		if s0*s1 > 0 && math.Abs(s0) > spanLen*0.35 && math.Abs(s1) > spanLen*0.35 {
+			continue
+		}
 		pA, pB := br.StartPos, br.EndPos
+		leadDir := dir
 		if pts[i0].DistSq(pB) < pts[i0].DistSq(pA) {
 			pA, pB = pB, pA
+			leadDir = dir.Neg()
 		}
-		out := make([]vec.Vec2, 0, len(pts))
+		leadA := pA.Sub(leadDir.Scale(10.0))
+		leadB := pB.Add(leadDir.Scale(10.0))
+		out := make([]vec.Vec2, 0, len(pts)+4)
 		out = append(out, pts[:i0+1]...)
-		out = append(out, pA, pB)
+		out = append(out, leadA, pA, pB, leadB)
 		out = append(out, pts[i1:]...)
-		return out
+		pts = out
 	}
 	return pts
 }
 
-// extractBridgesAndFordsForPath scans a resampled road polyline for deep water crossings and emits
-// real 3D segmented BridgeSpecs (highway=20u concrete viaduct, country=16u steel-truss), leaving
-// gt.Heights untouched beneath the bridge so water flows continuously underneath!
-func (rn *gmRoadNetwork) extractBridgesAndFordsForPath(pts []vec.Vec2, tier int, gh *geomorphHydro, gt *gmTerrain, cfg RefineConfig) []vec.Vec2 {
+// gmBridgeOBBsOverlap performs an exact 2D Separating Axis Theorem (SAT) overlap test between
+// a candidate bridge rectangle (aStart..aEnd, half-width aHalfW) and an existing BridgeSpec,
+// inflated by pad on all sides so two bridges never physically intersect or collide.
+func gmBridgeOBBsOverlap(aStart, aEnd vec.Vec2, aHalfW float64, b mapfmt.BridgeSpec, pad float64) bool {
+	aSpan := aEnd.Sub(aStart)
+	aLen := aSpan.Len()
+	bSpan := b.EndPos.Sub(b.StartPos)
+	bLen := bSpan.Len()
+	if aLen < 1.0 || bLen < 1.0 {
+		return false
+	}
+	aDir := aSpan.Scale(1.0 / aLen)
+	aPerp := vec.V2(-aDir.Y, aDir.X)
+	bDir := bSpan.Scale(1.0 / bLen)
+	bPerp := vec.V2(-bDir.Y, bDir.X)
+
+	aCenter := aStart.Lerp(aEnd, 0.5)
+	bCenter := b.StartPos.Lerp(b.EndPos, 0.5)
+	aHL := aLen*0.5 + pad
+	aHW := aHalfW + pad
+	bHL := bLen*0.5 + pad
+	bHW := b.Width*0.5 + pad
+
+	delta := bCenter.Sub(aCenter)
+	axes := [4]vec.Vec2{aDir, aPerp, bDir, bPerp}
+	for _, ax := range axes {
+		projA := math.Abs(ax.Dot(aDir))*aHL + math.Abs(ax.Dot(aPerp))*aHW
+		projB := math.Abs(ax.Dot(bDir))*bHL + math.Abs(ax.Dot(bPerp))*bHW
+		if math.Abs(delta.Dot(ax)) > projA+projB {
+			return false
+		}
+	}
+	return true
+}
+
+// extractBridgesAndFordsForPath scans a resampled road polyline for wet channel crossings and emits
+// class-consistent crossing structures (rc.FordMaxDepth decides splash ford vs 3D BridgeSpec —
+// zero arbitrary span-length downgrade cliffs!), keeping bridges strictly interior to the corridor
+// and pairwise 2D-OBB disjoint with all existing bridges.
+func (rn *gmRoadNetwork) extractBridgesAndFordsForPath(pts []vec.Vec2, rc gmRoadClass, gh *geomorphHydro, gt *gmTerrain, cfg RefineConfig) []vec.Vec2 {
 	if len(pts) < 4 {
 		return pts
 	}
@@ -678,18 +371,34 @@ func (rn *gmRoadNetwork) extractBridgesAndFordsForPath(pts []vec.Vec2, tier int,
 	isWet := make([]bool, len(pts))
 	depthAt := make([]float64, len(pts))
 	for i, pt := range pts {
-		h := gt.sampleHeight1u(pt.X, pt.Y)
-		d := wl - h
+		d := wl - gt.sampleHeight1u(pt.X, pt.Y)
+		// Also probe half-step toward neighbors so narrow 6u brooks never slip between 4u samples!
+		if i+1 < len(pts) {
+			mp := pt.Lerp(pts[i+1], 0.5)
+			if dm := wl - gt.sampleHeight1u(mp.X, mp.Y); dm > d {
+				d = dm
+			}
+		}
 		depthAt[i] = d
 		if d > 0.34 {
 			isWet[i] = true
 		}
 	}
 
-	// Merge tiny 1-2 sample dry islands inside a single wide channel crossing.
-	for i := 1; i+1 < len(isWet); i++ {
-		if !isWet[i] && isWet[i-1] && isWet[i+1] {
-			isWet[i] = true
+	// Merge narrow mid-river sandbars/eyots (< 28u = <= 7 samples at 4u) between consecutive wet
+	// spans on the same road so one continuous viaduct spans cleanly bank-to-bank over tiny shoals!
+	for i := 0; i < len(isWet); i++ {
+		if !isWet[i] {
+			continue
+		}
+		j := i + 1
+		for j < len(isWet) && !isWet[j] {
+			j++
+		}
+		if j < len(isWet) && j-i <= 8 {
+			for k := i + 1; k < j; k++ {
+				isWet[k] = true
+			}
 		}
 	}
 
@@ -710,6 +419,7 @@ func (rn *gmRoadNetwork) extractBridgesAndFordsForPath(pts []vec.Vec2, tier int,
 		return pts
 	}
 
+	priorBridgeCount := len(rn.Bridges)
 	out := make([]vec.Vec2, 0, len(pts))
 	cursor := 0
 	for _, sp := range spans {
@@ -721,75 +431,125 @@ func (rn *gmRoadNetwork) extractBridgesAndFordsForPath(pts []vec.Vec2, tier int,
 			}
 		}
 
-		// Shallow meadow brooks on country gravel tracks become smooth wet gravel splash fords!
-		if tier == 2 && maxDepth <= 0.54 {
+		// Class-consistent crossing rule: if channel depth <= rc.FordMaxDepth, grade a smooth splash ford!
+		if rc.FordMaxDepth > 0 && maxDepth <= rc.FordMaxDepth {
 			mid := pts[(sp.i0+sp.i1)/2]
-			dir := pts[minInt(len(pts)-1, sp.i1+1)].Sub(pts[maxInt(0, sp.i0-1)]).Norm()
-			gt.carveSplashFord(mid, dir, math.Max(12.0, pts[sp.i0].Dist(pts[sp.i1])*0.5+6.0), 7.5, 0.42)
+			dir := pts[minInt(len(pts)-1, sp.i1+1)].Sub(pts[maxInt(0, sp.i0-1)])
+			if dir.LenSq() < 1e-4 {
+				dir = vec.V2(1, 0)
+			} else {
+				dir = dir.Norm()
+			}
+			gt.carveSplashFord(mid, dir, math.Max(12.0, pts[sp.i0].Dist(pts[sp.i1])*0.5+6.0), rc.HalfWidth+2.0, 0.42)
 			continue
 		}
 
-		// Pull abutment anchors firmly onto dry gentle ground on both banks (~8-12u behind waterline)
-		// so XL units (radius 5.5u) roll cleanly off the deck with zero steep bank-lip cliff!
+		style := rc.BridgeStyle
+		width := rc.BridgeWidth
+		hp := rc.BridgeHP
+		halfW := width * 0.5
+
+		// Pull BOTH abutment anchors back along the polyline just until the ENTIRE 2D bridge
+		// cross-section [-halfW, +halfW] sits firmly on dry ground (>= wl + 0.40), clamping strictly
+		// inside [cursor+1 .. len(pts)-2] so a bridge never overshoots a road endpoint!
 		aIdx := sp.i0
-		for steps := 0; aIdx > 0 && (steps < 3 || gt.sampleHeight1u(pts[aIdx].X, pts[aIdx].Y) < wl+0.48); steps++ {
+		bIdx := sp.i1
+		livePerp := func(ai, bi int) vec.Vec2 {
+			d := pts[bi].Sub(pts[ai])
+			if d.LenSq() < 1e-4 {
+				d = pts[minInt(len(pts)-1, sp.i1+2)].Sub(pts[maxInt(0, sp.i0-2)])
+			}
+			if d.LenSq() < 1e-4 {
+				return vec.V2(0, 1)
+			}
+			d = d.Norm()
+			return vec.V2(-d.Y, d.X)
+		}
+		minA := minInt(sp.i0, cursor+1)
+		maxB := maxInt(sp.i1, len(pts)-2)
+		for steps := 0; aIdx > minA && (steps < 2 || gmCrossSectionMinElev(gt, pts[aIdx], livePerp(aIdx, bIdx), halfW+0.5) < wl+0.40); steps++ {
 			aIdx--
-			if steps > 9 {
+			if steps >= 18 {
 				break
 			}
 		}
-		bIdx := sp.i1
-		for steps := 0; bIdx < len(pts)-1 && (steps < 3 || gt.sampleHeight1u(pts[bIdx].X, pts[bIdx].Y) < wl+0.48); steps++ {
+		for steps := 0; bIdx < maxB && (steps < 2 || gmCrossSectionMinElev(gt, pts[bIdx], livePerp(aIdx, bIdx), halfW+0.5) < wl+0.40); steps++ {
 			bIdx++
-			if steps > 9 {
+			if steps >= 18 {
 				break
 			}
 		}
 
 		startPos := pts[aIdx]
 		endPos := pts[bIdx]
-		spanLen := startPos.Dist(endPos)
-		mid := startPos.Lerp(endPos, 0.5)
-		// Only emit a 3D bridge if it genuinely spans real water at its midpoint; otherwise grade a splash ford!
-		if spanLen < 14.0 || gt.sampleHeight1u(mid.X, mid.Y) >= wl-0.22 {
-			dir := endPos.Sub(startPos)
-			if dir.LenSq() < 1e-4 {
-				dir = vec.V2(1, 0)
-			} else {
-				dir = dir.Norm()
+		// If an oblique bank still leaves an abutment corner in water, march that abutment cleanly
+		// along the chord onto dry ground (never past the map interior margin or road endpoints).
+		if ch := endPos.Sub(startPos); ch.LenSq() > 1.0 {
+			cDir := ch.Norm()
+			cPerp := vec.V2(-cDir.Y, cDir.X)
+			for ext := 0; ext < 10 && gmCrossSectionMinElev(gt, startPos, cPerp, halfW+0.5) < wl+0.35; ext++ {
+				cand := startPos.Sub(cDir.Scale(2.0))
+				if !gmInsideMap(cand, gt.W, gt.H, 10.0) || cand.Dist(pts[0]) < 8.0 {
+					break
+				}
+				startPos = cand
 			}
-			gt.carveSplashFord(mid, dir, math.Max(10.0, spanLen*0.5+4.0), 10.5, 0.36)
+			for ext := 0; ext < 10 && gmCrossSectionMinElev(gt, endPos, cPerp, halfW+0.5) < wl+0.35; ext++ {
+				cand := endPos.Add(cDir.Scale(2.0))
+				if !gmInsideMap(cand, gt.W, gt.H, 10.0) || cand.Dist(pts[len(pts)-1]) < 8.0 {
+					break
+				}
+				endPos = cand
+			}
+		}
+		spanLen := startPos.Dist(endPos)
+		// Sample across the ENTIRE bridge chord (not just exact midpoint u=0.5!) so asymmetric
+		// brook/river crossings never get falsely skipped when the channel lies off-center.
+		maxSpanDepth := 0.0
+		nProbe := maxInt(6, int(math.Ceil(spanLen/2.0)))
+		for pk := 0; pk <= nProbe; pk++ {
+			pp := startPos.Lerp(endPos, float64(pk)/float64(nProbe))
+			if dp := wl - gt.sampleHeight1u(pp.X, pp.Y); dp > maxSpanDepth {
+				maxSpanDepth = dp
+			}
+		}
+		if spanLen < 10.0 || maxSpanDepth <= 0.28 {
 			continue
 		}
 
-		// Check if an already-emitted bridge covers this exact span.
-		dup := false
-		for _, existing := range rn.Bridges {
-			em := existing.StartPos.Lerp(existing.EndPos, 0.5)
-			if em.Dist(mid) < 22.0 {
-				dup = true
+		// Hard 2D OBB non-overlap invariant: never emit a bridge whose footprint intersects or crowds
+		// an existing bridge from an earlier road! Instead cleanly splice onto it so both roads share it.
+		overlapIdx := -1
+		for ei := 0; ei < priorBridgeCount; ei++ {
+			if gmBridgeOBBsOverlap(startPos, endPos, halfW, rn.Bridges[ei], 3.0) {
+				overlapIdx = ei
 				break
 			}
 		}
-		if dup {
+		if overlapIdx >= 0 {
+			ex := rn.Bridges[overlapIdx]
+			pA, pB := ex.StartPos, ex.EndPos
+			if startPos.DistSq(pB) < startPos.DistSq(pA) {
+				pA, pB = pB, pA
+			}
+			if aIdx >= cursor {
+				out = append(out, pts[cursor:aIdx+1]...)
+			}
+			exLen := pA.Dist(pB)
+			nSub := maxInt(2, int(math.Ceil(exLen/4.0)))
+			for k := 0; k <= nSub; k++ {
+				out = append(out, pA.Lerp(pB, float64(k)/float64(nSub)))
+			}
+			cursor = bIdx + 1
 			continue
 		}
 
-		// Build 3D segmented BridgeSpec (straight chord, cambered deck above WaterLevel).
-		style := "highway"
-		width := 20.0
-		hp := 1500.0
-		if tier == 2 {
-			style = "country"
-			width = 16.0
-			hp = 900.0
-		}
+		// Build 3D segmented BridgeSpec (straight chord, cambered deck above full-width bank heights).
 		br := buildGeomorphBridgeSpec(len(rn.Bridges)+1, style, width, hp, startPos, endPos, gt)
 		rn.Bridges = append(rn.Bridges, br)
 
-		// Grade wide dry approach embankments behind startPos and endPos (strictly outside water!)
-		gmGradeBridgeApproach(gt, startPos, startPos.Sub(endPos).Norm(), br.DeckZStart, width*0.5+4.0, 20.0)
-		gmGradeBridgeApproach(gt, endPos, endPos.Sub(startPos).Norm(), br.DeckZEnd, width*0.5+4.0, 20.0)
+		// Unified 2D bridge-local earthwork: clears terrain under deck soffit & grades full-width abutment aprons!
+		gmApplyBridgeCorridorEarthwork(gt, br)
 
 		// Replace curved water span in road polyline with straight chord matching bridge deck.
 		if aIdx >= cursor {
@@ -807,14 +567,46 @@ func (rn *gmRoadNetwork) extractBridgesAndFordsForPath(pts []vec.Vec2, tier int,
 	return out
 }
 
+func gmCrossSectionMinElev(gt *gmTerrain, center, perp vec.Vec2, halfW float64) float64 {
+	minH := math.Inf(1)
+	for _, f := range [5]float64{-1.0, -0.5, 0.0, 0.5, 1.0} {
+		p := center.Add(perp.Scale(f * halfW))
+		if h := gt.sampleHeight1u(p.X, p.Y); h < minH {
+			minH = h
+		}
+	}
+	return minH
+}
+
+func gmCrossSectionElevStats(gt *gmTerrain, center, perp vec.Vec2, halfW float64) (meanH, maxH float64) {
+	maxH = math.Inf(-1)
+	sum := 0.0
+	for _, f := range [5]float64{-1.0, -0.5, 0.0, 0.5, 1.0} {
+		p := center.Add(perp.Scale(f * halfW))
+		h := gt.sampleHeight1u(p.X, p.Y)
+		sum += h
+		if h > maxH {
+			maxH = h
+		}
+	}
+	return sum / 5.0, maxH
+}
+
 func buildGeomorphBridgeSpec(id int, style string, width, hp float64, startPos, endPos vec.Vec2, gt *gmTerrain) mapfmt.BridgeSpec {
 	wl := gt.WaterLevel
 	span := endPos.Sub(startPos)
 	spanLen := span.Len()
 	angle := math.Atan2(span.Y, span.X)
+	dir := span.Scale(1.0 / math.Max(1e-6, spanLen))
+	perp := vec.V2(-dir.Y, dir.X)
+	halfW := width * 0.5
 
-	zStart := math.Max(gt.sampleHeight1u(startPos.X, startPos.Y), wl+0.85)
-	zEnd := math.Max(gt.sampleHeight1u(endPos.X, endPos.Y), wl+0.85)
+	// Sample full-width cross-section heights so sloped banks never sit higher than the deck abutment.
+	meanS, maxS := gmCrossSectionElevStats(gt, startPos, perp, halfW)
+	meanE, maxE := gmCrossSectionElevStats(gt, endPos, perp, halfW)
+	zStart := math.Max(vec.Lerp(meanS, maxS, 0.65)+0.08, wl+0.90)
+	zEnd := math.Max(vec.Lerp(meanE, maxE, 0.65)+0.08, wl+0.90)
+
 	// Clamp excessive bank elevation delta so deck slope always stays gently drivable (< GentleMaxSlope).
 	maxDelta := math.Max(0.8, spanLen*0.14)
 	if zStart-zEnd > maxDelta {
@@ -863,8 +655,75 @@ func buildGeomorphBridgeSpec(id int, style string, width, hp float64, startPos, 
 	}
 }
 
-// gmGradeBridgeApproach grades a smooth, XL-passable dry bank embankment behind an abutment
-// without creating any steep step cliff at the waterline or raising underwater riverbed cells.
+// gmApplyBridgeCorridorEarthwork enforces the unified 2D bridge-terrain contract in bridge-local
+// (along, across) coordinates:
+//  1. Under the bridge span (0 < along < L): excavates any bank earth poking above the deck soffit
+//     (deckZ - 0.68) across the full bridge width so terrain never clips diagonally through the deck.
+//  2. Behind both abutments (along <= 0, along >= L): grades a flush full-width dry embankment prism
+//     matching DeckZStart/DeckZEnd - 0.04 and blends smoothly over 20u into surrounding ground.
+func gmApplyBridgeCorridorEarthwork(gt *gmTerrain, br mapfmt.BridgeSpec) {
+	span := br.EndPos.Sub(br.StartPos)
+	spanLen := span.Len()
+	if spanLen < 4.0 {
+		return
+	}
+	dir := span.Scale(1.0 / spanLen)
+	perp := vec.V2(-dir.Y, dir.X)
+	halfW := br.Width * 0.5
+
+	deckAt := func(u float64) float64 {
+		u = vec.Clamp(u, 0, 1)
+		base := br.DeckZStart*(1.0-u) + br.DeckZEnd*u
+		arch := 4.0 * u * (1.0 - u) * math.Max(0, br.CrownZ-0.5*(br.DeckZStart+br.DeckZEnd))
+		return base + arch
+	}
+
+	// Pass 1: Grade smooth full-width dry approach embankments behind both abutments first
+	// so any Laplacian smoothing spillover toward the span is cleanly trimmed by Pass 2 below.
+	gmGradeBridgeApproach(gt, br.StartPos, dir.Neg(), br.DeckZStart-0.05, halfW+2.0, 20.0)
+	gmGradeBridgeApproach(gt, br.EndPos, dir, br.DeckZEnd-0.05, halfW+2.0, 20.0)
+
+	// Pass 2: Clear any bank earth protruding above deck soffit underneath the span [0..spanLen]
+	// while keeping the exact abutment lips (edgeDist <= 1.5u) firmly above water!
+	padSpan := halfW + 4.5
+	wl := gt.WaterLevel
+	minX := clampInt(int(math.Floor(math.Min(br.StartPos.X, br.EndPos.X)-padSpan)), 1, gt.W-2)
+	maxX := clampInt(int(math.Ceil(math.Max(br.StartPos.X, br.EndPos.X)+padSpan)), 1, gt.W-2)
+	minY := clampInt(int(math.Floor(math.Min(br.StartPos.Y, br.EndPos.Y)-padSpan)), 1, gt.H-2)
+	maxY := clampInt(int(math.Ceil(math.Max(br.StartPos.Y, br.EndPos.Y)+padSpan)), 1, gt.H-2)
+
+	for y := minY; y <= maxY; y++ {
+		row := y * gt.W
+		for x := minX; x <= maxX; x++ {
+			rel := vec.V2(float64(x)-br.StartPos.X, float64(y)-br.StartPos.Y)
+			along := rel.Dot(dir)
+			if along < 0.0 || along > spanLen {
+				continue
+			}
+			lat := math.Abs(rel.Dot(perp))
+			if lat > padSpan {
+				continue
+			}
+			u := along / spanLen
+			dz := deckAt(u)
+			edgeDist := math.Min(along, spanLen-along)
+			clearance := vec.Lerp(0.08, 0.68, vec.Smoothstep(0.0, 3.5, edgeDist))
+			ceiling := dz - clearance
+			if edgeDist <= 1.5 {
+				ceiling = math.Max(ceiling, wl+0.15)
+			}
+			cur := float64(gt.Heights[row+x])
+			if cur > ceiling {
+				wLat := 1.0 - vec.Smoothstep(halfW+0.8, padSpan, lat)
+				gt.Heights[row+x] = float32(vec.Lerp(cur, ceiling, wLat))
+			}
+		}
+	}
+}
+
+// gmGradeBridgeApproach grades a smooth, XL-passable dry bank embankment behind an abutment,
+// constructing a solid full-width dry abutment pad right behind the deck face so oblique bank
+// corners never expose a water gap, while never filling open river channels outside the pier.
 func gmGradeBridgeApproach(gt *gmTerrain, anchor, awayDir vec.Vec2, targetZ, halfW, length float64) {
 	perp := vec.V2(-awayDir.Y, awayDir.X)
 	wl := gt.WaterLevel
@@ -879,7 +738,7 @@ func gmGradeBridgeApproach(gt *gmTerrain, anchor, awayDir vec.Vec2, targetZ, hal
 		for x := minX; x <= maxX; x++ {
 			rel := vec.V2(float64(x)-anchor.X, float64(y)-anchor.Y)
 			along := rel.Dot(awayDir)
-			if along < 0.0 || along > length {
+			if along < -1.0 || along > length {
 				continue
 			}
 			lat := math.Abs(rel.Dot(perp))
@@ -887,13 +746,23 @@ func gmGradeBridgeApproach(gt *gmTerrain, anchor, awayDir vec.Vec2, targetZ, hal
 				continue
 			}
 			cur := float64(gt.Heights[row+x])
-			if cur < wl+0.05 {
+			// Inside the immediate full-width abutment pier pad (along in [-1, 6], |lat| <= halfW),
+			// always raise shallow bank/waterline pixels into a solid dry embankment meeting targetZ!
+			inPierPad := along >= -1.0 && along <= 6.5 && lat <= halfW
+			if !inPierPad && cur < wl+0.05 {
 				continue
 			}
-			wAlong := 1.0 - vec.Smoothstep(4.0, length, along)
-			wLat := 1.0 - vec.Smoothstep(halfW, padW, lat)
+			wAlong := 1.0 - vec.Smoothstep(4.0, length, math.Max(0, along))
+			wLat := 1.0 - vec.Smoothstep(halfW-0.5, padW, lat)
 			w := wAlong * wLat
-			if w > 0.01 {
+			if inPierPad {
+				pierZ := math.Max(wl+0.32, targetZ)
+				pierW := 1.0 - vec.Smoothstep(3.5, 6.5, math.Max(0, along))
+				wEff := math.Max(w*0.88, pierW*(1.0-vec.Smoothstep(halfW-1.5, halfW, lat)))
+				if wEff > 0.01 {
+					gt.Heights[row+x] = float32(vec.Lerp(cur, pierZ, wEff))
+				}
+			} else if w > 0.01 {
 				gt.Heights[row+x] = float32(vec.Lerp(cur, targetZ, w*0.85))
 			}
 		}
@@ -938,13 +807,14 @@ func gmGradeBridgeApproach(gt *gmTerrain, anchor, awayDir vec.Vec2, targetZ, hal
 }
 
 // connectPlayableIslands ensures every large playable river-trunk island is tied to a nearby hub/road
-// via either a bridge or its island-access gravel ford.
-func (rn *gmRoadNetwork) connectPlayableIslands(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, cw, ch int, baseCost []float64, routedTier []uint8, waterCell []bool, cfg RefineConfig) {
+// via the lightest registered road class (gravel country bridge or splash ford).
+func (rn *gmRoadNetwork) connectPlayableIslands(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, env *gmRoadAStarEnv, cfg RefineConfig) {
+	gravelCI := len(env.classes) - 1
+	rc := env.classes[gravelCI]
 	for _, isl := range gh.Islands {
 		if !isl.Playable {
 			continue
 		}
-		// Find nearest zone hub to the island.
 		bestZ := -1
 		bestD := math.Inf(1)
 		for i, z := range zl.Zones {
@@ -956,115 +826,30 @@ func (rn *gmRoadNetwork) connectPlayableIslands(gh *geomorphHydro, zl *gmZoneLay
 		if bestZ < 0 || bestD < 25.0 {
 			continue
 		}
-		pts := gmRouteRoadAStar(zl.Zones[bestZ].HubPos, isl.Center, 2, cw, ch, baseCost, routedTier, waterCell)
-		if len(pts) < 2 {
+		pts, _, ok := env.route(zl.Zones[bestZ].HubPos, isl.Center, gravelCI)
+		if !ok || len(pts) < 2 {
 			continue
 		}
-		pts = gmResamplePolyline(gmFilletPolyline(gmSimplifyRoadDry(pts, gt, 5.5), 10.0, 4), 4.0)
-		pts = rn.extractBridgesAndFordsForPath(pts, 2, gh, gt, cfg)
+		pts = gmEliminateDoubleBranchCrossings(pts, gt, env.waterKind, env.cw, env.ch)
+		pts = gmSnapToNearbyBridge(pts, rn.Bridges, 28.0)
+		pts = gmResamplePolyline(gmFilletPolyline(gmSimplifyRoadDry(pts, gt, rc.SimplifyEps), rc.FilletRadius, rc.FilletSteps), 4.0)
+		prevBridgeCnt := len(rn.Bridges)
+		pts = rn.extractBridgesAndFordsForPath(pts, rc, gh, gt, cfg)
+		for bi := prevBridgeCnt; bi < len(rn.Bridges); bi++ {
+			env.markBridge(rn.Bridges[bi], gt)
+		}
+		env.markRoad(pts, uint8(rc.Rank))
 		rn.Roads = append(rn.Roads, gmRoadPath{
-			Tier:     2,
+			Tier:     rc.Rank,
+			ClassID:  rc.ID,
+			MaskCode: rc.MaskCode,
 			Points:   pts,
-			HalfW:    5.5,
-			Surface:  SurfGravelRoad,
+			HalfW:    rc.HalfWidth,
+			Surface:  rc.Surface,
 			FromZone: bestZ,
 			ToZone:   -1,
 			IsSpur:   true,
 		})
-	}
-}
-
-// addOffmapHighwayStubs extends 1-3 outer arterial highways cleanly to the map edge so the road
-// network feels connected to the outside abandoned world.
-func (rn *gmRoadNetwork) addOffmapHighwayStubs(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, cw, ch int, baseCost []float64, routedTier []uint8, waterCell []bool, p GenerateParams, cfg RefineConfig, rng *splitMixRNG) {
-	W, H := float64(gt.W), float64(gt.H)
-	targetStubs := clampInt(1+int(math.Round(p.RoadAmount*2.0)), 1, 3)
-
-	type edgeCand struct {
-		zoneID int
-		edgePt vec.Vec2
-		dir    vec.Vec2
-		dist   float64
-	}
-	var cands []edgeCand
-	for i, z := range zl.Zones {
-		// Find closest map edge from this zone's hub.
-		dL, dR := z.HubPos.X, W-z.HubPos.X
-		dT, dB := z.HubPos.Y, H-z.HubPos.Y
-		minD := dL
-		ep := vec.V2(4.0, z.HubPos.Y)
-		dir := vec.V2(-1, 0)
-		if dR < minD {
-			minD = dR
-			ep = vec.V2(W-4.0, z.HubPos.Y)
-			dir = vec.V2(1, 0)
-		}
-		if dT < minD {
-			minD = dT
-			ep = vec.V2(z.HubPos.X, 4.0)
-			dir = vec.V2(0, -1)
-		}
-		if dB < minD {
-			minD = dB
-			ep = vec.V2(z.HubPos.X, H-4.0)
-			dir = vec.V2(0, 1)
-		}
-		if minD > math.Min(W, H)*0.30 {
-			continue
-		}
-		// Reject map-edge endpoints that fall into open estuary bay or deep lakes.
-		cx := clampInt(int(ep.X/gmCellSize), 0, cw-1)
-		cy := clampInt(int(ep.Y/gmCellSize), 0, ch-1)
-		if baseCost[cy*cw+cx] >= 1e6 || gt.sampleHeight1u(ep.X, ep.Y) < gt.WaterLevel+0.35 {
-			continue
-		}
-		cands = append(cands, edgeCand{zoneID: i, edgePt: ep, dir: dir, dist: minD})
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if math.Abs(cands[i].dist-cands[j].dist) > 1e-3 {
-			return cands[i].dist < cands[j].dist
-		}
-		return cands[i].zoneID < cands[j].zoneID
-	})
-
-	usedDir := make([]vec.Vec2, 0, targetStubs)
-	for _, c := range cands {
-		if len(rn.BorderCheckpoints) >= targetStubs {
-			break
-		}
-		// Spread stubs across different map sides.
-		dupSide := false
-		for _, ud := range usedDir {
-			if ud.Dot(c.dir) > 0.7 && c.edgePt.Dist(zl.Zones[c.zoneID].HubPos) > 0 {
-				dupSide = true
-				break
-			}
-		}
-		if dupSide {
-			continue
-		}
-		pts := gmRouteRoadAStar(zl.Zones[c.zoneID].HubPos, c.edgePt, 1, cw, ch, baseCost, routedTier, waterCell)
-		if len(pts) < 2 {
-			continue
-		}
-		pts = gmResamplePolyline(gmFilletPolyline(gmSimplifyRoadDry(pts, gt, 8.0), 16.0, 4), 4.0)
-		pts = rn.extractBridgesAndFordsForPath(pts, 1, gh, gt, cfg)
-		rn.Roads = append(rn.Roads, gmRoadPath{
-			Tier:     1,
-			Points:   pts,
-			HalfW:    7.5,
-			Surface:  SurfRoad,
-			FromZone: c.zoneID,
-			ToZone:   -1,
-			IsOffmap: true,
-		})
-		// Place derelict checkpoint anchor ~36u inside map edge along stub.
-		cpPos := c.edgePt.Sub(c.dir.Scale(math.Min(38.0, c.dist*0.45)))
-		rn.BorderCheckpoints = append(rn.BorderCheckpoints, gmCheckpoint{
-			Pos: cpPos,
-			Dir: c.dir,
-		})
-		usedDir = append(usedDir, c.dir)
 	}
 }
 
@@ -1286,37 +1071,51 @@ func (rn *gmRoadNetwork) gradeAndPaintRoads(gt *gmTerrain, p GenerateParams, cfg
 		}
 	}
 
-	// Pass 2: Paint road surfaces onto gt.Surfaces (gravel first, asphalt on top so highways dominate junctions).
-	for _, passTier := range []int{2, 1} {
-		for _, rp := range rn.Roads {
-			if rp.Tier != passTier || len(rp.Points) < 2 {
-				continue
-			}
-			halfW := rp.HalfW
-			for i := 0; i+1 < len(rp.Points); i++ {
-				a, b := rp.Points[i], rp.Points[i+1]
-				cx0 := clampInt(int(math.Floor(math.Min(a.X, b.X)-halfW-2.0))/2, 0, gt.SW-1)
-				cx1 := clampInt(int(math.Ceil(math.Max(a.X, b.X)+halfW+2.0))/2, 0, gt.SW-1)
-				cy0 := clampInt(int(math.Floor(math.Min(a.Y, b.Y)-halfW-2.0))/2, 0, gt.SH-1)
-				cy1 := clampInt(int(math.Ceil(math.Max(a.Y, b.Y)+halfW+2.0))/2, 0, gt.SH-1)
-				for cy := cy0; cy <= cy1; cy++ {
-					wy := float64(cy*2) + 1.0
-					for cx := cx0; cx <= cx1; cx++ {
-						idx := cy*gt.SW + cx
-						wx := float64(cx*2) + 1.0
-						if gt.sampleHeight1u(wx, wy) < wl-0.15 || gt.Surfaces[idx] == SurfWater {
-							continue
+	// Pass 2: Paint road surfaces onto gt.Surfaces (lowest-priority rank first, Rank 1 arterial on top).
+	paintOrder := make([]int, len(rn.Roads))
+	for i := range paintOrder {
+		paintOrder[i] = i
+	}
+	sort.SliceStable(paintOrder, func(i, j int) bool {
+		return rn.Roads[paintOrder[i]].Tier > rn.Roads[paintOrder[j]].Tier
+	})
+	for _, ri := range paintOrder {
+		rp := rn.Roads[ri]
+		if len(rp.Points) < 2 {
+			continue
+		}
+		halfW := rp.HalfW
+		for i := 0; i+1 < len(rp.Points); i++ {
+			a, b := rp.Points[i], rp.Points[i+1]
+			cx0 := clampInt(int(math.Floor(math.Min(a.X, b.X)-halfW-2.0))/2, 0, gt.SW-1)
+			cx1 := clampInt(int(math.Ceil(math.Max(a.X, b.X)+halfW+2.0))/2, 0, gt.SW-1)
+			cy0 := clampInt(int(math.Floor(math.Min(a.Y, b.Y)-halfW-2.0))/2, 0, gt.SH-1)
+			cy1 := clampInt(int(math.Ceil(math.Max(a.Y, b.Y)+halfW+2.0))/2, 0, gt.SH-1)
+			for cy := cy0; cy <= cy1; cy++ {
+				wy := float64(cy*2) + 1.0
+				for cx := cx0; cx <= cx1; cx++ {
+					idx := cy*gt.SW + cx
+					wx := float64(cx*2) + 1.0
+					if gt.sampleHeight1u(wx, wy) < wl-0.15 || gt.Surfaces[idx] == SurfWater {
+						continue
+					}
+					d, _ := gmDistPointToSegT(vec.V2(wx, wy), a, b)
+					if d <= halfW {
+						if rp.Tier == 1 || gt.Surfaces[idx] != SurfRoad {
+							gt.Surfaces[idx] = rp.Surface
 						}
-						d, _ := gmDistPointToSegT(vec.V2(wx, wy), a, b)
-						if d <= halfW {
-							if passTier == 1 || gt.Surfaces[idx] != SurfRoad {
-								gt.Surfaces[idx] = rp.Surface
+						maskCode := rp.MaskCode
+						if maskCode == 0 {
+							if rp.Tier == 1 {
+								maskCode = 1
+							} else {
+								maskCode = 2
 							}
-							if passTier == 1 {
-								rn.RoadMask2u[idx] = 1
-							} else if rn.RoadMask2u[idx] == 0 {
-								rn.RoadMask2u[idx] = 2
-							}
+						}
+						if maskCode == 1 {
+							rn.RoadMask2u[idx] = 1
+						} else if rn.RoadMask2u[idx] == 0 {
+							rn.RoadMask2u[idx] = maskCode
 						}
 					}
 				}
@@ -1390,42 +1189,6 @@ func (rn *gmRoadNetwork) rebuildBridgeMask(gt *gmTerrain) {
 }
 
 // --- Geometry & Polyline Helpers ---
-
-func gmDominantAxisAngle(zi int, zl *gmZoneLayout, edges []int) float64 {
-	if len(edges) == 0 {
-		return 0
-	}
-	// Sum 4-fold doubled angles (mod pi/2) to find natural orthogonal crossroad orientation.
-	var sx, sy float64
-	hub := zl.Zones[zi].HubPos
-	for _, ei := range edges {
-		e := zl.Edges[ei]
-		other := e.B
-		if other == zi {
-			other = e.A
-		}
-		d := zl.Zones[other].HubPos.Sub(hub)
-		if d.LenSq() < 1e-4 {
-			continue
-		}
-		a := math.Atan2(d.Y, d.X)
-		w := 1.0
-		if e.Tier == 1 {
-			w = 2.0
-		}
-		sx += w * math.Cos(4.0*a)
-		sy += w * math.Sin(4.0*a)
-	}
-	if sx*sx+sy*sy < 1e-6 {
-		return 0
-	}
-	ang := 0.25 * math.Atan2(sy, sx)
-	// Snap gently toward cardinal 0° when within 12° for crisp visual architecture.
-	if math.Abs(ang) < 12.0*math.Pi/180.0 {
-		return 0
-	}
-	return ang
-}
 
 func gmHubClearForRoundabout(gt *gmTerrain, center vec.Vec2, radius, maxSlope float64) bool {
 	if center.X < radius+24 || center.X > float64(gt.W)-radius-24 ||

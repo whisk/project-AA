@@ -201,3 +201,131 @@ func TestTelemetryFrameSpikesAndPanicDump(t *testing.T) {
 		t.Fatalf("expected panic metadata & stack persisted, got %+v", dump.Meta)
 	}
 }
+
+func TestTelemetryRetainsAllSessionLogsAndCommentedSnapshots(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Create two separate sessions in the same second and flush both; neither should overwrite the other.
+	s1 := telemetry.NewSession(telemetry.SessionConfig{
+		Enabled:       true,
+		Dir:           tmpDir,
+		LatestFile:    "latest.json",
+		FlushInterval: time.Hour,
+		MapName:       "map_one",
+		Seed:          11,
+		Mode:          "match",
+	})
+	p1, err := s1.FlushSync("normal_exit", "")
+	if err != nil {
+		t.Fatalf("s1 FlushSync: %v", err)
+	}
+
+	s2 := telemetry.NewSession(telemetry.SessionConfig{
+		Enabled:       true,
+		Dir:           tmpDir,
+		LatestFile:    "latest.json",
+		FlushInterval: time.Hour,
+		MapName:       "map_two",
+		Seed:          22,
+		Mode:          "match",
+	})
+
+	// Capture two rapid commented F9 snapshots during s2 (same second -> collision-free -01 & -02).
+	snapID1, snapJSON1, snapPNG1 := s2.AllocateSnapshotPaths(time.Now())
+	if filepath.Dir(snapJSON1) != tmpDir || filepath.Dir(snapPNG1) != tmpDir {
+		t.Fatalf("unexpected snapshot paths: %s, %s", snapJSON1, snapPNG1)
+	}
+	saved1, err := s2.SaveSnapshot("manual_f9", telemetry.SnapshotDetails{
+		ID:             snapID1,
+		Comment:        "bridge crosses river too diagonally",
+		ScreenshotFile: filepath.Base(snapPNG1),
+		TriggerTick:    420,
+		TriggerTimeSec: 14.0,
+		Client: telemetry.ClientSnapshotContext{
+			Camera: telemetry.CameraSnapshot{X: 440, Y: 515, OrthoHeight: 72, PitchDeg: 70},
+			CursorWorld: &telemetry.CursorWorldInfo{
+				X: 442.5, Y: 512.0, Z: 4.3, RawZ: 1.2,
+				Surface: "road", OnBridge: true, BridgeID: 2, BridgeSegmentID: 202,
+			},
+			SelectedUnitIDs: []uint32{7, 8},
+		},
+	}, snapJSON1)
+	if err != nil {
+		t.Fatalf("SaveSnapshot #1: %v", err)
+	}
+
+	saved2, err := s2.SaveSnapshot("manual_f9", telemetry.SnapshotDetails{
+		Comment:        "town buildings look scattered",
+		TriggerTick:    450,
+		TriggerTimeSec: 15.0,
+	}, "")
+	if err != nil {
+		t.Fatalf("SaveSnapshot #2: %v", err)
+	}
+	if saved1 == saved2 {
+		t.Fatalf("expected distinct snapshot filenames for rapid F9 captures, got %s twice", saved1)
+	}
+
+	// ResetForNewMatch must flush s2's finished match and start a fresh persistent session file s2b!
+	s2OldPath := s2.SessionPath()
+	s2.ResetForNewMatch(33)
+	s2NewPath := s2.SessionPath()
+	if s2OldPath == s2NewPath {
+		t.Fatalf("ResetForNewMatch reused old session file %s", s2OldPath)
+	}
+	p3, err := s2.FlushSync("normal_exit", "")
+	if err != nil {
+		t.Fatalf("s2 post-reset FlushSync: %v", err)
+	}
+
+	// Verify all three distinct session files persist on disk alongside latest.json!
+	if p1 == s2OldPath || p1 == p3 || s2OldPath == p3 {
+		t.Fatalf("expected 3 unique session files, got %s, %s, %s", p1, s2OldPath, p3)
+	}
+	for _, path := range []string{p1, s2OldPath, p3, filepath.Join(tmpDir, "latest.json")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("expected retained log file %s: %v", path, err)
+		}
+	}
+
+	// Verify latest.json mirrors the newest post-reset session (seed 33), while s1 still has seed 11!
+	d1, err := telemetry.LoadDump(p1)
+	if err != nil || d1.Meta.Seed != 11 {
+		t.Fatalf("session 1 mismatch: err=%v seed=%d", err, d1.Meta.Seed)
+	}
+	dLatest, err := telemetry.LoadDump(filepath.Join(tmpDir, "latest.json"))
+	if err != nil || dLatest.Meta.Seed != 33 {
+		t.Fatalf("latest.json mismatch: err=%v seed=%d", err, dLatest.Meta.Seed)
+	}
+
+	// Verify s2's finished session log cross-links both F9 snapshots!
+	d2, err := telemetry.LoadDump(s2OldPath)
+	if err != nil {
+		t.Fatalf("LoadDump(s2OldPath): %v", err)
+	}
+	if len(d2.Meta.Snapshots) != 2 {
+		t.Fatalf("expected 2 snapshot cross-links in s2 session log, got %d", len(d2.Meta.Snapshots))
+	}
+	if d2.Meta.Snapshots[0].Comment != "bridge crosses river too diagonally" {
+		t.Fatalf("unexpected snapshot ref comment: %q", d2.Meta.Snapshots[0].Comment)
+	}
+
+	// Verify snapshot #1 round-trips comment, client context, and forward-compatible instant ClipWindow!
+	ds1, err := telemetry.LoadDump(saved1)
+	if err != nil {
+		t.Fatalf("LoadDump(saved1): %v", err)
+	}
+	if ds1.Snapshot == nil {
+		t.Fatalf("expected non-nil Snapshot block in %s", saved1)
+	}
+	if ds1.Snapshot.Comment != "bridge crosses river too diagonally" ||
+		ds1.Snapshot.ScreenshotFile != filepath.Base(snapPNG1) ||
+		ds1.Snapshot.ClipWindow.Mode != "instant" ||
+		ds1.Snapshot.ClipWindow.StartTick != 420 ||
+		ds1.Snapshot.ClipWindow.EndTick != 420 ||
+		ds1.Snapshot.Client.CursorWorld == nil ||
+		!ds1.Snapshot.Client.CursorWorld.OnBridge ||
+		ds1.Snapshot.Client.CursorWorld.BridgeID != 2 {
+		t.Fatalf("snapshot #1 fields mismatch: %+v", ds1.Snapshot)
+	}
+}
