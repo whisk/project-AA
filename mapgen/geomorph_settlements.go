@@ -90,6 +90,7 @@ type gmSettlements struct {
 	Protected      []gmBox2D
 	BuildingBoxes  []gmBox2D
 	Enclaves       []gmEnclave
+	GeodesicField  *gmGeodesicField // exact post-HQ, post-road multi-class geodesic field reused by Stage 9
 	NextObsID      int
 	BuildingsCount int
 	RuinsCount     int
@@ -100,14 +101,16 @@ type gmSettlements struct {
 }
 
 // buildGeomorphSettlements executes Stage 8 of the standalone "geomorph" generator:
-//   - Places opposing HQs, paired neutral factories (each framed by 2-5 adjacent industrial buildings),
-//     concrete/weathered-asphalt plazas aligned to orthogonal town crossroads, and sector flags
+//   - Places opposing HQs first (nudged gently along their own dry terraces to balance early expansion rings),
+//     then recomputes the exact post-HQ, post-road multi-class geodesic field and re-pairs factories/flags
+//   - Places paired neutral factories (each framed by 2-5 adjacent industrial buildings),
+//     concrete/weathered-asphalt plazas aligned to orthogonal town crossroads, and geodesic-balanced sector flags
 //   - Calibrates building degradation exactly to WreckAmount (0.0 -> 100% intact, 0.5 -> ~25% ruined,
 //     1.0 -> 100% non-factory buildings collapsed to ruins/foundations)
 //   - Enforces >= 14.5u XL vehicle clearance between every building pair and clear of roundabouts/bridges
 //   - Places terrain-adaptive secluded hidden spots (woods, rocks, deserts, playable river islands) with
 //     the 50% no-road / 30% gravel spur / 20% asphalt spur distribution and boosted powerup/artifact priority.
-func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, rn *gmRoadNetwork, p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *gmSettlements {
+func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, rn *gmRoadNetwork, initGF *gmGeodesicField, initTargets *gmObjectiveTargets, p GenerateParams, cfg RefineConfig, rng *splitMixRNG) *gmSettlements {
 	st := &gmSettlements{
 		Sectors:   make([]mapfmt.SectorSpec, len(zl.Zones)),
 		Spots:     make(map[string]vec.Vec2),
@@ -294,7 +297,77 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 		return "ruin"
 	}
 
-	// --- 1. Place HQs, Factories, Town Plazas, Buildings, and Sector Flags per Zone ---
+	// --- 1A. Seat HQs FIRST on their dry terraces, gently biased to equalize early expansion rings ---
+	var hq0Pos, hq1Pos vec.Vec2
+	hq0Pos = zl.Zones[zl.HQ0].HubPos
+	hq1Pos = zl.Zones[zl.HQ1].HubPos
+	for zi, z := range zl.Zones {
+		if z.HomePlayer < 0 {
+			continue
+		}
+		hub := z.HubPos
+		axisAng := 0.0
+		if cr, ok := crByZone[zi]; ok {
+			axisAng = cr.AxisAngle
+		}
+		_, hasRoundabout := rbByZone[zi]
+		dirCenter := mapCenter.Sub(hub)
+		if dirCenter.LenSq() < 1.0 {
+			dirCenter = vec.V2(1, 0)
+		} else {
+			dirCenter = dirCenter.Norm()
+		}
+		if !hasRoundabout {
+			gmPaintTownPlaza(gt, rn, hub, 20.0, axisAng, SurfConcrete, p.Vegetation, rng)
+		}
+		prefDir := dirCenter.Scale(-1)
+		bias := 0.0
+		if initTargets != nil {
+			if z.HomePlayer == 0 && initTargets.HQ0PrefDir.LenSq() > 1e-4 {
+				prefDir = initTargets.HQ0PrefDir
+				bias = initTargets.HQ0Bias
+			} else if z.HomePlayer == 1 && initTargets.HQ1PrefDir.LenSq() > 1e-4 {
+				prefDir = initTargets.HQ1PrefDir
+				bias = initTargets.HQ1Bias
+			}
+		}
+		minR := 4.0
+		if hasRoundabout {
+			minR = 30.0
+		}
+		hqPos := gmFindHQPadNear(hub, prefDir, bias, minR, 34.0, z.Poly, gt, rn, st, cfg, 9.0, initGF)
+		hqBox := gmBox2D{Center: hqPos, HalfW: 9.0, HalfH: 9.0, Angle: axisAng}
+		apronDir := hub.Sub(hqPos)
+		if apronDir.LenSq() < 1.0 {
+			apronDir = dirCenter
+		} else {
+			apronDir = apronDir.Norm()
+		}
+		apronBox := gmBox2D{Center: hqPos.Add(apronDir.Scale(15.0)), HalfW: 11.5, HalfH: 11.5, Angle: axisAng}
+		paintBuildingPad(hqBox, "building")
+		st.BuildingBoxes = append(st.BuildingBoxes, hqBox)
+		st.Protected = append(st.Protected, hqBox, apronBox)
+		st.HQs = append(st.HQs, mapfmt.HQSpec{
+			Player:   z.HomePlayer,
+			SectorID: zi,
+			Pos:      hqPos,
+		})
+		if z.HomePlayer == 0 {
+			hq0Pos = hqPos
+		} else if z.HomePlayer == 1 {
+			hq1Pos = hqPos
+		}
+	}
+
+	// Recompute exact multi-class geodesic field from the FINAL HQ positions over exact roads & 3D bridges,
+	// and re-pair neutral factories + compute exact Factory/Flag arrival-time targets!
+	exactGF := computeMultiClassGeodesicField(
+		gt.Heights, gt.Surfaces, rn.Bridges, gt.W, gt.H, gt.WaterLevel, hq0Pos, hq1Pos, cfg,
+	)
+	exactTargets := rebalancePostRoadObjectives(zl, gt, rn, exactGF, p, rng, true)
+	st.GeodesicField = exactGF
+
+	// --- 1B. Place Factories, Town Plazas, Buildings, and Geodesic-Balanced Sector Flags per Zone ---
 	for zi, z := range zl.Zones {
 		hub := z.HubPos
 		axisAng := 0.0
@@ -309,12 +382,11 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			dirCenter = dirCenter.Norm()
 		}
 
-		// Use pre-road continuous settlement sizing decided in Stage 4 (0=wilderness, 1-2=outpost, 3-8=town)
-		// so the road network and settlements stay 100% consistent!
+		// Use continuous settlement sizing (0=wilderness, 1-2=outpost, 3-8=town)
 		targetBuildings := z.PlannedBuildings
 
-		// Paint concrete or weathered-asphalt plaza around factory/multi-building hubs (skipping roundabouts).
-		if !hasRoundabout && (z.HasFactory || z.HomePlayer >= 0 || targetBuildings >= 3) {
+		// Paint concrete or weathered-asphalt plaza around factory/multi-building hubs (skipping roundabouts & HQs already painted).
+		if z.HomePlayer < 0 && !hasRoundabout && (z.HasFactory || targetBuildings >= 3) {
 			plazaR := 20.0
 			if z.HasFactory || targetBuildings >= 5 {
 				plazaR = 26.0
@@ -326,32 +398,21 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			gmPaintTownPlaza(gt, rn, hub, plazaR, axisAng, plazaSurf, p.Vegetation, rng)
 		}
 
-		// 1A. Seat HQ or Factory with a wide clear 22u rollout apron.
+		// Seat Factory with a wide clear 22u rollout apron and geodesic arrival-time equalization.
 		var facPos vec.Vec2
-		if z.HomePlayer >= 0 {
-			hqPos := gmFindDryPadNear(hub, dirCenter.Scale(-1), 6.0, 32.0, z.Poly, gt, rn, st, cfg, 9.0, rng)
-			hqBox := gmBox2D{Center: hqPos, HalfW: 9.0, HalfH: 9.0, Angle: axisAng}
-			apronDir := hub.Sub(hqPos)
-			if apronDir.LenSq() < 1.0 {
-				apronDir = dirCenter
-			} else {
-				apronDir = apronDir.Norm()
-			}
-			apronBox := gmBox2D{Center: hqPos.Add(apronDir.Scale(15.0)), HalfW: 11.5, HalfH: 11.5, Angle: axisAng}
-			paintBuildingPad(hqBox, "building")
-			st.BuildingBoxes = append(st.BuildingBoxes, hqBox)
-			st.Protected = append(st.Protected, hqBox, apronBox)
-			st.HQs = append(st.HQs, mapfmt.HQSpec{
-				Player:   z.HomePlayer,
-				SectorID: zi,
-				Pos:      hqPos,
-			})
-		} else if z.HasFactory {
+		if z.HomePlayer < 0 && z.HasFactory {
 			minR := 10.0
 			if hasRoundabout {
 				minR = 32.0
 			}
-			facPos = gmFindDryPadNear(hub, dirCenter.Scale(-1), minR, 44.0, z.Poly, gt, rn, st, cfg, 8.5, rng)
+			if exactTargets != nil && exactTargets.HasFactoryTarget[zi] {
+				facPos = gmFindBalancedFactoryPadNear(
+					hub, minR, 54.0, z.Poly, gt, rn, st, cfg, 8.5,
+					exactGF, exactTargets.FactorySide[zi], exactTargets.FactoryTargetOwn[zi], exactTargets.FactoryTargetOpp[zi],
+				)
+			} else {
+				facPos = gmFindDryPadNear(hub, dirCenter.Scale(-1), minR, 44.0, z.Poly, gt, rn, st, cfg, 8.5, rng)
+			}
 			facBox := gmBox2D{Center: facPos, HalfW: 8.0, HalfH: 8.0, Angle: axisAng}
 			apronDir := hub.Sub(facPos)
 			if apronDir.LenSq() < 1.0 {
@@ -469,7 +530,7 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			}
 		}
 
-		// 1C. Place sector Flag for all non-HQ zones with clear capture pad.
+		// 1C. Place sector Flag for all non-HQ zones with clear capture pad & geodesic arrival-time equalization.
 		hasFlag := z.HomePlayer < 0
 		flagPos := hub
 		if hasFlag {
@@ -477,7 +538,13 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			if hasRoundabout {
 				minR = 29.0
 			}
-			flagPos = gmFindDryPadNear(hub, dirCenter, minR, 42.0, z.Poly, gt, rn, st, cfg, 6.0, rng)
+			hasTarget := exactTargets != nil && exactTargets.HasFlagTarget[zi]
+			fSide, fTargetT := 0, 0.0
+			if hasTarget {
+				fSide = exactTargets.FlagSide[zi]
+				fTargetT = exactTargets.FlagTargetT[zi]
+			}
+			flagPos = gmFindBalancedFlagPadNear(hub, dirCenter, minR, 66.0, z.Poly, gt, rn, st, cfg, 6.0, exactGF, hasTarget, fSide, fTargetT)
 			st.Protected = append(st.Protected, gmBox2D{
 				Center: flagPos,
 				HalfW:  8.0,
@@ -880,6 +947,168 @@ func gmFindDryPadNear(center, prefDir vec.Vec2, minR, maxR float64, poly []vec.V
 		}
 	}
 	return center
+}
+
+// gmFindHQPadNear picks a dry reachable HQ pad on the HQ's terrace, nudged gently along prefDir*bias
+// so Blue and Red early expansion rings start evenly balanced without leaving the natural terrace.
+func gmFindHQPadNear(center, prefDir vec.Vec2, bias, minR, maxR float64, poly []vec.Vec2, gt *gmTerrain, rn *gmRoadNetwork, st *gmSettlements, cfg RefineConfig, clearance float64, gf *gmGeodesicField) vec.Vec2 {
+	bestPt := center
+	bestScore := math.Inf(1)
+	found := false
+	wantProj := bias * 24.0 // positive pulls toward early ring, negative pulls gently back
+
+	for r := minR; r <= maxR; r += 5.0 {
+		for k := 0; k < 16; k++ {
+			ang := float64(k) * (2.0 * math.Pi / 16.0)
+			pt := center.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
+			if len(poly) >= 3 && !gmPointInPoly(pt, poly) {
+				continue
+			}
+			if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, clearance) {
+				continue
+			}
+			if gf != nil && !gf.IsReachable(pt) {
+				continue
+			}
+			proj := pt.Sub(center).Dot(prefDir)
+			sc := math.Abs(proj-wantProj) + 0.18*r
+			if !found || sc < bestScore {
+				bestScore = sc
+				bestPt = pt
+				found = true
+			}
+		}
+	}
+	if found {
+		return bestPt
+	}
+	return gmFindDryPadNear(center, prefDir.Scale(-1), minR, maxR+10.0, poly, gt, rn, st, cfg, clearance, nil)
+}
+
+// gmFindBalancedFactoryPadNear selects a valid dry reachable factory pad inside poly whose exact
+// post-road multi-class geodesic travel times (t0, t1) best match the paired target arrival times.
+func gmFindBalancedFactoryPadNear(
+	center vec.Vec2,
+	minR, maxR float64,
+	poly []vec.Vec2,
+	gt *gmTerrain,
+	rn *gmRoadNetwork,
+	st *gmSettlements,
+	cfg RefineConfig,
+	clearance float64,
+	gf *gmGeodesicField,
+	side int,
+	targetOwn, targetOpp float64,
+) vec.Vec2 {
+	bestPt := center
+	bestScore := math.Inf(1)
+	found := false
+
+	for r := minR; r <= maxR; r += 5.5 {
+		for k := 0; k < 16; k++ {
+			ang := float64(k) * (2.0 * math.Pi / 16.0)
+			pt := center.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
+			if len(poly) >= 3 && !gmPointInPoly(pt, poly) {
+				continue
+			}
+			if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, clearance) {
+				continue
+			}
+			t0, t1, ok := gf.SamplePair(pt)
+			if !ok {
+				continue
+			}
+			var sc float64
+			switch side {
+			case 0: // Blue half factory
+				sc = 2.4*math.Abs(t0-targetOwn) + 0.85*math.Abs(t1-targetOpp) + 0.14*r
+				if t0 >= t1*0.92 {
+					sc += 260.0 // preserve strict Blue half classification!
+				}
+			case 1: // Red half factory
+				sc = 2.4*math.Abs(t1-targetOwn) + 0.85*math.Abs(t0-targetOpp) + 0.14*r
+				if t1 >= t0*0.92 {
+					sc += 260.0 // preserve strict Red half classification!
+				}
+			default: // Contested central factory
+				sc = 3.0*math.Abs(t0-t1) + 0.12*r
+				if t0 < t1*0.92 || t1 < t0*0.92 {
+					sc += 180.0
+				}
+			}
+			if !found || sc < bestScore {
+				bestScore = sc
+				bestPt = pt
+				found = true
+			}
+		}
+	}
+	if found {
+		return bestPt
+	}
+	return gmFindDryPadNear(center, vec.V2(1, 0), minR, maxR, poly, gt, rn, st, cfg, clearance, nil)
+}
+
+// gmFindBalancedFlagPadNear selects a valid dry reachable capture-flag pad inside poly whose exact
+// post-road multi-class geodesic travel time best matches targetT (when targeted), while naturally
+// staying near the town/crossroads hub and strictly rejecting unreachable cliff pockets.
+func gmFindBalancedFlagPadNear(
+	center, prefDir vec.Vec2,
+	minR, maxR float64,
+	poly []vec.Vec2,
+	gt *gmTerrain,
+	rn *gmRoadNetwork,
+	st *gmSettlements,
+	cfg RefineConfig,
+	clearance float64,
+	gf *gmGeodesicField,
+	hasTarget bool,
+	side int,
+	targetT float64,
+) vec.Vec2 {
+	bestPt := center
+	bestScore := math.Inf(1)
+	found := false
+
+	for r := minR; r <= maxR; r += 5.5 {
+		for k := 0; k < 20; k++ {
+			ang := float64(k) * (2.0 * math.Pi / 20.0)
+			pt := center.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
+			if len(poly) >= 3 && !gmPointInPoly(pt, poly) {
+				continue
+			}
+			if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, clearance) {
+				continue
+			}
+			t0, t1, ok := gf.SamplePair(pt)
+			if !ok {
+				continue
+			}
+			var sc float64
+			if hasTarget {
+				switch side {
+				case 0:
+					sc = 2.6*math.Abs(t0-targetT) + 0.14*r
+				case 1:
+					sc = 2.6*math.Abs(t1-targetT) + 0.14*r
+				default:
+					sc = 2.6*math.Abs(t0-t1) + 0.14*r
+				}
+			} else {
+				// Non-targeted zone: prefer close to hub and gently aligned with prefDir.
+				sc = r - 0.15*pt.Sub(center).Dot(prefDir)
+			}
+			if !found || sc < bestScore {
+				bestScore = sc
+				bestPt = pt
+				found = true
+			}
+		}
+	}
+	if found {
+		return bestPt
+	}
+	return gmFindDryPadNear(center, prefDir, minR, maxR, poly, gt, rn, st, cfg, clearance, nil)
 }
 
 func gmIsSpotDryAndClear(pt vec.Vec2, gt *gmTerrain, rn *gmRoadNetwork, st *gmSettlements, cfg RefineConfig, clearance float64) bool {

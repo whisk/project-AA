@@ -115,14 +115,22 @@ func generateGeomorphMap(p GenerateParams, spec presetSpec, cfg RefineConfig) (*
 
 	evalBatch(macros[:fullK])
 
-	// Safety fallback batches if top fullK had any hard validation error, factory half/kind mismatch,
-	// or weak real-terrain factory timing parity (< 0.72)!
-	maxRetries := 3
+	// Safety fallback batches:
+	//   - Up to maxFairRetries batches when fairness is below our 0.90 tournament target
+	//   - Up to maxHardRetries batches when any hard validation error or factory half/kind mismatch remains
+	maxFairRetries := 2
+	maxHardRetries := 4
 	if p.Width*p.Height >= 2048*1536 {
-		maxRetries = 1
+		maxFairRetries = 1
+		maxHardRetries = 2
 	}
 	batchStart := fullK
-	for retries := 0; retries < maxRetries && best != nil && (best.errCount > 0 || best.fairness.HalfMismatch > 0 || best.fairness.KindMismatch > 0 || best.fairness.FactoryParity < 0.72) && batchStart < len(macros); retries++ {
+	for retries := 0; retries < maxHardRetries && best != nil && batchStart < len(macros); retries++ {
+		hardFail := best.errCount > 0 || best.fairness.HalfMismatch > 0 || best.fairness.KindMismatch > 0
+		fairFail := retries < maxFairRetries && best.fairness.Score < 0.90
+		if !hardFail && !fairFail {
+			break
+		}
 		batchEnd := minInt(len(macros), batchStart+maxInt(5, fullK))
 		evalBatch(macros[batchStart:batchEnd])
 		batchStart = batchEnd
@@ -173,6 +181,8 @@ func generateGeomorphMap(p GenerateParams, spec presetSpec, cfg RefineConfig) (*
 		"powerupCount":       p.PowerupCount,
 		"fairnessScore":      round3(best.fairness.Score),
 		"factoryParity":      round3(best.fairness.FactoryParity),
+		"reachParity":        round3(best.fairness.ReachParity),
+		"flagParity":         round3(best.fairness.FlagParity),
 		"blueFactories":      best.fairness.BlueFactories,
 		"contestedFactories": best.fairness.ContestedFactories,
 		"redFactories":       best.fairness.RedFactories,
@@ -190,7 +200,14 @@ func generateGeomorphMap(p GenerateParams, spec presetSpec, cfg RefineConfig) (*
 func synthesizeGeomorphCandidate(mc *gmMacroCandidate, p GenerateParams, cfg RefineConfig) gmFullCandidate {
 	rng := newRNG(mc.seed, mc.rngState^0x7c3e55)
 	gh := mc.gh
-	zl := mc.zl
+	zl := &gmZoneLayout{
+		Zones:      append([]gmZone(nil), mc.zl.Zones...),
+		Edges:      mc.zl.Edges,
+		Adj:        mc.zl.Adj,
+		HQ0:        mc.zl.HQ0,
+		HQ1:        mc.zl.HQ1,
+		MacroScore: mc.zl.MacroScore,
+	}
 
 	// Stages 5–6: 1u Catmull-Rom + UberFBM2D + Fluvial Terraces + Bathymetry + 2u TWI Soils
 	tTer := time.Now()
@@ -202,9 +219,16 @@ func synthesizeGeomorphCandidate(mc *gmMacroCandidate, p GenerateParams, cfg Ref
 	rn := buildGeomorphRoads(gh, zl, gt, p, cfg, rng)
 	rdMS := float64(time.Since(tRd).Microseconds()) / 1000.0
 
-	// Stage 8: Terrace Compounds, Multi-Building Factory Plazas, Flags & 50/30/20 Hidden Enclaves
+	// Stage 7.5: Post-road multi-class geodesic field & objective equalization targets for Stage 8!
 	tSt := time.Now()
-	st := buildGeomorphSettlements(gh, zl, gt, rn, p, cfg, rng)
+	initGF := computeMultiClassGeodesicField(
+		gt.Heights, gt.Surfaces, rn.Bridges, gt.W, gt.H, gt.WaterLevel,
+		zl.Zones[zl.HQ0].HubPos, zl.Zones[zl.HQ1].HubPos, cfg,
+	)
+	initTargets := rebalancePostRoadObjectives(zl, gt, rn, initGF, p, rng, false)
+
+	// Stage 8: Geodesic-Balanced HQs/Factories/Flags, Terrace Compounds & 50/30/20 Hidden Enclaves
+	st := buildGeomorphSettlements(gh, zl, gt, rn, initGF, initTargets, p, cfg, rng)
 	stMS := float64(time.Since(tSt).Microseconds()) / 1000.0
 
 	// Stage 9: Paired Vehicles, Calibrated Battlegrounds, Geomorphic Rocks, 6-Species Trees, Reeds & Bushes
@@ -256,7 +280,7 @@ func synthesizeGeomorphCandidate(mc *gmMacroCandidate, p GenerateParams, cfg Ref
 	fair := evaluateRealTerrainFairness(pkg, cfg)
 	valMS := float64(time.Since(tVal).Microseconds()) / 1000.0
 
-	score := 0.44*fair.Score + 0.36*fair.FactoryParity + 0.20*zl.MacroScore
+	score := 0.62*fair.Score + 0.24*fair.FactoryParity + 0.14*fair.FlagParity
 	if errCnt > 0 {
 		score -= 1000.0 * float64(errCnt)
 	}
@@ -266,8 +290,8 @@ func synthesizeGeomorphCandidate(mc *gmMacroCandidate, p GenerateParams, cfg Ref
 	if fair.KindMismatch > 0 {
 		score -= 220.0 * float64(fair.KindMismatch)
 	}
-	if fair.FactoryParity < 0.72 {
-		score -= 12.0 * (0.72 - fair.FactoryParity)
+	if fair.MaxFacRelDiff > 0.10 {
+		score -= 3.5 * (fair.MaxFacRelDiff - 0.10)
 	}
 
 	// Collect rich feature counts for MapgenTelemetry.

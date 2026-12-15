@@ -2,6 +2,7 @@ package mapgen
 
 import (
 	"math"
+	"sort"
 
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/vec"
@@ -191,8 +192,9 @@ func buildGeomorphEcology(
 	return eco
 }
 
-// placeAbandonedVehicles places evenly paired intact claimable vehicles, prioritizing hidden
-// enclaves first and balancing remaining pairs across opposing halves of the map.
+// placeAbandonedVehicles places evenly paired intact claimable vehicles using the exact
+// post-road multi-class geodesic field (st.GeodesicField), prioritizing balanced hidden
+// enclaves first and optimally pairing remaining neutral zones by true travel time!
 func (eco *gmEcology) placeAbandonedVehicles(
 	zl *gmZoneLayout,
 	gt *gmTerrain,
@@ -206,92 +208,170 @@ func (eco *gmEcology) placeAbandonedVehicles(
 	rng *splitMixRNG,
 ) {
 	roster := []string{"scout_buggy", "light_tank", "medium_tank", "artillery", "heavy_tank"}
-	hq0 := zl.Zones[zl.HQ0].HubPos
-	hq1 := zl.Zones[zl.HQ1].HubPos
-	axis := hq1.Sub(hq0)
-	if axis.LenSq() < 1.0 {
-		axis = vec.V2(1, 0)
-	} else {
-		axis = axis.Norm()
-	}
-	mid := hq0.Lerp(hq1, 0.5)
+	gf := st.GeodesicField
 
-	tryPlaceNear := func(center vec.Vec2, minR, maxR float64, vType string) bool {
-		for tries := 0; tries < 40; tries++ {
+	// Picks the valid dry reachable vehicle spot near center whose geodesic arrival time
+	// best matches targetT (side 0=Blue, 1=Red, 2=Contested center).
+	tryPlaceNearTarget := func(center vec.Vec2, minR, maxR float64, vType string, side int, targetT float64) bool {
+		var bestPt vec.Vec2
+		bestScore := math.Inf(1)
+		found := false
+		for tries := 0; tries < 48; tries++ {
 			r := rng.Range(minR, maxR)
 			ang := rng.Range(0, 2*math.Pi)
 			pt := center.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
 			if !isDryGentle(pt, cfg.GentleMaxSlope*1.15) || inProtected(pt, 5.0) || solidHash.collides(pt, 3.8, 3.5) {
 				continue
 			}
-			eco.AbandonedVehicles = append(eco.AbandonedVehicles, mapfmt.VehicleSpec{
-				Type:  vType,
-				Pos:   pt,
-				Angle: rng.Range(0, 2*math.Pi),
-			})
-			solidHash.add(pt, 5.0)
-			st.Protected = append(st.Protected, gmBox2D{Center: pt, HalfW: 5.5, HalfH: 5.5})
-			return true
+			sc := r * 0.1
+			if gf != nil {
+				t0, t1, ok := gf.SamplePair(pt)
+				if !ok {
+					continue
+				}
+				switch side {
+				case 0:
+					sc = math.Abs(t0-targetT) + 0.12*r
+				case 1:
+					sc = math.Abs(t1-targetT) + 0.12*r
+				default:
+					sc = math.Abs(t0-t1) + 0.12*r
+				}
+			}
+			if !found || sc < bestScore {
+				bestScore = sc
+				bestPt = pt
+				found = true
+			}
 		}
-		return false
+		if !found {
+			return false
+		}
+		eco.AbandonedVehicles = append(eco.AbandonedVehicles, mapfmt.VehicleSpec{
+			Type:  vType,
+			Pos:   bestPt,
+			Angle: rng.Range(0, 2*math.Pi),
+		})
+		solidHash.add(bestPt, 5.0)
+		st.Protected = append(st.Protected, gmBox2D{Center: bestPt, HalfW: 5.5, HalfH: 5.5})
+		return true
 	}
 
-	// 1. Pair vehicles inside matched hidden enclaves first!
-	var blueEnc, redEnc []gmEnclave
+	// 1. Pair vehicles inside geodesic-matched hidden enclaves first (only if their arrival times are comparable!).
+	type encInfo struct {
+		enc    gmEnclave
+		t0, t1 float64
+	}
+	var blueEnc, redEnc []encInfo
 	for _, enc := range st.Enclaves {
-		if enc.Center.Sub(mid).Dot(axis) <= 0 {
-			blueEnc = append(blueEnc, enc)
-		} else {
-			redEnc = append(redEnc, enc)
+		if gf == nil {
+			continue
+		}
+		t0, t1, ok := gf.SamplePair(enc.Center)
+		if !ok {
+			continue
+		}
+		if t0 < t1*0.92 {
+			blueEnc = append(blueEnc, encInfo{enc: enc, t0: t0, t1: t1})
+		} else if t1 < t0*0.92 {
+			redEnc = append(redEnc, encInfo{enc: enc, t0: t0, t1: t1})
 		}
 	}
-	for i := 0; i < len(blueEnc) && i < len(redEnc) && len(eco.AbandonedVehicles)+2 <= targetVeh; i++ {
+	usedRE := make([]bool, len(redEnc))
+	for _, be := range blueEnc {
+		if len(eco.AbandonedVehicles)+2 > targetVeh {
+			break
+		}
+		bestRI := -1
+		bestRel := 0.24 // only pair enclaves if arrival times are within 24%
+		for ri, re := range redEnc {
+			if usedRE[ri] {
+				continue
+			}
+			rel := math.Abs(be.t0-re.t1) / (0.5*(be.t0+re.t1) + 80.0)
+			if rel < bestRel {
+				bestRel = rel
+				bestRI = ri
+			}
+		}
+		if bestRI < 0 {
+			continue
+		}
+		re := redEnc[bestRI]
+		sharedT := 0.5 * (be.t0 + re.t1)
 		vType := roster[1+rng.Intn(3)] // light_tank, medium_tank, artillery
-		if tryPlaceNear(blueEnc[i].Center, 12.0, 30.0, vType) {
-			if !tryPlaceNear(redEnc[i].Center, 12.0, 30.0, vType) {
-				// Keep strict even parity
+		if tryPlaceNearTarget(be.enc.Center, 12.0, 34.0, vType, 0, sharedT) {
+			if tryPlaceNearTarget(re.enc.Center, 12.0, 34.0, vType, 1, sharedT) {
+				usedRE[bestRI] = true
+			} else {
 				eco.AbandonedVehicles = eco.AbandonedVehicles[:len(eco.AbandonedVehicles)-1]
 			}
 		}
 	}
 
-	// 2. Partition remaining non-HQ zones into Blue-half, Red-half, and Central zones for paired seeding.
+	// 2. Partition reachable non-HQ zones by true geodesic side and pair optimally by travel time!
+	n := len(zl.Zones)
+	zT0 := make([]float64, n)
+	zT1 := make([]float64, n)
 	var blueZones, redZones, centerZones []int
 	for i, z := range zl.Zones {
 		if z.HomePlayer >= 0 {
 			continue
 		}
-		proj := z.HubPos.Sub(mid).Dot(axis)
-		if math.Abs(proj) < 48.0 {
-			centerZones = append(centerZones, i)
-		} else if proj < 0 {
-			blueZones = append(blueZones, i)
+		if gf != nil {
+			t0, t1, ok := gf.SamplePair(z.HubPos)
+			if !ok {
+				continue
+			}
+			zT0[i], zT1[i] = t0, t1
+			if t0 < t1*0.92 {
+				blueZones = append(blueZones, i)
+			} else if t1 < t0*0.92 {
+				redZones = append(redZones, i)
+			} else {
+				centerZones = append(centerZones, i)
+			}
 		} else {
-			redZones = append(redZones, i)
+			zT0[i] = z.HubPos.Dist(zl.Zones[zl.HQ0].HubPos)
+			zT1[i] = z.HubPos.Dist(zl.Zones[zl.HQ1].HubPos)
+			if zT0[i] < zT1[i]*0.92 {
+				blueZones = append(blueZones, i)
+			} else if zT1[i] < zT0[i]*0.92 {
+				redZones = append(redZones, i)
+			} else {
+				centerZones = append(centerZones, i)
+			}
 		}
 	}
 
-	pairs := minInt(len(blueZones), len(redZones))
-	for i := 0; i < pairs && len(eco.AbandonedVehicles)+2 <= targetVeh; i++ {
+	remPairs := (targetVeh - len(eco.AbandonedVehicles)) / 2
+	matched := matchBalancedZonePairs(blueZones, redZones, zT0, zT1, nil, minInt(remPairs, minInt(len(blueZones), len(redZones))))
+	for i, pr := range matched {
+		if len(eco.AbandonedVehicles)+2 > targetVeh {
+			break
+		}
 		vType := roster[rng.Intn(4)]
 		if i == 0 {
 			vType = roster[rng.Intn(2)] // early scout_buggy or light_tank
 		}
-		bHub := zl.Zones[blueZones[i]].HubPos
-		rHub := zl.Zones[redZones[i]].HubPos
-		if tryPlaceNear(bHub, 18.0, 58.0, vType) {
-			if !tryPlaceNear(rHub, 18.0, 58.0, vType) {
+		bi, ri := pr[0], pr[1]
+		sharedT := 0.5 * (zT0[bi] + zT1[ri])
+		if tryPlaceNearTarget(zl.Zones[bi].HubPos, 18.0, 62.0, vType, 0, sharedT) {
+			if !tryPlaceNearTarget(zl.Zones[ri].HubPos, 18.0, 62.0, vType, 1, sharedT) {
 				eco.AbandonedVehicles = eco.AbandonedVehicles[:len(eco.AbandonedVehicles)-1]
 			}
 		}
 	}
-	// If odd target or remaining quota and contested central zones exist, place heavy armor centrally.
+	// If odd target or remaining quota and contested central zones exist, place heavy armor centrally on t0==t1.
+	sort.Slice(centerZones, func(i, j int) bool {
+		return math.Abs(zT0[centerZones[i]]-zT1[centerZones[i]]) < math.Abs(zT0[centerZones[j]]-zT1[centerZones[j]])
+	})
 	for _, ci := range centerZones {
 		if len(eco.AbandonedVehicles) >= targetVeh {
 			break
 		}
 		vType := roster[2+rng.Intn(3)]
-		tryPlaceNear(zl.Zones[ci].HubPos, 18.0, 54.0, vType)
+		tryPlaceNearTarget(zl.Zones[ci].HubPos, 18.0, 58.0, vType, 2, 0)
 	}
 }
 

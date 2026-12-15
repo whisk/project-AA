@@ -425,6 +425,8 @@ type fullCandidateResult struct {
 type realFairnessReport struct {
 	Score              float64
 	FactoryParity      float64
+	ReachParity        float64
+	FlagParity         float64
 	BlueFactories      int
 	RedFactories       int
 	ContestedFactories int
@@ -694,12 +696,13 @@ func synthesizeCandidate(mc *macroCandidate, p GenerateParams, cfg RefineConfig,
 	return pkg, issues, bf.HiddenEnclaves
 }
 
-// evaluateRealTerrainFairness runs fast 4u road-speed-weighted Dijkstra from HQ0 and HQ1
-// over the actual synthesized heightmap, water, cliffs, roads, and obstacle footprints,
-// auditing factory half-count/type parity and competitive travel-time expansion symmetry.
+// evaluateRealTerrainFairness runs fast 4u multi-class data-driven Dijkstra (tracked, wheeled, robot
+// loaded from data/files/surfaces.json + physics.json) from HQ0 and HQ1 over the actual synthesized
+// heightmap, water, cliffs, hillslopes, roads, and intact 3D bridges, auditing factory half-count/type
+// parity and competitive travel-time expansion symmetry.
 func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realFairnessReport {
 	if len(pkg.Meta.HQs) < 2 {
-		return realFairnessReport{Score: 1.0, FactoryParity: 1.0}
+		return realFairnessReport{Score: 1.0, FactoryParity: 1.0, ReachParity: 1.0, FlagParity: 1.0}
 	}
 	var hq0, hq1 vec.Vec2
 	for _, hq := range pkg.Meta.HQs {
@@ -710,118 +713,17 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realF
 		}
 	}
 
-	W, H := pkg.Meta.Width, pkg.Meta.Height
-	sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
-	const step = 4
-	rw, rh := W/step, H/step
-	costGrid := make([]float64, rw*rh)
-
-	wl := pkg.Meta.WaterLevel
-	for ry := 0; ry < rh; ry++ {
-		cy := clampInt(ry*2, 0, sh-1)
-		for rx := 0; rx < rw; rx++ {
-			cx := clampInt(rx*2, 0, sw-1)
-			surf := pkg.Surfaces[cy*sw+cx]
-			if surf == SurfLava {
-				costGrid[ry*rw+rx] = 1e6
-				continue
-			}
-			if surf == SurfWater {
-				h := float64(pkg.Heights[clampInt(cy*2, 0, H-1)*W+clampInt(cx*2, 0, W-1)])
-				if wl-h > 0.46 {
-					costGrid[ry*rw+rx] = 1e6
-					continue
-				}
-				// Shallow universal wading ford (slowed to wading speed)
-				costGrid[ry*rw+rx] = 1.0 / 0.55
-				continue
-			}
-			if cellMaxSlope(pkg.Heights, W, H, cx*2, cy*2) > cfg.MaxSlope {
-				costGrid[ry*rw+rx] = 1e6
-				continue
-			}
-			switch surf {
-			case SurfRoad:
-				costGrid[ry*rw+rx] = 1.0 / 1.30
-			case SurfGravelRoad:
-				costGrid[ry*rw+rx] = 1.0 / 1.18
-			case SurfConcrete:
-				costGrid[ry*rw+rx] = 1.0 / 1.15
-			case SurfMarsh:
-				costGrid[ry*rw+rx] = 1.0 / 0.50
-			case SurfSwamp:
-				costGrid[ry*rw+rx] = 1.0 / 0.42
-			case SurfMud:
-				costGrid[ry*rw+rx] = 1.0 / 0.60
-			case SurfSand:
-				costGrid[ry*rw+rx] = 1.0 / 0.75
-			case SurfRubble:
-				costGrid[ry*rw+rx] = 1.0 / 0.70
-			case SurfScree:
-				costGrid[ry*rw+rx] = 1.0 / 0.80
-			case SurfForestFloor:
-				costGrid[ry*rw+rx] = 1.0 / 0.90
-			default:
-				costGrid[ry*rw+rx] = 1.0
-			}
-		}
-	}
-
-	// Intact 3D bridge segments span water/ravines at road speed!
-	for _, br := range pkg.Meta.Bridges {
-		segCost := 1.0 / 1.30
-		if br.Style == "country" {
-			segCost = 1.0 / 1.18
-		}
-		for _, seg := range br.Segments {
-			if seg.Destroyed {
-				continue
-			}
-			halfW := seg.Width * 0.5
-			if halfW <= 0 {
-				halfW = br.Width * 0.5
-			}
-			halfL := seg.Length * 0.5
-			if halfL <= 0 {
-				halfL = 4.5
-			}
-			poly := makeRectPoly(seg.Pos, halfL+1.0, halfW+1.0, seg.Angle)
-			r := math.Hypot(halfL+1.0, halfW+1.0) + float64(step)
-			rx0 := clampInt(int(math.Floor(seg.Pos.X-r))/step, 0, rw-1)
-			rx1 := clampInt(int(math.Ceil(seg.Pos.X+r))/step, 0, rw-1)
-			ry0 := clampInt(int(math.Floor(seg.Pos.Y-r))/step, 0, rh-1)
-			ry1 := clampInt(int(math.Ceil(seg.Pos.Y+r))/step, 0, rh-1)
-			for ry := ry0; ry <= ry1; ry++ {
-				wy := float64(ry*step) + 2.0
-				for rx := rx0; rx <= rx1; rx++ {
-					wx := float64(rx*step) + 2.0
-					if pointInConvexPoly(vec.V2(wx, wy), poly) {
-						costGrid[ry*rw+rx] = segCost
-					}
-				}
-			}
-		}
-	}
-
-	d0 := dijkstraRealGrid(costGrid, rw, rh, step, hq0)
-	d1 := dijkstraRealGrid(costGrid, rw, rh, step, hq1)
-	sampleD := func(grid []float64, pt vec.Vec2) float64 {
-		rx := clampInt(int(pt.X)/step, 0, rw-1)
-		ry := clampInt(int(pt.Y)/step, 0, rh-1)
-		v := grid[ry*rw+rx]
-		if v >= 1e5 {
-			// Check 3x3 neighborhood if point landed on a quantized edge cell.
-			for dy := -1; dy <= 1; dy++ {
-				for dx := -1; dx <= 1; dx++ {
-					nx, ny := clampInt(rx+dx, 0, rw-1), clampInt(ry+dy, 0, rh-1)
-					if grid[ny*rw+nx] < v {
-						v = grid[ny*rw+nx]
-					}
-				}
-			}
-		}
-		return v
-	}
+	gf := computeMultiClassGeodesicField(
+		pkg.Heights,
+		pkg.Surfaces,
+		pkg.Meta.Bridges,
+		pkg.Meta.Width,
+		pkg.Meta.Height,
+		pkg.Meta.WaterLevel,
+		hq0,
+		hq1,
+		cfg,
+	)
 
 	const tau = 420.0
 	var reach0, reach1 float64
@@ -829,26 +731,23 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realF
 	var flg0, flg1 []float64
 	var rep realFairnessReport
 	blueVeh, redVeh, blueRob, redRob := 0, 0, 0, 0
+	neutralFlags := 0
 
 	for _, sec := range pkg.Meta.Sectors {
 		if !sec.HasFlag {
 			continue
 		}
-		t0 := sampleD(d0, sec.FlagPos)
-		t1 := sampleD(d1, sec.FlagPos)
-		if t0 >= 1e5 || t1 >= 1e5 {
+		neutralFlags++
+		t0, t1, ok := gf.SamplePair(sec.FlagPos)
+		if !ok {
 			return realFairnessReport{Score: 0.0, HalfMismatch: 1}
 		}
 		val := 1.0
 		if sec.HasFactory {
 			val = 2.8
-			ft0 := sampleD(d0, sec.FactoryPos)
-			ft1 := sampleD(d1, sec.FactoryPos)
-			if ft0 >= 1e5 {
-				ft0 = t0
-			}
-			if ft1 >= 1e5 {
-				ft1 = t1
+			ft0, ft1, fok := gf.SamplePair(sec.FactoryPos)
+			if !fok {
+				ft0, ft1 = t0, t1
 			}
 			fac0 = append(fac0, ft0)
 			fac1 = append(fac1, ft1)
@@ -876,10 +775,16 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realF
 		reach1 += val * math.Exp(-t1/tau)
 	}
 
+	// Zero-factory guard: a playable map with neutral zones should never score 1.0 by omitting factories.
+	if neutralFlags >= 2 && len(fac0) == 0 {
+		return realFairnessReport{Score: 0.0, HalfMismatch: 1}
+	}
+
 	rep.HalfMismatch = absInt(rep.BlueFactories - rep.RedFactories)
 	rep.KindMismatch = absInt(blueVeh-redVeh) + absInt(blueRob-redRob)
 
-	reachParity := 1.0 - math.Abs(reach0-reach1)/math.Max(1e-6, reach0+reach1)*2.4
+	reachParity := vec.Clamp(1.0-math.Abs(reach0-reach1)/math.Max(1e-6, reach0+reach1)*2.4, 0, 1)
+	rep.ReachParity = reachParity
 	sort.Float64s(fac0)
 	sort.Float64s(fac1)
 	facParity := 1.0
@@ -908,10 +813,11 @@ func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realF
 			sd += math.Abs(flg0[i] - flg1[i])
 			sb += 0.5*(flg0[i]+flg1[i]) + 80.0
 		}
-		flgParity = 1.0 - (sd/sb)*2.4
+		flgParity = vec.Clamp(1.0-(sd/sb)*2.4, 0, 1)
 	}
+	rep.FlagParity = flgParity
 
-	rep.Score = vec.Clamp(0.32*vec.Clamp(reachParity, 0, 1)+0.50*rep.FactoryParity+0.18*vec.Clamp(flgParity, 0, 1), 0, 1)
+	rep.Score = vec.Clamp(0.32*rep.ReachParity+0.50*rep.FactoryParity+0.18*rep.FlagParity, 0, 1)
 	return rep
 }
 

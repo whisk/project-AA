@@ -623,3 +623,123 @@ func TestGeomorphNaturalnessAndBridgeInvariants(t *testing.T) {
 		})
 	}
 }
+
+// TestGeomorphDataDrivenMultiClassMobilityAndFairness verifies:
+//   1. Mobility profiles (tracked, wheeled, robot) load directly from data/files/surfaces.json + physics.json.
+//   2. Per-class surface impassability (e.g. wheeled speed <= 0 on marsh/swamp) blocks only that class while
+//      tracked and robot units remain able to traverse and contest the terrain.
+//   3. Geodesic-guided geomorph generation achieves strong multi-class fairness (>= 0.88) and zero
+//      factory half/kind mismatches across flat, mountainous, river, and low-road presets.
+func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
+	cfg := DefaultRefineConfig("mob_test", 1)
+	profs := loadGeomorphMobilityProfiles(cfg)
+	if profs[gmMobTracked].SurfSpeed[SurfRoad] <= profs[gmMobTracked].SurfSpeed[SurfGround] {
+		t.Fatalf("expected road speed > ground speed for tracked profile, got road=%.2f ground=%.2f",
+			profs[gmMobTracked].SurfSpeed[SurfRoad], profs[gmMobTracked].SurfSpeed[SurfGround])
+	}
+	if profs[gmMobRobot].MaxSlope <= profs[gmMobTracked].MaxSlope {
+		t.Fatalf("expected robot maxSlope > tracked maxSlope, got robot=%.2f tracked=%.2f",
+			profs[gmMobRobot].MaxSlope, profs[gmMobTracked].MaxSlope)
+	}
+	if profs[gmMobTracked].SurfSpeed[SurfWater] != 0 || profs[gmMobWheeled].SurfSpeed[SurfLava] != 0 {
+		t.Fatalf("expected water/lava impassable (0 speed)")
+	}
+
+	// Synthetic marsh-band mobility test: simulate wheeled=0 on SurfMarsh while tracked/robot remain passable.
+	const W, H = 128, 128
+	heights := make([]float32, W*H)
+	for i := range heights {
+		heights[i] = 4.0
+	}
+	sw, sh := W/2, H/2
+	surfaces := make([]uint8, sw*sh)
+	// Vertical marsh barrier down the middle (x in [56..72]).
+	for cy := 0; cy < sh; cy++ {
+		for cx := 28; cx < 36; cx++ {
+			surfaces[cy*sw+cx] = SurfMarsh
+		}
+	}
+	hq0, hq1 := vec.V2(20, 64), vec.V2(108, 64)
+	gf := computeMultiClassGeodesicField(heights, surfaces, nil, W, H, 2.0, hq0, hq1, cfg)
+	// Simulate wheeled impassability across marsh by building a cost grid where wheeled marsh speed = 0.
+	marshOnlyBlocked := make([]float64, gf.RW*gf.RH)
+	for ry := 0; ry < gf.RH; ry++ {
+		for rx := 0; rx < gf.RW; rx++ {
+			if surfaces[(ry*2)*sw+(rx*2)] == SurfMarsh {
+				marshOnlyBlocked[ry*gf.RW+rx] = 1e6
+			} else {
+				marshOnlyBlocked[ry*gf.RW+rx] = 1.0
+			}
+		}
+	}
+	gf.D0[gmMobWheeled] = dijkstraRealGridSafe(marshOnlyBlocked, gf.RW, gf.RH, gf.Step, hq0)
+	gf.D1[gmMobWheeled] = dijkstraRealGridSafe(marshOnlyBlocked, gf.RW, gf.RH, gf.Step, hq1)
+
+	// Point on Blue's side of the marsh: wheeled reaches from HQ0, NOT from HQ1 -> asymmetric penalty on t1!
+	bluePt := vec.V2(40, 64)
+	t0, t1, ok := gf.SamplePair(bluePt)
+	if !ok {
+		t.Fatalf("expected bluePt to remain reachable via tracked+robot")
+	}
+	if gf.SampleProfile(gmMobWheeled, 0, bluePt) >= 1e5 || gf.SampleProfile(gmMobWheeled, 1, bluePt) < 1e5 {
+		t.Fatalf("expected wheeled reachable from HQ0 and blocked from HQ1 across marsh barrier")
+	}
+	if t1 <= t0*1.5 {
+		t.Fatalf("expected asymmetric wheeled-block penalty to increase t1 significantly (t0=%.1f t1=%.1f)", t0, t1)
+	}
+	// Point inside the marsh itself: wheeled blocked from BOTH sides -> renormalized cleanly over tracked+robot!
+	midMarsh := vec.V2(64, 64)
+	mt0, mt1, mok := gf.SamplePair(midMarsh)
+	if !mok || math.Abs(mt0-mt1) > 12.0 {
+		t.Fatalf("expected symmetric marsh center to be reachable & balanced over tracked+robot (ok=%v t0=%.1f t1=%.1f)", mok, mt0, mt1)
+	}
+
+	// End-to-end geodesic fairness check across varied terrain regimes.
+	cases := []struct {
+		name              string
+		preset            string
+		water, mtn, roads float64
+		seed              int64
+	}{
+		{"baseline_med", "medium", 0.50, 0.50, 0.50, 2000},
+		{"high_mtn_med", "medium", 0.50, 0.85, 0.50, 10000},
+		{"wet_rivers_med", "medium", 0.85, 0.50, 0.50, 6000},
+		{"low_road_small", "small", 0.85, 0.50, 0.10, 18000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := DefaultGenerateParams(tc.preset, "abandoned_earth", tc.seed)
+			p.Generator = "geomorph"
+			p.WaterAmount = tc.water
+			p.MountainAmount = tc.mtn
+			p.MountainHeight = tc.mtn
+			p.RoadAmount = tc.roads
+			rcfg := DefaultRefineConfig(tc.name, tc.seed)
+			pkg, issues, err := GenerateMap(p, rcfg)
+			if err != nil {
+				t.Fatalf("GenerateMap failed: %v", err)
+			}
+			for _, iss := range issues {
+				if iss.Severity == "error" {
+					t.Errorf("validation error: %s", iss)
+				}
+			}
+			if len(pkg.Meta.Factories) < 2 {
+				t.Errorf("expected >= 2 neutral factories, got %d", len(pkg.Meta.Factories))
+			}
+			tele, ok := pkg.Meta.Parameters["mapgenTelemetry"].(MapgenTelemetry)
+			if !ok {
+				t.Fatalf("missing mapgenTelemetry")
+			}
+			if tele.Fairness.HalfMismatch != 0 || tele.Fairness.KindMismatch != 0 {
+				t.Errorf("factory mismatch: half=%d kind=%d", tele.Fairness.HalfMismatch, tele.Fairness.KindMismatch)
+			}
+			if tele.Fairness.Score < 0.88 {
+				t.Errorf("expected fairness >= 0.88, got %.3f (fac=%.3f reach=%.3f flg=%.3f maxDiff=%.3f)",
+					tele.Fairness.Score, tele.Fairness.FactoryParity, tele.Fairness.ReachParity, tele.Fairness.FlagParity, tele.Fairness.MaxFacRelDiff)
+			}
+			t.Logf("%s: fairness=%.3f fac=%.3f reach=%.3f flg=%.3f maxDiff=%.1f%%",
+				tc.name, tele.Fairness.Score, tele.Fairness.FactoryParity, tele.Fairness.ReachParity, tele.Fairness.FlagParity, tele.Fairness.MaxFacRelDiff*100)
+		})
+	}
+}

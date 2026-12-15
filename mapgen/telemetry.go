@@ -46,6 +46,8 @@ type MapgenTimings struct {
 type MapgenFairnessStats struct {
 	Score              float64 `json:"score"`
 	FactoryParity      float64 `json:"factoryParity"`
+	ReachParity        float64 `json:"reachParity"`
+	FlagParity         float64 `json:"flagParity"`
 	BlueFactories      int     `json:"blueFactories"`
 	ContestedFactories int     `json:"contestedFactories"`
 	RedFactories       int     `json:"redFactories"`
@@ -139,6 +141,8 @@ func ComputeMapgenTelemetry(
 		Fairness: MapgenFairnessStats{
 			Score:              round3(fair.Score),
 			FactoryParity:      round3(fair.FactoryParity),
+			ReachParity:        round3(fair.ReachParity),
+			FlagParity:         round3(fair.FlagParity),
 			BlueFactories:      fair.BlueFactories,
 			ContestedFactories: fair.ContestedFactories,
 			RedFactories:       fair.RedFactories,
