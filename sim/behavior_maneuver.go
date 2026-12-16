@@ -122,7 +122,8 @@ func (w *World) findKitePosition(u *Unit, threatPos, anchor vec.Vec2, maxLeash f
 			if maxLeash > 0 && cellPt.Dist(anchor) > maxLeash {
 				continue
 			}
-			if w.ter.SlopeAt(cellPt.X, cellPt.Y) > w.gd.Physics.MaxSlope*0.82 {
+			uDef := w.gd.Units.Units[u.TypeKey]
+			if w.ter.SlopeAt(cellPt.X, cellPt.Y) > w.gd.Physics.MaxSlopeFor(uDef.EffectiveLocomotion())*0.82 || w.ter.SurfaceAt(cellPt.X, cellPt.Y).DPS > 0 {
 				continue
 			}
 			moveD := u.Pos.Dist(cellPt)
@@ -439,7 +440,7 @@ func (w *World) driveCombatMove(u, enemy *Unit, anchor vec.Vec2, leash float64) 
 	}
 
 	uDef := w.gd.Units.Units[u.TypeKey]
-	pace := uDef.Speed * vec.Clamp(u.combatMoveSpeedFrac, 0.25, 1.0)
+	pace := uDef.Speed * vec.Clamp(u.combatMoveSpeedFrac, 0.34, 1.0)
 	if reversing {
 		w.phys.SetDrive(u.BodyID, -pace, hullAng) // SetDrive caps at -EffectiveReverseSpeed()
 	} else {
@@ -528,18 +529,19 @@ func (w *World) pickCombatMove(u, enemy *Unit, myEffRange float64, anchor vec.Ve
 		chosenPt, chosenRatio = equalPt, equalRatio
 	}
 
-	// Equal/not-worse (0.95..1.05): 25% prob, 25% speed; good (>= 1.50): 100% prob, 100% speed; linear in between.
+	// Equal/not-worse (0.95..1.05): 25% prob, ~25% ground speed; good (>= 1.50): 100% prob, 100% speed.
 	t := vec.Clamp((chosenRatio-1.05)/0.45, 0.0, 1.0)
-	frac := 0.25 + 0.75*t
-	if roll01 >= frac {
+	prob := 0.25 + 0.75*t
+	if roll01 >= prob {
 		return false
 	}
+	frac := 0.34 + 0.66*t
 
 	u.combatManeuverPhase = (u.combatManeuverPhase + 1) % 4
 	u.combatMoveTarget = chosenPt
 	u.hasCombatMove = true
 	u.combatMoveSpeedFrac = frac
-	u.combatManeuverTimer = 95
+	u.combatManeuverTimer = 125
 	return true
 }
 
@@ -603,7 +605,9 @@ func (w *World) isCombatStepSafe(u *Unit, ci int, probe vec.Vec2, reversing bool
 		return false
 	}
 	cx, cy := w.nav.WorldToCell(probe)
-	if !w.nav.Passable(ci, cx, cy) || w.ter.SlopeAt(probe.X, probe.Y) > w.gd.Physics.MaxSlope*0.78 {
+	uDef := w.gd.Units.Units[u.TypeKey]
+	maxSl := w.gd.Physics.MaxSlopeFor(uDef.EffectiveLocomotion())
+	if !w.nav.Passable(ci, cx, cy) || w.ter.SlopeAt(probe.X, probe.Y) > maxSl*0.78 || w.ter.SurfaceAt(probe.X, probe.Y).DPS > 0 {
 		return false
 	}
 	if !w.nav.HasLineOfSight(ci, u.Pos, probe) {
@@ -730,7 +734,7 @@ func (w *World) findClearLOFPosition(u, target *Unit, anchor vec.Vec2, maxLeash 
 		return vec.Vec2{}, false
 	}
 	baseAng := target.Pos.Sub(u.Pos).Angle()
-	radii := [3]float64{5.5, 11.0, 17.0}
+	radii := [4]float64{3.0, 5.5, 11.0, 17.0}
 	angOffsets := [8]float64{
 		math.Pi * 0.25, -math.Pi * 0.25,
 		math.Pi * 0.50, -math.Pi * 0.50,
@@ -756,7 +760,12 @@ func (w *World) findClearLOFPosition(u, target *Unit, anchor vec.Vec2, maxLeash 
 			if maxLeash > 0 && cellPt.Dist(anchor) > maxLeash {
 				continue
 			}
-			if w.ter.SlopeAt(cellPt.X, cellPt.Y) > w.gd.Physics.MaxSlope*0.85 {
+			uDef := w.gd.Units.Units[u.TypeKey]
+			if w.ter.SlopeAt(cellPt.X, cellPt.Y) > w.gd.Physics.MaxSlopeFor(uDef.EffectiveLocomotion())*0.85 || w.ter.SurfaceAt(cellPt.X, cellPt.Y).DPS > 0 {
+				continue
+			}
+			moveDist := u.Pos.Dist(cellPt)
+			if moveDist < 1.2 {
 				continue
 			}
 			// Avoid stacking directly onto another living vehicle
@@ -777,6 +786,12 @@ func (w *World) findClearLOFPosition(u, target *Unit, anchor vec.Vec2, maxLeash 
 			}
 			if !w.hasClearLineOfFireFromPos(u, cellPt, target) {
 				continue
+			}
+			if moveDist > 2.4 {
+				arrivalEdge := cellPt.Add(u.Pos.Sub(cellPt).Scale(2.0 / moveDist))
+				if !w.hasClearLineOfFireFromPos(u, arrivalEdge, target) {
+					continue
+				}
 			}
 			candZ := w.ter.HeightAt(cellPt.X, cellPt.Y)
 			score := (candZ-u.Z)*3.2 - u.Pos.Dist(cellPt)*0.35

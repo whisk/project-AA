@@ -616,14 +616,13 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 	}
 	bodyShape := phys.ShapeBox
 	bodyHeight := 0.0
-	bodyMaxSlope := w.gd.Physics.MaxSlope
-	if uDef.Robot {
+	bodyMaxSlope := w.gd.Physics.MaxSlopeFor(uDef.EffectiveLocomotion())
+	if uDef.IsFoot() || uDef.Robot {
 		bodyShape = phys.ShapeCircle
 		bodyHeight = 1.95
 		if typeKey == "rocket_robot" {
 			bodyHeight = 2.15
 		}
-		bodyMaxSlope = w.gd.Physics.EffectiveRobotMaxSlope()
 	}
 	bodyID := w.phys.AddBody(phys.BodySpec{
 		Static:          uDef.Static && !wreck,
@@ -641,8 +640,8 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		MaxAccel:        maxAccel,
 		MaxBrake:        maxBrake,
 		TurnRate:        turnRate,
-		Wheeled:         uDef.Wheeled,
-		Foot:            uDef.Robot && !wreck,
+		Wheeled:         uDef.IsWheeled(),
+		Foot:            (uDef.IsFoot() || uDef.Robot) && !wreck,
 		MaxSlope:        bodyMaxSlope,
 		WadeDepth:       wadeDepth,
 	})
@@ -903,6 +902,16 @@ func (w *World) Step() {
 				u.WalkBlend = math.Min(1.0, u.WalkBlend+dt*6.5)
 			} else {
 				u.WalkBlend = math.Max(0.0, u.WalkBlend-dt*7.5)
+			}
+		}
+
+		if !u.Airborne && u.Kind.IsAlive() && u.HP > 0 {
+			if surf := w.ter.SurfaceAt(u.Pos.X, u.Pos.Y); surf.DPS > 0 {
+				u.HP -= surf.DPS * dt
+				if u.HP <= 0 {
+					u.HP = 0
+					u.lastBreakCause = BreakImpact
+				}
 			}
 		}
 

@@ -592,6 +592,13 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 	}
 	sectorGrid := buildSectorBordersWithCenterBox(sectors, factories, heightsF32, surfaces, w, h, exp.Symmetry, centerSurfBox, cfg)
 
+	// Expose real riverbed terrain on shallow wading reaches (<= MaxWadeDepth), keeping SurfWater ("deep_water") only in deep channels/lakes.
+	fordMask := make([]bool, len(surfaces))
+	for i := range fordMask {
+		fordMask[i] = roadSurfMask[i] || dirtRoadSurfMask[i]
+	}
+	exposeShallowRiverbedSurfaces(heightsF32, surfaces, w, h, cfg.WaterLevel, exp.Biome, fordMask)
+
 	// Attach factories to their containing sector.
 	for i := range factories {
 		cx := clampInt(int(factories[i].Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)

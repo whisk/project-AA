@@ -1,6 +1,7 @@
 package path_test
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -326,6 +327,246 @@ func BenchmarkHPAStarCrossMap(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if _, ok := pf.FindPathImmediate(data.SizeM, vec.V2(80, 120), vec.V2(940, 900)); !ok {
 			b.Fatalf("expected reachable path")
+		}
+	}
+}
+
+// TestHPAStarTrackedAndWheeledFollowCurvedRoadOverOpenGrass reproduces the snapshot bug where a
+// tracked tank standing beside a paved road with unobstructed grass LOS to a distant down-road goal
+// bypassed HPA*/SmoothPath and cut straight across slow grass instead of snapping onto the road.
+func TestHPAStarTrackedAndWheeledFollowCurvedRoadOverOpenGrass(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	const W, H = 320, 320
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "road_follow_open_grass",
+			Width:      W,
+			Height:     H,
+			Biome:      "abandoned_earth",
+			WaterLevel: 0,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, sw*sh),
+	}
+	for i := range pkg.Heights {
+		pkg.Heights[i] = 6.0
+	}
+	roadID, _ := gd.Surfaces.SurfaceID("road")
+	// Gentle arched paved highway from (40, 64) curving up through (160, 46) to (280, 64)
+	// (intentionally crossing 32u HPA* cluster borders near y=46..64 away from 1/4 & 3/4 marks).
+	roadYAt := func(wx float64) float64 {
+		u := (wx - 160.0) / 120.0
+		return 46.0 + 18.0*u*u
+	}
+	for cy := 0; cy < sh; cy++ {
+		wy := float64(cy*2 + 1)
+		for cx := 0; cx < sw; cx++ {
+			wx := float64(cx*2 + 1)
+			if wx >= 32 && wx <= 288 {
+				ry := roadYAt(wx)
+				if wy >= ry-5.5 && wy <= ry+5.5 {
+					pkg.Surfaces[cy*sw+cx] = roadID
+				}
+			}
+		}
+	}
+
+	ter := terrain.New(pkg, gd)
+	ng := terrain.NewNavGrid(ter, nil)
+	pf := path.NewHPAStar(ng)
+	pf.Prebuild()
+
+	// Start 12u south of the road on open grass at (44, 78); goal on the road at (276, 64).
+	// Note: straight line (44,78)->(276,64) across grass has 100% clear NavGrid HasLineOfSight!
+	start := vec.V2(44, 78)
+	goal := vec.V2(276, 64)
+	if !ng.HasLineOfSight(terrain.NavS, start, goal) {
+		t.Fatalf("expected unobstructed grass LOS from start to goal in test setup")
+	}
+
+	for _, ci := range []int{terrain.NavS, terrain.NavM, terrain.NavL, terrain.NavSWheeled} {
+		wps, ok := pf.FindPathImmediateNav(ci, start, goal)
+		if !ok || len(wps) < 2 {
+			t.Fatalf("ci=%d: expected multi-waypoint road-following path, got ok=%v wps=%v", ci, ok, wps)
+		}
+		// Sample points along the returned polyline over the middle 70% of X [80..240]
+		// and verify the smoothed path stays right on the curved paved road!
+		prev := start
+		roadSamples, totalSamples := 0, 0
+		for _, wp := range wps {
+			segLen := prev.Dist(wp)
+			steps := int(segLen/2.0) + 1
+			for s := 1; s <= steps; s++ {
+				p := prev.Lerp(wp, float64(s)/float64(steps))
+				if p.X >= 85 && p.X <= 245 {
+					totalSamples++
+					cx, cy := ng.WorldToCell(p)
+					if ng.IsFastRoadCell(cx, cy) {
+						roadSamples++
+					}
+				}
+			}
+			prev = wp
+		}
+		roadFrac := float64(roadSamples) / float64(totalSamples)
+		if roadFrac < 0.95 {
+			t.Fatalf("ci=%d: expected >=95%% of mid-route on curved road, got %.1f%% (wps=%v)", ci, roadFrac*100, wps)
+		}
+	}
+}
+
+// TestHPAStarVehiclesFollowAsphaltCornersAndSBendWhileRobotsShortcut verifies both snapshot scenarios:
+//  1. 90-degree HQ asphalt road loop (~1.55x longer than cutting diagonally across open grass):
+//     tracked and wheeled vehicles follow the asphalt loop, while foot robots take their faster grass diagonal.
+//  2. Long 360u S-curving asphalt road across HPA* cluster seams: smoothed vehicle chords stay 100%
+//     locked inside the asphalt carriageway without cutting straight chords across grass bends.
+func TestHPAStarVehiclesFollowAsphaltCornersAndSBendWhileRobotsShortcut(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	roadID, _ := gd.Surfaces.SurfaceID("road")
+	concreteID, _ := gd.Surfaces.SurfaceID("concrete")
+
+	// Scenario A (Snapshot 1): HQ concrete apron at (50, 96) connected to an asphalt road going NE to
+	// a 90-degree bend at (92, 52), then SE to (148, 108), then S to goal (148, 160).
+	// Direct grass diagonal is ~117u; full asphalt road is ~178u (~1.52x distance).
+	{
+		const W, H = 256, 256
+		sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+		pkg := &mapfmt.MapPackage{
+			Meta:     mapfmt.MapMeta{Name: "hq_road_corner", Width: W, Height: H, Biome: "abandoned_earth"},
+			Heights:  make([]float32, W*H),
+			Surfaces: make([]uint8, sw*sh),
+		}
+		for i := range pkg.Heights {
+			pkg.Heights[i] = 8.0
+		}
+		segDist := func(p, a, b vec.Vec2) float64 {
+			ab := b.Sub(a)
+			l2 := ab.LenSq()
+			if l2 < 1e-6 {
+				return p.Dist(a)
+			}
+			u := vec.Clamp(p.Sub(a).Dot(ab)/l2, 0, 1)
+			return p.Dist(a.Add(ab.Scale(u)))
+		}
+		p0 := vec.V2(52, 92)
+		p1 := vec.V2(92, 52)
+		p2 := vec.V2(148, 108)
+		p3 := vec.V2(148, 164)
+		for cy := 0; cy < sh; cy++ {
+			wy := float64(cy*2 + 1)
+			for cx := 0; cx < sw; cx++ {
+				wx := float64(cx*2 + 1)
+				pt := vec.V2(wx, wy)
+				if wx >= 38 && wx <= 58 && wy >= 84 && wy <= 108 {
+					pkg.Surfaces[cy*sw+cx] = concreteID
+				} else if segDist(pt, p0, p1) <= 5.5 || segDist(pt, p1, p2) <= 5.5 || segDist(pt, p2, p3) <= 5.5 {
+					pkg.Surfaces[cy*sw+cx] = roadID
+				}
+			}
+		}
+		ter := terrain.New(pkg, gd)
+		ng := terrain.NewNavGrid(ter, nil)
+		pf := path.NewHPAStar(ng)
+		pf.Prebuild()
+
+		start := vec.V2(50, 96)
+		goal := vec.V2(148, 158)
+		roadFraction := func(wps []vec.Vec2) float64 {
+			prev := start
+			onR, tot := 0, 0
+			for _, wp := range wps {
+				steps := int(prev.Dist(wp)/1.5) + 1
+				for s := 1; s <= steps; s++ {
+					p := prev.Lerp(wp, float64(s)/float64(steps))
+					tot++
+					cx, cy := ng.WorldToCell(p)
+					if ng.IsFastRoadCell(cx, cy) {
+						onR++
+					}
+				}
+				prev = wp
+			}
+			return float64(onR) / float64(tot)
+		}
+
+		for _, ci := range []int{terrain.NavS, terrain.NavSWheeled} {
+			wps, ok := pf.FindPathImmediateNav(ci, start, goal)
+			if !ok {
+				t.Fatalf("Scenario A ci=%d unreachable", ci)
+			}
+			if frac := roadFraction(wps); frac < 0.94 {
+				t.Fatalf("Scenario A ci=%d: expected vehicle to follow 90-deg asphalt road (>=94%% on road), got %.1f%% wps=%v",
+					ci, frac*100, wps)
+			}
+		}
+		// Foot robot (0.88 grass vs 0.95 road) chooses its faster direct grass shortcut (< 50% on road)
+		footWPs, ok := pf.FindPathImmediateNav(terrain.NavXS, start, goal)
+		if !ok {
+			t.Fatalf("Scenario A foot unreachable")
+		}
+		if frac := roadFraction(footWPs); frac > 0.50 {
+			t.Fatalf("Scenario A foot: expected robot to take faster direct grass shortcut (<50%% on road), got %.1f%% wps=%v",
+				frac*100, footWPs)
+		}
+	}
+
+	// Scenario B (Snapshot 2): 380u winding S-curve asphalt road across HPA* clusters.
+	// Every smoothed segment of vehicles must stay 100% on the asphalt road (0 off-road grass chords).
+	{
+		const W, H = 512, 256
+		sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+		pkg := &mapfmt.MapPackage{
+			Meta:     mapfmt.MapMeta{Name: "s_bend_asphalt", Width: W, Height: H, Biome: "abandoned_earth"},
+			Heights:  make([]float32, W*H),
+			Surfaces: make([]uint8, sw*sh),
+		}
+		for i := range pkg.Heights {
+			pkg.Heights[i] = 8.0
+		}
+		roadY := func(wx float64) float64 {
+			// S-bend oscillating +/-24u across HPA* horizontal cluster borders y=96 and y=128
+			tPhase := (wx - 40.0) / 360.0
+			return 116.0 + 24.0*vec.Clamp(math.Sin(tPhase*2.0*math.Pi), -1, 1)
+		}
+		for cy := 0; cy < sh; cy++ {
+			wy := float64(cy*2 + 1)
+			for cx := 0; cx < sw; cx++ {
+				wx := float64(cx*2 + 1)
+				if wx >= 32 && wx <= 424 {
+					ry := roadY(wx)
+					if wy >= ry-5.5 && wy <= ry+5.5 {
+						pkg.Surfaces[cy*sw+cx] = roadID
+					}
+				}
+			}
+		}
+		ter := terrain.New(pkg, gd)
+		ng := terrain.NewNavGrid(ter, nil)
+		pf := path.NewHPAStar(ng)
+		pf.Prebuild()
+
+		start := vec.V2(44, roadY(44))
+		goal := vec.V2(404, roadY(404))
+		for _, ci := range []int{terrain.NavS, terrain.NavM, terrain.NavSWheeled} {
+			wps, ok := pf.FindPathImmediateNav(ci, start, goal)
+			if !ok || len(wps) < 3 {
+				t.Fatalf("Scenario B ci=%d: expected multi-chord S-bend path, got ok=%v wps=%v", ci, ok, wps)
+			}
+			prev := start
+			for idx, wp := range wps {
+				if !ng.IsAllFastRoadSegment(prev, wp) {
+					t.Fatalf("Scenario B ci=%d: chord %d (%v -> %v) stepped off asphalt road onto grass! full wps=%v",
+						ci, idx, prev, wp, wps)
+				}
+				prev = wp
+			}
 		}
 	}
 }

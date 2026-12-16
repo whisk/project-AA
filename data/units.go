@@ -10,6 +10,19 @@ const (
 	MovementAir    MovementClass = "air"
 )
 
+// LocomotionType classifies a unit's physical ground propulsion mechanism.
+type LocomotionType string
+
+const (
+	LocomotionFoot   LocomotionType = "foot"
+	LocomotionWheels LocomotionType = "wheels"
+	LocomotionTracks LocomotionType = "tracks"
+	LocomotionStatic LocomotionType = "static"
+)
+
+// AllMobileLocomotions lists the three mobile ground locomotion types in stable order.
+var AllMobileLocomotions = []LocomotionType{LocomotionFoot, LocomotionWheels, LocomotionTracks}
+
 // SizeClass classifies unit physical footprint and clearance rules.
 type SizeClass string
 
@@ -34,38 +47,67 @@ type SuspensionDef struct {
 
 // UnitDef describes a unit or structure type.
 type UnitDef struct {
-	Name            string        `json:"name"`
-	Class           SizeClass     `json:"class"`
-	Movement        MovementClass `json:"movement"`
-	Armor            string        `json:"armor,omitempty"`            // "soft" (buggies, robots) or default "armored" (tanks, structures)
-	Robot            bool          `json:"robot,omitempty"`            // true for bipedal foot robots (360° agility, cover/stealth, steeper slopes, scrap-only death)
-	DirectionalArmor bool          `json:"directionalArmor,omitempty"` // front/side/rear facing armor multipliers (tanks only; not buggies/artillery/robots)
-	Wheeled          bool          `json:"wheeled"`
-	Static           bool          `json:"static"`
-	IsEngineer       bool          `json:"isEngineer"`
-	IsDefence        bool          `json:"isDefence"`
-	IsHQ             bool          `json:"isHQ"`
-	IsFactory        bool          `json:"isFactory"`
-	Produces         []string      `json:"produces,omitempty"` // optional per-factory buildable unit list (empty falls back to default roster)
-	FireWhenStopped bool          `json:"fireWhenStopped"`
-	ManualFireOnly  bool          `json:"manualFireOnly,omitempty"` // locked to HoldFire; fires only on explicit orders
-	Cost            float64       `json:"cost"`
-	BuildSec        float64       `json:"buildSec"`
-	HP              float64       `json:"hp"`
-	Mass            float64       `json:"mass"`
-	Radius          float64       `json:"radius"`
-	Speed            float64       `json:"speed"`
-	ReverseSpeed     float64       `json:"reverseSpeed,omitempty"` // max reverse speed (u/s); defaults to 0.45 * Speed
-	Accel            float64       `json:"accel"`                  // longitudinal drive acceleration (u/s^2)
-	Brake           float64       `json:"brake"`    // longitudinal braking deceleration (u/s^2)
-	TurnRate        float64       `json:"turnRate"` // max hull pivot rate (rad/s)
-	Sight           float64       `json:"sight"`
-	Weapon          string        `json:"weapon"`
-	UnlockSec       float64       `json:"unlockSec"`
-	MaxPerPlayer    int           `json:"maxPerPlayer"`
-	WadeDepth       float64       `json:"wadeDepth"` // max water depth (world units) before engine floods
-	ModelKey        string        `json:"modelKey,omitempty"`
-	Suspension      SuspensionDef `json:"suspension"`
+	Name             string         `json:"name"`
+	Class            SizeClass      `json:"class"`
+	Movement         MovementClass  `json:"movement"`
+	Locomotion       LocomotionType `json:"locomotion"`
+	Armor            string         `json:"armor,omitempty"`            // "soft" (buggies, robots) or default "armored" (tanks, structures)
+	Robot            bool           `json:"robot,omitempty"`            // true for bipedal foot robots (360° agility, cover/stealth, steeper slopes, scrap-only death)
+	DirectionalArmor bool           `json:"directionalArmor,omitempty"` // front/side/rear facing armor multipliers (tanks only; not buggies/artillery/robots)
+	Static           bool           `json:"static"`
+	IsEngineer       bool           `json:"isEngineer"`
+	IsDefence        bool           `json:"isDefence"`
+	IsHQ             bool           `json:"isHQ"`
+	IsFactory        bool           `json:"isFactory"`
+	Produces         []string       `json:"produces,omitempty"` // optional per-factory buildable unit list (empty falls back to default roster)
+	FireWhenStopped  bool           `json:"fireWhenStopped"`
+	ManualFireOnly   bool           `json:"manualFireOnly,omitempty"` // locked to HoldFire; fires only on explicit orders
+	Cost             float64        `json:"cost"`
+	BuildSec         float64        `json:"buildSec"`
+	HP               float64        `json:"hp"`
+	Mass             float64        `json:"mass"`
+	Radius           float64        `json:"radius"`
+	Speed            float64        `json:"speed"`
+	ReverseSpeed     float64        `json:"reverseSpeed,omitempty"` // max reverse speed (u/s); defaults to 0.45 * Speed
+	Accel            float64        `json:"accel"`                  // longitudinal drive acceleration (u/s^2)
+	Brake            float64        `json:"brake"`                  // longitudinal braking deceleration (u/s^2)
+	TurnRate         float64        `json:"turnRate"`               // max hull pivot rate (rad/s)
+	Sight            float64        `json:"sight"`
+	Weapon           string         `json:"weapon"`
+	UnlockSec        float64        `json:"unlockSec"`
+	MaxPerPlayer     int            `json:"maxPerPlayer"`
+	WadeDepth        float64        `json:"wadeDepth"` // max water depth (world units) before engine floods
+	ModelKey         string         `json:"modelKey,omitempty"`
+	Suspension       SuspensionDef  `json:"suspension"`
+}
+
+// EffectiveLocomotion returns u.Locomotion if set, otherwise infers from Static/Robot flags.
+func (u UnitDef) EffectiveLocomotion() LocomotionType {
+	if u.Locomotion != "" {
+		return u.Locomotion
+	}
+	if u.Static {
+		return LocomotionStatic
+	}
+	if u.Robot {
+		return LocomotionFoot
+	}
+	return LocomotionTracks
+}
+
+// IsFoot reports whether u uses foot locomotion.
+func (u UnitDef) IsFoot() bool {
+	return u.EffectiveLocomotion() == LocomotionFoot
+}
+
+// IsWheeled reports whether u uses wheeled locomotion.
+func (u UnitDef) IsWheeled() bool {
+	return u.EffectiveLocomotion() == LocomotionWheels
+}
+
+// IsTracked reports whether u uses tracked locomotion.
+func (u UnitDef) IsTracked() bool {
+	return u.EffectiveLocomotion() == LocomotionTracks
 }
 
 // EffectiveModelKey returns ModelKey if explicitly specified in units.json, otherwise fallbackTypeKey.
@@ -76,13 +118,13 @@ func (u UnitDef) EffectiveModelKey(fallbackTypeKey string) string {
 	return fallbackTypeKey
 }
 
-// EffectiveReverseSpeed returns ReverseSpeed if configured, full Speed for robots,
+// EffectiveReverseSpeed returns ReverseSpeed if configured, full Speed for foot units,
 // otherwise 45% of forward Speed for vehicles.
 func (u UnitDef) EffectiveReverseSpeed() float64 {
 	if u.ReverseSpeed > 0 {
 		return u.ReverseSpeed
 	}
-	if u.Robot {
+	if u.IsFoot() || u.Robot {
 		return u.Speed
 	}
 	return u.Speed * 0.45
@@ -126,6 +168,25 @@ func (gd *GameData) validateUnits() error {
 		if u.HP <= 0 || u.Radius <= 0 {
 			return fmt.Errorf("unit %q: hp and radius must be positive", uKey)
 		}
+		u.Locomotion = u.EffectiveLocomotion()
+		switch u.Locomotion {
+		case LocomotionFoot, LocomotionWheels, LocomotionTracks:
+			if u.Static {
+				return fmt.Errorf("unit %q: static unit must have locomotion %q, got %q", uKey, LocomotionStatic, u.Locomotion)
+			}
+		case LocomotionStatic:
+			if !u.Static {
+				return fmt.Errorf("unit %q: non-static unit cannot have locomotion %q", uKey, LocomotionStatic)
+			}
+		default:
+			return fmt.Errorf("unit %q: unknown locomotion %q", uKey, u.Locomotion)
+		}
+		if u.Locomotion == LocomotionFoot {
+			u.Robot = true
+		}
+		if !u.Static && u.WadeDepth <= 0 {
+			u.WadeDepth = gd.Physics.DefaultWadeDepthFor(u.Locomotion)
+		}
 		if u.Weapon != "" {
 			if _, ok := gd.Weapons.Weapons[u.Weapon]; !ok {
 				return fmt.Errorf("unit %q: unknown weapon %q", uKey, u.Weapon)
@@ -136,6 +197,7 @@ func (gd *GameData) validateUnits() error {
 				return fmt.Errorf("unit %q: produces unknown unit %q", uKey, pKey)
 			}
 		}
+		gd.Units.Units[uKey] = u
 	}
 	return nil
 }

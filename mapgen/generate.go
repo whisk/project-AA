@@ -668,6 +668,16 @@ func synthesizeCandidate(mc *macroCandidate, p GenerateParams, cfg RefineConfig,
 	// Rasterize crisp hybrid H/V SectorGrid snapping gently to parallel rivers where appropriate.
 	sectorGrid := rasterizeSectorGrid(&zp, p.Width, p.Height, tf.Heights, tf.Surfaces, cfg.MaxSlope)
 
+	// Expose real riverbed terrain on shallow wading reaches (<= MaxWadeDepth), keeping SurfWater ("deep_water") only in deep channels/lakes.
+	var fordMask []bool
+	if rn != nil && len(rn.RoadMask) == len(tf.Surfaces) {
+		fordMask = make([]bool, len(tf.Surfaces))
+		for i, m := range rn.RoadMask {
+			fordMask[i] = m == 2
+		}
+	}
+	exposeShallowRiverbedSurfaces(tf.Heights, tf.Surfaces, p.Width, p.Height, cfg.WaterLevel, p.Biome, fordMask)
+
 	pkg := &mapfmt.MapPackage{
 		Meta: mapfmt.MapMeta{
 			Name:              p.Name,

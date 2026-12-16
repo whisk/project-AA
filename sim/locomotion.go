@@ -37,7 +37,7 @@ func (w *World) unitClass(u *Unit) data.SizeClass {
 
 func (w *World) unitWheeled(u *Unit) bool {
 	if uDef, ok := w.gd.Units.Units[u.TypeKey]; ok {
-		return uDef.Wheeled
+		return uDef.IsWheeled()
 	}
 	return false
 }
@@ -51,10 +51,7 @@ func (w *World) unitNavClass(u *Unit) int {
 
 func (w *World) navSubject(u *Unit, ci int, finalApproaching bool) nav.SubjectState {
 	uDef := w.gd.Units.Units[u.TypeKey]
-	maxSl := w.gd.Physics.MaxSlope
-	if uDef.Robot {
-		maxSl = w.gd.Physics.EffectiveRobotMaxSlope()
-	}
+	maxSl := w.gd.Physics.MaxSlopeFor(uDef.EffectiveLocomotion())
 	return nav.SubjectState{
 		ID:               u.ID,
 		Team:             u.Team,
@@ -295,18 +292,74 @@ func (w *World) driveToGoal(u *Unit, goal vec.Vec2, opts driveOptions) bool {
 	}
 
 	// Trim intermediate waypoints already reached or safely skippable via line-of-sight
+	uCX, uCY := w.nav.WorldToCell(u.Pos)
+	uOnRoad := w.nav.IsFastRoadCell(uCX, uCY)
 	for len(u.waypoints) > 1 {
 		wp := u.waypoints[0]
+		wcx, wcy := w.nav.WorldToCell(wp)
+		wpOnRoad := w.nav.IsFastRoadCell(wcx, wcy)
 		reachR := math.Max(3.0, u.Radius*1.65)
+		if wpOnRoad {
+			if !uOnRoad {
+				reachR = math.Max(1.4, u.Radius*1.1)
+			} else {
+				reachR = math.Max(2.2, u.Radius*1.45)
+			}
+		}
 		if u.Pos.Dist(wp) <= reachR {
 			u.waypoints = u.waypoints[1:]
 			u.segStart = u.Pos
 			continue
 		}
-		nextWP := u.waypoints[1]
-		if u.Pos.Dist(nextWP) < wp.Dist(nextWP) && w.nav.HasLineOfSight(ci, u.Pos, nextWP) {
-			u.waypoints = u.waypoints[1:]
-			u.segStart = u.Pos
+		skipped := false
+		maxLook := len(u.waypoints) - 1
+		if maxLook > 4 {
+			maxLook = 4
+		}
+		for k := maxLook; k >= 1; k-- {
+			prevWP := u.waypoints[k-1]
+			targetWP := u.waypoints[k]
+			if (u.Pos.Dist(targetWP) < prevWP.Dist(targetWP) || u.Pos.Sub(prevWP).Dot(targetWP.Sub(prevWP)) > 0) &&
+				w.nav.HasLineOfSight(ci, u.Pos, targetWP) {
+				skippedRoad := false
+				for j := 0; j < k; j++ {
+					scx, scy := w.nav.WorldToCell(u.waypoints[j])
+					if w.nav.IsFastRoadCell(scx, scy) {
+						skippedRoad = true
+						break
+					}
+				}
+				if skippedRoad {
+					tcx, tcy := w.nav.WorldToCell(targetWP)
+					targetOnRoad := w.nav.IsFastRoadCell(tcx, tcy)
+					if uOnRoad && targetOnRoad {
+						if !w.nav.IsAllFastRoadSegment(u.Pos, targetWP) {
+							continue
+						}
+					} else {
+						viaOff := w.nav.SegmentOffRoadDistance(u.Pos, wp)
+						for j := 0; j < k; j++ {
+							viaOff += w.nav.SegmentOffRoadDistance(u.waypoints[j], u.waypoints[j+1])
+						}
+						if w.nav.SegmentOffRoadDistance(u.Pos, targetWP) > viaOff+1.5 {
+							continue
+						}
+					}
+				}
+				directCost := w.nav.SegmentTravelCost(ci, u.Pos, targetWP)
+				viaWPCost := w.nav.SegmentTravelCost(ci, u.Pos, wp)
+				for j := 0; j < k; j++ {
+					viaWPCost += w.nav.SegmentTravelCost(ci, u.waypoints[j], u.waypoints[j+1])
+				}
+				if directCost <= viaWPCost*1.02 {
+					u.waypoints = u.waypoints[k:]
+					u.segStart = u.Pos
+					skipped = true
+					break
+				}
+			}
+		}
+		if skipped {
 			continue
 		}
 		break
@@ -447,7 +500,7 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 		if safePt, ok := nav.NearestSameLevelPassable(w.ter, w.nav, ci, u.Pos, u.Z, 10); ok {
 			escAng := safePt.Sub(u.Pos).Angle()
 			angErr := math.Abs(nav.WrapAngle(escAng - u.Angle))
-			if angErr > 2.45 && w.isRearReverseSafe(u, ci, u.Radius+1.8) && w.ter.SlopeAt(safePt.X, safePt.Y) <= w.gd.Physics.MaxSlope*0.88 {
+			if angErr > 2.45 && w.isRearReverseSafe(u, ci, u.Radius+1.8) && w.ter.SlopeAt(safePt.X, safePt.Y) <= w.gd.Physics.MaxSlopeFor(uDef.EffectiveLocomotion())*0.88 {
 				w.phys.SetDrive(u.BodyID, -uDef.Speed*0.75, nav.WrapAngle(escAng+math.Pi))
 				return
 			}
@@ -463,6 +516,17 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 	spd := uDef.Speed
 	if opts.isStrategic && u.cohortSpeedCap > 0 && spd > u.cohortSpeedCap {
 		spd = u.cohortSpeedCap
+	}
+	cruiseSpd := spd
+	if surf := w.ter.SurfaceAt(u.Pos.X, u.Pos.Y); surf.SpeedFor(uDef.EffectiveLocomotion()) > 0 {
+		cruiseSpd *= surf.SpeedFor(uDef.EffectiveLocomotion())
+		if depth := w.ter.WaterLevel - w.ter.HeightAt(u.Pos.X, u.Pos.Y); depth > 0 {
+			wd := uDef.WadeDepth
+			if wd <= 0 {
+				wd = w.gd.Physics.DefaultWadeDepthFor(uDef.EffectiveLocomotion())
+			}
+			cruiseSpd *= data.ShallowWaterSpeedScale(depth, wd)
+		}
 	}
 	if isFinal && !opts.passThrough && dist < stopR*2.6 {
 		spd *= vec.Clamp(dist/(stopR*2.6), 0.35, 1.0)
@@ -522,6 +586,7 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 
 	finalApproaching := isFinal && !opts.passThrough && dist < stopR*2.2
 	subj := w.navSubject(u, ci, finalApproaching)
+	subj.MaxSpeed = cruiseSpd
 	wantDir, trafficSpdScale := nav.ApplyTrafficPassing(w.ter, w.nav, subj, wantDir, dist, w.trafficActors)
 	// Robots weaving through dense forests smoothly deflect around individual standing tree trunks.
 	if uDef.Robot && dist > 1.2 && len(w.coverObstacles) > 0 {
@@ -603,7 +668,7 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 				spd *= 0.90
 			}
 		} else {
-			if !uDef.Wheeled && angDiff > 1.45 {
+			if !uDef.IsWheeled() && angDiff > 1.45 {
 				spd *= 0.14
 			} else if angDiff > 1.1 {
 				spd *= 0.35
@@ -717,7 +782,7 @@ func (w *World) isRearReverseSafe(u *Unit, ci int, dist float64) bool {
 		return false
 	}
 	uDef := w.gd.Units.Units[u.TypeKey]
-	maxSafeSlope := w.gd.Physics.MaxSlope * 0.82
+	maxSafeSlope := w.gd.Physics.MaxSlopeFor(uDef.EffectiveLocomotion()) * 0.82
 	maxSafeDepth := uDef.WadeDepth * 0.82
 	back := vec.FromAngle(u.Angle).Neg()
 	margin := u.Radius + 1.5

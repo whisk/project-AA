@@ -205,10 +205,12 @@ func TestPhase2RuinsCollapseToRubbleAndOpenNavAndVision(t *testing.T) {
 	}
 	prevSurfVer := w.Terrain().SurfaceVersion
 
-	// Destroy the ruin with heavy blasts
+	// Destroy the ruin (Stage 1 -> Stage 2 foundation -> cleared rubble) with heavy blasts
 	w.Enqueue(sim.Command{Tick: 0, Player: -1, Kind: sim.CmdSandboxBlast, Target: ruinPos, Value: 3.0})
 	w.Step()
 	w.Enqueue(sim.Command{Tick: 1, Player: -1, Kind: sim.CmdSandboxBlast, Target: ruinPos, Value: 3.0})
+	w.Step()
+	w.Enqueue(sim.Command{Tick: 2, Player: -1, Kind: sim.CmdSandboxBlast, Target: ruinPos, Value: 3.0})
 	w.Step()
 
 	if w.Terrain().SurfaceVersion <= prevSurfVer {
@@ -289,12 +291,12 @@ func TestPhase2NewArtilleryUnitsAndMLRSDeploySalvo(t *testing.T) {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
 	lraDef, ok := gd.Units.Units["long_range_artillery"]
-	if !ok || lraDef.Wheeled || !lraDef.FireWhenStopped {
+	if !ok || lraDef.IsWheeled() || !lraDef.IsTracked() || !lraDef.FireWhenStopped {
 		t.Fatalf("long_range_artillery spec invalid: %+v", lraDef)
 	}
 	mlrsDef, ok := gd.Units.Units["missile_launcher"]
-	if !ok || !mlrsDef.Wheeled || !mlrsDef.FireWhenStopped || mlrsDef.Cost <= lraDef.Cost {
-		t.Fatalf("missile_launcher must be wheeled, fireWhenStopped, and pricier than LRA: mlrs=%+v lra=%.0f", mlrsDef, lraDef.Cost)
+	if !ok || mlrsDef.IsWheeled() || !mlrsDef.IsTracked() || !mlrsDef.FireWhenStopped || mlrsDef.Cost <= lraDef.Cost {
+		t.Fatalf("missile_launcher must be tracked, fireWhenStopped, and pricier than LRA: mlrs=%+v lra=%.0f", mlrsDef, lraDef.Cost)
 	}
 	mlrsWep := gd.Weapons.Weapons[mlrsDef.Weapon]
 	if mlrsWep.Salvo != 4 || mlrsWep.SetupSec < 2.0 || mlrsWep.Range < 220 || mlrsWep.MinRange > 40 {

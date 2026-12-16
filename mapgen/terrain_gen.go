@@ -291,6 +291,132 @@ func syncWaterSurfaces(heights []float32, surfaces []uint8, W, H int, waterLevel
 	enforceDryWetSeparation(surfaces, sw, sh, prof)
 }
 
+// exposeShallowRiverbedSurfaces converts shallow submerged SurfWater cells (0 < maxDepth <= MaxWadeDepth)
+// into real underlying riverbed terrain (gravel_road on ford crossings, or nearest physical shore/bed soil
+// such as sand, rock, scree, marsh, or swamp), reserving SurfWater ("deep_water") strictly for deep
+// rivers and lakes beyond max wade depth.
+func exposeShallowRiverbedSurfaces(heights []float32, surfaces []uint8, W, H int, waterLevel float64, biome string, fordMask []bool) {
+	if waterLevel <= 0 || len(surfaces) == 0 {
+		return
+	}
+	maxWade := 1.45
+	if gd := loadEmbeddedGameData(); gd != nil {
+		maxWade = gd.MaxWadeDepth()
+	}
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	prof := resolveBiomeProfile(biome)
+	fallback := prof.BaseSurface
+	if fallback == SurfGround && prof.DrySurface == SurfSand {
+		fallback = SurfSand
+	}
+
+	orig := append([]uint8(nil), surfaces...)
+	exposed := make([]bool, len(surfaces))
+	isBedCandidate := func(s uint8) bool {
+		return s != SurfWater && s != SurfLava && s != SurfRoad && s != SurfConcrete
+	}
+
+	for cy := 0; cy < sh; cy++ {
+		wy0, wy1 := cy*2, minInt(H-1, cy*2+1)
+		for cx := 0; cx < sw; cx++ {
+			idx := cy*sw + cx
+			if orig[idx] != SurfWater {
+				continue
+			}
+			wx0, wx1 := cx*2, minInt(W-1, cx*2+1)
+			maxDep := 0.0
+			for _, py := range [2]int{wy0, wy1} {
+				for _, px := range [2]int{wx0, wx1} {
+					if dep := waterLevel - float64(heights[py*W+px]); dep > maxDep {
+						maxDep = dep
+					}
+				}
+			}
+			if maxDep > maxWade {
+				continue // deep river or lake -> keep SurfWater ("deep_water")
+			}
+			exposed[idx] = true
+			if len(fordMask) == len(surfaces) && fordMask[idx] {
+				surfaces[idx] = SurfGravelRoad
+				continue
+			}
+			rep := fallback
+			found := false
+			nearRock := false
+			for r := 1; r <= 12 && !found; r++ {
+				bestDistSq := 1 << 30
+				for dy := -r; dy <= r; dy++ {
+					ny := cy + dy
+					if ny < 0 || ny >= sh {
+						continue
+					}
+					for dx := -r; dx <= r; dx++ {
+						if dx != -r && dx != r && dy != -r && dy != r {
+							continue
+						}
+						nx := cx + dx
+						if nx < 0 || nx >= sw {
+							continue
+						}
+						cand := orig[ny*sw+nx]
+						if cand == SurfRock || cand == SurfScree {
+							nearRock = true
+						}
+						if !isBedCandidate(cand) {
+							continue
+						}
+						d2 := dx*dx + dy*dy
+						if d2 < bestDistSq {
+							bestDistSq = d2
+							rep = cand
+							found = true
+						}
+					}
+				}
+			}
+			if rep == SurfGround && nearRock {
+				rep = SurfScree
+			}
+			surfaces[idx] = rep
+		}
+	}
+
+	// Ensure newly exposed shallow riverbed sand cells never sit 8-adjacent to marsh/swamp.
+	for cy := 0; cy < sh; cy++ {
+		for cx := 0; cx < sw; cx++ {
+			idx := cy*sw + cx
+			if !exposed[idx] || surfaces[idx] != SurfSand {
+				continue
+			}
+			nearWet := false
+			for dy := -3; dy <= 3 && !nearWet; dy++ {
+				ny := cy + dy
+				if ny < 0 || ny >= sh {
+					continue
+				}
+				for dx := -3; dx <= 3; dx++ {
+					nx := cx + dx
+					if nx < 0 || nx >= sw {
+						continue
+					}
+					ns := surfaces[ny*sw+nx]
+					if ns == SurfMarsh || ns == SurfSwamp {
+						nearWet = true
+						break
+					}
+				}
+			}
+			if nearWet {
+				rep := prof.BaseSurface
+				if rep == SurfSand {
+					rep = SurfScree
+				}
+				surfaces[idx] = rep
+			}
+		}
+	}
+}
+
 // enforceDryWetSeparation ensures dry sand never borders or coexists adjacent to wet marsh/swamp
 // (separating them with at least a 6-unit buffer of natural base ground).
 func enforceDryWetSeparation(surfaces []uint8, sw, sh int, prof BiomeProfile) {

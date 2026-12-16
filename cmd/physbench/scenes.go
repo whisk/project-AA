@@ -238,7 +238,8 @@ func spawnUnit(s *BenchScene, uKey string, kind render.UnitKind, team int, pos v
 		MaxSpeed:    uDef.Speed,
 		MaxAccel:    uDef.Speed * 2.8,
 		TurnRate:    3.0,
-		Wheeled:     uDef.Wheeled,
+		Wheeled:     uDef.IsWheeled(),
+		Foot:        uDef.IsFoot() && !wreck,
 	})
 	s.Meta[id] = entityMeta{kind: kind, team: team}
 	return id

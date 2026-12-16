@@ -7,7 +7,10 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
-const diagCost = 1.4142135623730951
+const (
+	diagCost             = 1.4142135623730951
+	minMoveCostHeuristic = 0.65
+)
 
 var dirs8 = [8][2]int{
 	{1, 0}, {-1, 0}, {0, 1}, {0, -1},
@@ -153,7 +156,7 @@ func astarGrid(
 	sc.seen[startL] = stamp
 	sc.gScore[startL] = 0
 	sc.parent[startL] = -1
-	sc.push(startL, octileHeuristic(sx, sy, gx, gy)*0.77)
+	sc.push(startL, octileHeuristic(sx, sy, gx, gy)*minMoveCostHeuristic)
 
 	expanded := 0
 	for len(sc.heap) > 0 {
@@ -211,8 +214,8 @@ func astarGrid(
 				sc.seen[nl] = stamp
 				sc.gScore[nl] = ngScore
 				sc.parent[nl] = cur.node
-				// Multiply heuristic by road speed inverse (~0.77) to stay admissible on 1.3x roads
-				h := octileHeuristic(nx, ny, gx, gy) * 0.77
+				// All terrain surface speed multipliers are <= 0.95 (<= 1.0), so MoveCost >= 1.0 stays strictly admissible
+				h := octileHeuristic(nx, ny, gx, gy) * minMoveCostHeuristic
 				sc.push(nl, ngScore+h)
 			}
 		}
@@ -220,19 +223,90 @@ func astarGrid(
 	return nil, 0, expanded, false
 }
 
-// SmoothPath applies greedy line-of-sight string-pulling to turn grid steps into clean waypoints.
+// SmoothPath applies cost-aware line-of-sight string-pulling in two fast passes:
+// straightening 8-direction grid staircases along uniform surfaces (including diagonal roads)
+// while never pulling paths off faster roads onto slower grass, mud, or marsh.
 func SmoothPath(ng *terrain.NavGrid, ci int, pts []vec.Vec2) []vec.Vec2 {
 	if len(pts) <= 2 {
 		return pts
 	}
-	out := make([]vec.Vec2, 0, len(pts)/3+2)
+	// Pass 1 (local 8-cell window) removes 8-directional octile staircase inflation (+8.2% at 22.5°)
+	// within each terrain patch first, so Pass 2/3 compare true Euclidean road chords against
+	// Euclidean off-road shortcuts instead of letting staircase tax mask road speedups.
+	pass1 := smoothPathWindow(ng, ci, pts, 8, 1.015)
+	if len(pass1) <= 2 {
+		return pass1
+	}
+	pass2 := smoothPathWindow(ng, ci, pass1, 24, 1.008)
+	if len(pass2) <= 2 {
+		return pass2
+	}
+	return smoothPathWindow(ng, ci, pass2, 0, 1.008)
+}
+
+func smoothPathWindow(ng *terrain.NavGrid, ci int, pts []vec.Vec2, maxSpan int, tol float64) []vec.Vec2 {
+	n := len(pts)
+	if n <= 2 {
+		return pts
+	}
+	onRoad := make([]bool, n)
+	inRoad := make([]bool, n)
+	cumCost := make([]float64, n)
+	cumDist := make([]float64, n)
+	cumOffRoad := make([]float64, n)
+	cumNonInterior := make([]int, n)
+	for i := 0; i < n; i++ {
+		cx, cy := ng.WorldToCell(pts[i])
+		onRoad[i] = ng.IsFastRoadCell(cx, cy)
+		inRoad[i] = onRoad[i] && ng.IsInteriorFastRoadCell(cx, cy)
+		if i > 0 {
+			cumCost[i] = cumCost[i-1] + ng.SegmentTravelCost(ci, pts[i-1], pts[i])
+			cumDist[i] = cumDist[i-1] + pts[i-1].Dist(pts[i])
+			cumOffRoad[i] = cumOffRoad[i-1] + ng.SegmentOffRoadDistance(pts[i-1], pts[i])
+			add := 0
+			if !inRoad[i] {
+				add = 1
+			}
+			cumNonInterior[i] = cumNonInterior[i-1] + add
+		}
+	}
+	out := make([]vec.Vec2, 0, n/3+2)
 	out = append(out, pts[0])
 	anchor := 0
-	for anchor < len(pts)-1 {
-		// Binary/backward scan for furthest visible waypoint from pts[anchor]
+	for anchor < n-1 {
+		hi := n - 1
+		if maxSpan > 0 && anchor+maxSpan < hi {
+			hi = anchor + maxSpan
+		}
 		far := anchor + 1
-		for probe := len(pts) - 1; probe > anchor+1; probe-- {
-			if ng.HasLineOfSight(ci, pts[anchor], pts[probe]) {
+		for probe := hi; probe > anchor+1; probe-- {
+			maxAllowed := (cumCost[probe] - cumCost[anchor]) * tol
+			// Admissible lower bound on SegmentTravelCost across any surface (including 0.65x wheeled road preference)
+			minPossible := (pts[anchor].Dist(pts[probe]) / float64(terrain.NavCellSize)) * minMoveCostHeuristic
+			if minPossible > maxAllowed {
+				continue
+			}
+			pathOffRoad := cumOffRoad[probe] - cumOffRoad[anchor]
+			pathRoadDist := (cumDist[probe] - cumDist[anchor]) - pathOffRoad
+			if onRoad[anchor] && onRoad[probe] && pathOffRoad <= 0.25 {
+				// Lock on-road segments strictly inside the road carriageway so curves never cut grass chords.
+				if inRoad[anchor] && inRoad[probe] && cumNonInterior[probe]-cumNonInterior[anchor] == 0 {
+					if !ng.IsAllInteriorFastRoadSegment(pts[anchor], pts[probe]) {
+						continue
+					}
+				} else if !ng.IsAllFastRoadSegment(pts[anchor], pts[probe]) {
+					continue
+				}
+			} else if pathRoadDist >= 4.0 {
+				// Preserve crisp road-merge and road-exit points instead of cutting diagonal grass corners.
+				if ng.SegmentOffRoadDistance(pts[anchor], pts[probe]) > pathOffRoad+1.0 {
+					continue
+				}
+			}
+			if !ng.HasLineOfSight(ci, pts[anchor], pts[probe]) {
+				continue
+			}
+			if ng.SegmentTravelCost(ci, pts[anchor], pts[probe]) <= maxAllowed {
 				far = probe
 				break
 			}

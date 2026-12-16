@@ -126,7 +126,7 @@ func minimapSurfaceColor(biome data.BiomeDef, surfName string, baseCol data.RGB)
 		return data.RGB{152, 152, 146}
 	case "scorched":
 		return data.RGB{62, 56, 50}
-	case "water":
+	case "water", "deep_water":
 		return data.RGB{42, 98, 146}
 	case "lava":
 		return data.RGB{235, 84, 24}

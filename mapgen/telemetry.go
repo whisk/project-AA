@@ -108,7 +108,7 @@ var telemetrySurfaceNames = map[uint8]string{
 	SurfSnow:        "snow",
 	SurfRock:        "rock",
 	SurfRubble:      "rubble",
-	SurfWater:       "water",
+	SurfWater:       "deep_water",
 	SurfLava:        "lava",
 	SurfGravelRoad:  "gravel_road",
 	SurfMarsh:       "marsh",
@@ -181,6 +181,22 @@ func computeLandscapeStats(pkg *mapfmt.MapPackage, cfg RefineConfig) MapgenLands
 	// Subsample heightmap (stride 4) for fast O(W*H/16) water-relative quantiles + impassable slope %!
 	W, H := pkg.Meta.Width, pkg.Meta.Height
 	wl := pkg.Meta.WaterLevel
+	if len(pkg.Heights) == W*H && W > 2 && H > 2 && len(pkg.Surfaces) > 0 {
+		sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
+		subCells := 0
+		for cy := 0; cy < sh; cy++ {
+			wy0, wy1 := cy*2, minInt(H-1, cy*2+1)
+			for cx := 0; cx < sw; cx++ {
+				wx0, wx1 := cx*2, minInt(W-1, cx*2+1)
+				hAvg := 0.25 * (float64(pkg.Heights[wy0*W+wx0]) + float64(pkg.Heights[wy0*W+wx1]) +
+					float64(pkg.Heights[wy1*W+wx0]) + float64(pkg.Heights[wy1*W+wx1]))
+				if hAvg < wl {
+					subCells++
+				}
+			}
+		}
+		ls.WaterPct = round2(100.0 * float64(subCells) / float64(len(pkg.Surfaces)))
+	}
 	if len(pkg.Heights) == W*H && W > 2 && H > 2 {
 		samples := make([]float64, 0, (W/4)*(H/4))
 		impCells := 0

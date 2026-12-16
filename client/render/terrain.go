@@ -736,7 +736,7 @@ func surfaceKindFromName(name string) surfaceKind {
 		return surfRock
 	case "rubble":
 		return surfRubble
-	case "water":
+	case "water", "deep_water":
 		return surfWater
 	case "lava":
 		return surfLava

@@ -239,27 +239,28 @@ func (h *HPAStar) findPath(ci int, start, goal vec.Vec2) ([]vec.Vec2, bool, int,
 		return prependEsc([]vec.Vec2{ng.CellCenter(gx, gy)}), true, 1, false
 	}
 
-	// Fast line-of-sight check: if completely clear, return straight 2-point path in O(dist)
-	startPt := ng.CellCenter(sx, sy)
-	goalPt := ng.CellCenter(gx, gy)
-	if ng.HasLineOfSight(ci, startPt, goalPt) {
-		return prependEsc([]vec.Vec2{goalPt}), true, 1, false
-	}
-
 	// Short / medium local queries: direct bounded A* on the 2-unit grid is exact and ultra-fast
 	distCells := math.Hypot(float64(gx-sx), float64(gy-sy))
-	if distCells <= 34 || (ng.Cols <= 64 && ng.Rows <= 64) {
-		pad := int(distCells*0.65) + 18
+
+	// Fast line-of-sight check ONLY for very short local steps (<= 6 cells = 12u) or segments already
+	// running entirely inside a road carriageway; longer moves run A*/HPA* so road curves & nearby roads are used!
+	startPt := ng.CellCenter(sx, sy)
+	goalPt := ng.CellCenter(gx, gy)
+	if (distCells <= 6 || ng.IsAllInteriorFastRoadSegment(startPt, goalPt)) && ng.HasLineOfSight(ci, startPt, goalPt) {
+		return prependEsc([]vec.Vec2{goalPt}), true, 1, false
+	}
+	if distCells <= 72 || (ng.Cols <= 64 && ng.Rows <= 64) {
+		pad := int(distCells*0.65) + 22
 		minX := clampInt(minInt(sx, gx)-pad, 0, ng.Cols-1)
 		maxX := clampInt(maxInt(sx, gx)+pad, 0, ng.Cols-1)
 		minY := clampInt(minInt(sy, gy)-pad, 0, ng.Rows-1)
 		maxY := clampInt(maxInt(sy, gy)+pad, 0, ng.Rows-1)
-		cells, _, exp, ok := astarGrid(ng, &h.scratch, ci, sx, sy, gx, gy, minX, minY, maxX, maxY, 6000, true)
+		cells, _, exp, ok := astarGrid(ng, &h.scratch, ci, sx, sy, gx, gy, minX, minY, maxX, maxY, 10000, true)
 		if !ok {
 			// Retry unbounded if obstacle detours outside heuristic bounding box
 			var cells2 []int
 			var exp2 int
-			cells2, _, exp2, ok = astarGrid(ng, &h.scratch, ci, sx, sy, gx, gy, 0, 0, ng.Cols-1, ng.Rows-1, 14000, true)
+			cells2, _, exp2, ok = astarGrid(ng, &h.scratch, ci, sx, sy, gx, gy, 0, 0, ng.Cols-1, ng.Rows-1, 20000, true)
 			exp += exp2
 			cells = cells2
 		}
@@ -352,7 +353,7 @@ func (h *HPAStar) buildGraphWithScratch(ci int, scratch *astarScratch) {
 					y++
 				}
 				spanEnd := y - 1
-				emitSpanPortalsVert(spanStart, spanEnd, bxL, bxR, clX, clY, addPortal, link)
+				emitSpanPortalsVert(ng, ci, spanStart, spanEnd, bxL, bxR, clX, clY, addPortal, link)
 			}
 		}
 	}
@@ -378,7 +379,7 @@ func (h *HPAStar) buildGraphWithScratch(ci int, scratch *astarScratch) {
 					x++
 				}
 				spanEnd := x - 1
-				emitSpanPortalsHoriz(spanStart, spanEnd, byT, byB, clX, clY, addPortal, link)
+				emitSpanPortalsHoriz(ng, ci, spanStart, spanEnd, byT, byB, clX, clY, addPortal, link)
 			}
 		}
 	}
@@ -518,7 +519,7 @@ func (h *HPAStar) repairDirtyClusters(ci int) {
 					for y <= y1 && ng.Passable(ci, bxL, y) && ng.Passable(ci, bxR, y) {
 						y++
 					}
-					emitSpanPortalsVert(spanStart, y-1, bxL, bxR, clX, clY, addPortal, link)
+					emitSpanPortalsVert(ng, ci, spanStart, y-1, bxL, bxR, clX, clY, addPortal, link)
 				}
 			}
 		}
@@ -546,7 +547,7 @@ func (h *HPAStar) repairDirtyClusters(ci int) {
 					for x <= x1 && ng.Passable(ci, x, byT) && ng.Passable(ci, x, byB) {
 						x++
 					}
-					emitSpanPortalsHoriz(spanStart, x-1, byT, byB, clX, clY, addPortal, link)
+					emitSpanPortalsHoriz(ng, ci, spanStart, x-1, byT, byB, clX, clY, addPortal, link)
 				}
 			}
 		}
@@ -596,50 +597,111 @@ func (h *HPAStar) repairDirtyClusters(ci int) {
 }
 
 func emitSpanPortalsVert(
+	ng *terrain.NavGrid,
+	ci int,
 	y0, y1, bxL, bxR, clX, clY int,
 	addPortal func(cx, cy, clX, clY int) int32,
 	link func(a, b int32, cost float64),
 ) {
+	var chosen []int
+	addY := func(py int, minGap int) {
+		for _, ey := range chosen {
+			if absInt(ey-py) <= minGap {
+				return
+			}
+		}
+		chosen = append(chosen, py)
+	}
+
+	// 1. Always place portals on any road/bridge crossing this cluster border (including entry/exit
+	// lanes when a diagonal or border-grazing road spans >= 6 cells along the seam).
+	y := y0
+	for y <= y1 {
+		if !ng.IsFastRoadCell(bxL, y) && !ng.IsFastRoadCell(bxR, y) {
+			y++
+			continue
+		}
+		rs := y
+		for y <= y1 && (ng.IsFastRoadCell(bxL, y) || ng.IsFastRoadCell(bxR, y)) {
+			y++
+		}
+		rLen := y - rs
+		addY((rs+y-1)/2, 0)
+		if rLen >= 6 {
+			addY(rs+1, 1)
+			addY(y-2, 1)
+		}
+	}
+
+	// 2. Add balanced open-terrain portals (skipping if a road portal already sits within 2 cells).
 	spanLen := y1 - y0 + 1
 	if spanLen <= 8 {
-		mid := (y0 + y1) / 2
-		a := addPortal(bxL, mid, clX, clY)
-		b := addPortal(bxR, mid, clX+1, clY)
-		link(a, b, 1.0)
-		return
+		addY((y0+y1)/2, 2)
+	} else {
+		addY(y0+spanLen/4, 2)
+		addY(y1-spanLen/4, 2)
 	}
-	// Wide open border: place two balanced portals so diagonal cross-map paths stay natural
-	p1 := y0 + spanLen/4
-	p2 := y1 - spanLen/4
-	a1 := addPortal(bxL, p1, clX, clY)
-	b1 := addPortal(bxR, p1, clX+1, clY)
-	link(a1, b1, 1.0)
-	a2 := addPortal(bxL, p2, clX, clY)
-	b2 := addPortal(bxR, p2, clX+1, clY)
-	link(a2, b2, 1.0)
+
+	for _, py := range chosen {
+		a := addPortal(bxL, py, clX, clY)
+		b := addPortal(bxR, py, clX+1, clY)
+		stepCost := 0.5 * (ng.MoveCost(ci, bxL, py) + ng.MoveCost(ci, bxR, py))
+		link(a, b, stepCost)
+	}
 }
 
 func emitSpanPortalsHoriz(
+	ng *terrain.NavGrid,
+	ci int,
 	x0, x1, byT, byB, clX, clY int,
 	addPortal func(cx, cy, clX, clY int) int32,
 	link func(a, b int32, cost float64),
 ) {
+	var chosen []int
+	addX := func(px int, minGap int) {
+		for _, ex := range chosen {
+			if absInt(ex-px) <= minGap {
+				return
+			}
+		}
+		chosen = append(chosen, px)
+	}
+
+	// 1. Always place portals on any road/bridge crossing this cluster border (including entry/exit
+	// lanes when a diagonal or border-grazing road spans >= 6 cells along the seam).
+	x := x0
+	for x <= x1 {
+		if !ng.IsFastRoadCell(x, byT) && !ng.IsFastRoadCell(x, byB) {
+			x++
+			continue
+		}
+		rs := x
+		for x <= x1 && (ng.IsFastRoadCell(x, byT) || ng.IsFastRoadCell(x, byB)) {
+			x++
+		}
+		rLen := x - rs
+		addX((rs+x-1)/2, 0)
+		if rLen >= 6 {
+			addX(rs+1, 1)
+			addX(x-2, 1)
+		}
+	}
+
+	// 2. Add balanced open-terrain portals (skipping if a road portal already sits within 2 cells).
 	spanLen := x1 - x0 + 1
 	if spanLen <= 8 {
-		mid := (x0 + x1) / 2
-		a := addPortal(mid, byT, clX, clY)
-		b := addPortal(mid, byB, clX, clY+1)
-		link(a, b, 1.0)
-		return
+		addX((x0+x1)/2, 2)
+	} else {
+		addX(x0+spanLen/4, 2)
+		addX(x1-spanLen/4, 2)
 	}
-	p1 := x0 + spanLen/4
-	p2 := x1 - spanLen/4
-	a1 := addPortal(p1, byT, clX, clY)
-	b1 := addPortal(p1, byB, clX, clY+1)
-	link(a1, b1, 1.0)
-	a2 := addPortal(p2, byT, clX, clY)
-	b2 := addPortal(p2, byB, clX, clY+1)
-	link(a2, b2, 1.0)
+
+	for _, px := range chosen {
+		a := addPortal(px, byT, clX, clY)
+		b := addPortal(px, byB, clX, clY+1)
+		stepCost := 0.5 * (ng.MoveCost(ci, px, byT) + ng.MoveCost(ci, px, byB))
+		link(a, b, stepCost)
+	}
 }
 
 func (h *HPAStar) findPathHPA(ci, sx, sy, gx, gy int, goalPt vec.Vec2) ([]vec.Vec2, bool, int) {
@@ -692,7 +754,7 @@ func (h *HPAStar) findPathHPA(ci, sx, sy, gx, gy int, goalPt vec.Vec2) ([]vec.Ve
 	sc.seen[startNode] = stamp
 	sc.gScore[startNode] = 0
 	sc.parent[startNode] = -1
-	sc.push(startNode, octileHeuristic(sx, sy, gx, gy)*0.77)
+	sc.push(startNode, octileHeuristic(sx, sy, gx, gy)*minMoveCostHeuristic)
 
 	found := false
 	for len(sc.heap) > 0 {
@@ -725,7 +787,7 @@ func (h *HPAStar) findPathHPA(ci, sx, sy, gx, gy int, goalPt vec.Vec2) ([]vec.Ve
 				sc.gScore[e.to] = ngScore
 				sc.parent[e.to] = cur.node
 				p := g.portals[e.to]
-				sc.push(e.to, ngScore+octileHeuristic(p.cellX, p.cellY, gx, gy)*0.77)
+				sc.push(e.to, ngScore+octileHeuristic(p.cellX, p.cellY, gx, gy)*minMoveCostHeuristic)
 			}
 		}
 		if cur.node != startNode {

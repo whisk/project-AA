@@ -105,16 +105,17 @@ func TestMixedGroupMove_WheeledAndTrackedTakeSafePerLayerRoutes(t *testing.T) {
 				u.TypeKey, id, u.Pos.X, u.Pos.Y, maxY[id])
 		}
 	}
-	if maxY[heavyID] > 70.0 {
-		t.Fatalf("expected tracked heavy_tank to ford north (maxY<=70), got maxY=%.1f", maxY[heavyID])
+	if maxY[heavyID] > 70.0 || maxY[mlrsID] > 70.0 {
+		t.Fatalf("expected tracked L units (heavy_tank, missile_launcher) to ford north (maxY<=70), got heavy=%.1f mlrs=%.1f",
+			maxY[heavyID], maxY[mlrsID])
 	}
-	if maxY[buggyID] < 105.0 || maxY[mlrsID] < 105.0 {
-		t.Fatalf("expected wheeled units to take south bridge (maxY>=105), got buggy=%.1f mlrs=%.1f",
-			maxY[buggyID], maxY[mlrsID])
+	if maxY[buggyID] < 105.0 || maxY[lightID] < 105.0 {
+		t.Fatalf("expected scout_buggy (wade 0.55) and light_tank (wade 0.75) to take south bridge (maxY>=105), got buggy=%.1f light=%.1f",
+			maxY[buggyID], maxY[lightID])
 	}
 }
 
-func TestWheeledMissileLauncherDoesNotCrushTrees(t *testing.T) {
+func TestWheeledBuggyDetoursTreesWhileTrackedMLRSCrushes(t *testing.T) {
 	gd, err := data.LoadEmbedded()
 	if err != nil {
 		t.Fatalf("LoadEmbedded: %v", err)
@@ -124,7 +125,7 @@ func TestWheeledMissileLauncherDoesNotCrushTrees(t *testing.T) {
 	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
 	pkg := &mapfmt.MapPackage{
 		Meta: mapfmt.MapMeta{
-			Name:       "mlrs_tree_detour",
+			Name:       "buggy_tree_detour",
 			Width:      W,
 			Height:     H,
 			Biome:      "temperate",
@@ -155,31 +156,31 @@ func TestWheeledMissileLauncherDoesNotCrushTrees(t *testing.T) {
 		t.Fatalf("expected trees to be spawned on map")
 	}
 
-	mlrsID := w.SpawnUnit("missile_launcher", 0, vec.V2(28, 36), 0, false)
+	buggyID := w.SpawnUnit("scout_buggy", 0, vec.V2(28, 36), 0, false)
 	w.Enqueue(Command{
 		Kind:    CmdMove,
 		Player:  0,
-		UnitIDs: []uint32{mlrsID},
+		UnitIDs: []uint32{buggyID},
 		Target:  vec.V2(100, 36),
 	})
 
 	maxY := 0.0
 	for tick := 0; tick < 1200; tick++ {
 		w.Step()
-		if u := w.units[mlrsID]; u != nil && u.Pos.Y > maxY {
+		if u := w.units[buggyID]; u != nil && u.Pos.Y > maxY {
 			maxY = u.Pos.Y
 		}
 	}
 
-	mlrs := w.units[mlrsID]
-	if mlrs == nil || mlrs.HP <= 0 {
-		t.Fatalf("missile_launcher died during tree detour")
+	buggy := w.units[buggyID]
+	if buggy == nil || buggy.HP <= 0 {
+		t.Fatalf("scout_buggy died during tree detour")
 	}
-	if mlrs.Pos.Dist(vec.V2(100, 36)) > 8.0 {
-		t.Fatalf("missile_launcher did not reach destination: pos=(%.1f,%.1f) maxY=%.1f", mlrs.Pos.X, mlrs.Pos.Y, maxY)
+	if buggy.Pos.Dist(vec.V2(100, 36)) > 8.0 {
+		t.Fatalf("scout_buggy did not reach destination: pos=(%.1f,%.1f) maxY=%.1f", buggy.Pos.X, buggy.Pos.Y, maxY)
 	}
 	if maxY < 76.0 {
-		t.Fatalf("expected missile_launcher to route south around trees (maxY>=76), got maxY=%.1f", maxY)
+		t.Fatalf("expected scout_buggy to route south around trees (maxY>=76), got maxY=%.1f", maxY)
 	}
 
 	aliveTrees := 0
@@ -189,7 +190,102 @@ func TestWheeledMissileLauncherDoesNotCrushTrees(t *testing.T) {
 		}
 	}
 	if aliveTrees != initialTrees {
-		t.Fatalf("wheeled missile_launcher crushed %d trees (expected 0)", initialTrees-aliveTrees)
+		t.Fatalf("wheeled scout_buggy crushed %d trees (expected 0)", initialTrees-aliveTrees)
+	}
+}
+
+func TestLavaDetourAndDPSDamageAndSwampBlocksWheels(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	const W, H = 128, 128
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "lava_and_swamp_sim",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: 0,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, sw*sh),
+	}
+	for i := range pkg.Heights {
+		pkg.Heights[i] = 4.0
+	}
+	lavaID, _ := gd.Surfaces.SurfaceID("lava")
+	swampID, _ := gd.Surfaces.SurfaceID("swamp")
+	// Lava pool blocking direct line y in [0..68], x in [56..72] (safe detour south at y >= 74).
+	// Swamp strip at x in [92..106], y in [0..68].
+	for cy := 0; cy < sh; cy++ {
+		wy := cy*2 + 1
+		for cx := 0; cx < sw; cx++ {
+			wx := cx*2 + 1
+			if wy <= 68 {
+				if wx >= 56 && wx <= 72 {
+					pkg.Surfaces[cy*sw+cx] = lavaID
+				} else if wx >= 92 && wx <= 106 {
+					pkg.Surfaces[cy*sw+cx] = swampID
+				}
+			}
+		}
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := NewWorld(ter, gd, WorldConfig{Seed: 19, PhysFactory: box2d.New})
+	defer w.Destroy()
+
+	// 1. Tank ordered across lava pool takes the safe southern detour unharmed.
+	tankID := w.SpawnUnit("light_tank", 0, vec.V2(28, 36), 0, false)
+	startHP := w.units[tankID].HP
+	w.Enqueue(Command{
+		Kind:    CmdMove,
+		Player:  0,
+		UnitIDs: []uint32{tankID},
+		Target:  vec.V2(84, 36),
+	})
+	for tick := 0; tick < 1100; tick++ {
+		w.Step()
+	}
+	tank := w.units[tankID]
+	if tank == nil || tank.HP < startHP {
+		t.Fatalf("expected light_tank to detour safely around lava unharmed, got tank=%+v", tank)
+	}
+	if tank.Pos.Dist(vec.V2(84, 36)) > 8.0 {
+		t.Fatalf("expected light_tank to reach (84,36), got (%.1f,%.1f)", tank.Pos.X, tank.Pos.Y)
+	}
+
+	// 2. Unit spawned directly on lava moves slowly (>0) and takes 300 DPS damage.
+	victimID := w.SpawnUnit("heavy_tank", 0, vec.V2(64, 36), 0, false)
+	vStartHP := w.units[victimID].HP
+	for tick := 0; tick < 15; tick++ {
+		w.Step()
+	}
+	victim := w.units[victimID]
+	if victim == nil || victim.HP >= vStartHP-50.0 {
+		t.Fatalf("expected heavy_tank on lava to take 300 DPS tick damage, start=%.1f cur=%.1f", vStartHP, victim.HP)
+	}
+
+	// 3. Wheeled scout_buggy detours around swamp (wheels=0) to reach east side.
+	buggyID := w.SpawnUnit("scout_buggy", 0, vec.V2(84, 36), 0, false)
+	w.Enqueue(Command{
+		Kind:    CmdMove,
+		Player:  0,
+		UnitIDs: []uint32{buggyID},
+		Target:  vec.V2(116, 36),
+	})
+	buggyMaxY := 0.0
+	for tick := 0; tick < 900; tick++ {
+		w.Step()
+		if u := w.units[buggyID]; u != nil && u.Pos.Y > buggyMaxY {
+			buggyMaxY = u.Pos.Y
+		}
+	}
+	if u := w.units[buggyID]; u == nil || u.Pos.Dist(vec.V2(116, 36)) > 8.0 || buggyMaxY < 70.0 {
+		t.Fatalf("expected wheeled scout_buggy to detour south around swamp, got u=%+v maxY=%.1f", u, buggyMaxY)
 	}
 }
 
@@ -259,5 +355,91 @@ func TestArtilleryDetoursAroundOnePixelCliffLedge(t *testing.T) {
 	if u.Pos.Dist(dest) > 10.0 {
 		t.Fatalf("long_range_artillery stuck before reaching east side: pos=(%.1f,%.1f) goal=(%.1f,%.1f)",
 			u.Pos.X, u.Pos.Y, dest.X, dest.Y)
+	}
+}
+
+func TestTrackedTankPhysicallyFollowsCurvedRoadBesideGrass(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	const W, H = 320, 256
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "tank_road_follow",
+			Width:      W,
+			Height:     H,
+			Biome:      "abandoned_earth",
+			WaterLevel: 0,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, sw*sh),
+	}
+	for i := range pkg.Heights {
+		pkg.Heights[i] = 6.0
+	}
+	roadID, _ := gd.Surfaces.SurfaceID("road")
+	roadYAt := func(wx float64) float64 {
+		u := (wx - 160.0) / 120.0
+		return 56.0 + 20.0*u*u
+	}
+	for cy := 0; cy < sh; cy++ {
+		wy := float64(cy*2 + 1)
+		for cx := 0; cx < sw; cx++ {
+			wx := float64(cx*2 + 1)
+			if wx >= 28 && wx <= 292 {
+				ry := roadYAt(wx)
+				if wy >= ry-6.0 && wy <= ry+6.0 {
+					pkg.Surfaces[cy*sw+cx] = roadID
+				}
+			}
+		}
+	}
+
+	ter := terrain.New(pkg, gd)
+	w := NewWorld(ter, gd, WorldConfig{Seed: 55, PhysFactory: box2d.New, DisableCombat: true})
+	defer w.Destroy()
+
+	// Spawn a mixed squad (2x Grunt, 1x Scout buggy, 1x Light tank, matching the user's snapshot!)
+	// on grass ~12u off the road and issue one group Move order down-road to (272, 74).
+	g1 := w.SpawnUnit("grunt_robot", 0, vec.V2(42, 90), 0, false)
+	g2 := w.SpawnUnit("grunt_robot", 0, vec.V2(38, 84), 0, false)
+	buggy := w.SpawnUnit("scout_buggy", 0, vec.V2(48, 90), 0, false)
+	tank := w.SpawnUnit("light_tank", 0, vec.V2(40, 87), 0, false)
+
+	dest := vec.V2(272, 74)
+	w.Enqueue(Command{
+		Kind:    CmdMove,
+		Player:  0,
+		UnitIDs: []uint32{g1, g2, buggy, tank},
+		Target:  dest,
+	})
+
+	tankOnRoadTicks, tankMidTicks := 0, 0
+	buggyOnRoadTicks, buggyMidTicks := 0, 0
+	for tick := 0; tick < 1600; tick++ {
+		w.Step()
+		if u := w.units[tank]; u != nil && u.Pos.X >= 95 && u.Pos.X <= 210 {
+			tankMidTicks++
+			if w.ter.SurfaceAt(u.Pos.X, u.Pos.Y).Name == "road" {
+				tankOnRoadTicks++
+			}
+		}
+		if u := w.units[buggy]; u != nil && u.Pos.X >= 95 && u.Pos.X <= 210 {
+			buggyMidTicks++
+			if w.ter.SurfaceAt(u.Pos.X, u.Pos.Y).Name == "road" {
+				buggyOnRoadTicks++
+			}
+		}
+	}
+
+	if tankMidTicks == 0 || float64(tankOnRoadTicks)/float64(tankMidTicks) < 0.80 {
+		t.Fatalf("expected tracked light_tank in mixed group to stay on paved road >=80%% of mid-transit, got %d/%d",
+			tankOnRoadTicks, tankMidTicks)
+	}
+	if buggyMidTicks == 0 || float64(buggyOnRoadTicks)/float64(buggyMidTicks) < 0.80 {
+		t.Fatalf("expected wheeled scout_buggy in mixed group to stay on paved road >=80%% of mid-transit, got %d/%d",
+			buggyOnRoadTicks, buggyMidTicks)
 	}
 }

@@ -1361,13 +1361,19 @@ func TestMidpointCalibration050(t *testing.T) {
 	sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
 	totalCells := sw * sh
 	surfCounts := make(map[uint8]int)
-	impassableCells, sheerCliffCells := 0, 0
+	impassableCells, sheerCliffCells, submergedCells := 0, 0, 0
+	wl := pkg.Meta.WaterLevel
 	for cy := 0; cy < sh; cy++ {
 		for cx := 0; cx < sw; cx++ {
 			s := pkg.Surfaces[cy*sw+cx]
 			surfCounts[s]++
+			wx, wy := cx*2, cy*2
+			isSubmerged := s == SurfWater || (wl > 0 && float64(pkg.Heights[wy*pkg.Meta.Width+wx]) < wl)
+			if isSubmerged {
+				submergedCells++
+			}
 			if s != SurfWater {
-				sl := cellMaxSlope(pkg.Heights, pkg.Meta.Width, pkg.Meta.Height, cx*2, cy*2)
+				sl := cellMaxSlope(pkg.Heights, pkg.Meta.Width, pkg.Meta.Height, wx, wy)
 				if sl > cfg.MaxSlope {
 					impassableCells++
 				}
@@ -1378,7 +1384,7 @@ func TestMidpointCalibration050(t *testing.T) {
 		}
 	}
 
-	waterFrac := float64(surfCounts[SurfWater]) / float64(totalCells)
+	waterFrac := float64(submergedCells) / float64(totalCells)
 	sheerFrac := float64(sheerCliffCells) / float64(totalCells)
 	if surfCounts[SurfScorched] != 0 {
 		t.Errorf("expected 0 SurfScorched cells, got %d", surfCounts[SurfScorched])

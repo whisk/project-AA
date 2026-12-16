@@ -864,7 +864,7 @@ func (w *World) stepObstacleCrushing() {
 				continue
 			}
 			// Only tracked L/XL crush trees/fences/walls/foundations; ALL vehicles S..XL (incl. wheeled) crush bushes & reeds!
-			if obs.PartKind != PartBush && obs.PartKind != PartReeds && (uDef.Wheeled || (uDef.Class != "L" && uDef.Class != "XL")) {
+			if obs.PartKind != PartBush && obs.PartKind != PartReeds && (uDef.IsWheeled() || (uDef.Class != "L" && uDef.Class != "XL")) {
 				continue
 			}
 			oDef, hasDef := w.gd.Obstacles.Obstacles[obs.TypeKey]

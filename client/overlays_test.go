@@ -437,8 +437,14 @@ func TestDeployBarDominationBannerAndDefenceToggle(t *testing.T) {
 		HP: 155, MaxHP: 155, DeployTotal: 3.0, DeployProgress: 0.64,
 	}
 	infoDep := buildUnitTooltipInfo(mlrsDeploying, gd, 0)
-	if !strings.Contains(infoDep.Line1, "Wheeled") {
-		t.Fatalf("expected MLRS Line1 to note Wheeled, got %q", infoDep.Line1)
+	if strings.Contains(infoDep.Line1, "Wheeled") {
+		t.Fatalf("expected tracked MLRS Line1 not to note Wheeled, got %q", infoDep.Line1)
+	}
+	buggySnap := &sim.UnitSnapshot{
+		ID: 12, Kind: sim.EntityVehicle, TypeKey: "scout_buggy", Team: 0, HP: 85, MaxHP: 85,
+	}
+	if buggyInfo := buildUnitTooltipInfo(buggySnap, gd, 0); !strings.Contains(buggyInfo.Line1, "Wheeled") {
+		t.Fatalf("expected scout_buggy Line1 to note Wheeled, got %q", buggyInfo.Line1)
 	}
 	if !strings.Contains(infoDep.Line2, "Rockets 4x") || !strings.Contains(infoDep.Line2, "Deploying 64%") {
 		t.Fatalf("expected MLRS deploying Line2, got %q", infoDep.Line2)

@@ -47,10 +47,17 @@ type gmRoadClass struct {
 	ReuseMultiplier   float64 // cost multiplier when sharing an existing road/bridge
 
 	// True real-world economic build cost multipliers (15-35x bridge cost!) evaluated on the routed polyline
-	EconBridgeFixed   float64 // capital cost per new bridge built
-	EconBridgePerU    float64 // per-u economic cost of new bridge deck
-	EconBrookPerU     float64 // per-u economic cost of new brook crossing (high for bridged asphalt, low for gravel ford)
-	EconBrookFixed    float64 // fixed economic cost per new brook crossing
+	EconBridgeFixed float64 // capital cost per new bridge built
+	EconBridgePerU  float64 // per-u economic cost of new bridge deck
+	EconBrookPerU   float64 // per-u economic cost of new brook crossing (high for bridged asphalt, low for gravel ford)
+	EconBrookFixed  float64 // fixed economic cost per new brook crossing
+
+	// Civil-engineering longitudinal grading & earthwork cut/fill limits
+	MaxGrade       float64 // max longitudinal slope |dz/ds| along road centerline (e.g. 0.11 highway, 0.17 gravel)
+	MaxCutDepth    float64 // practical max excavation depth before prohibitive routing cost (e.g. 8.0m highway, 4.2m gravel)
+	MaxFillHeight  float64 // max modest fill height over small dry dips (e.g. 2.2m highway, 1.4m gravel)
+	CutCostPerSqU  float64 // routing & economic cost weight per unit cutDepth^2 along the corridor
+	FillCostPerSqU float64 // routing & economic cost weight per unit fillHeight^2 along the corridor
 }
 
 func gmDefaultRoadClasses() []gmRoadClass {
@@ -73,7 +80,7 @@ func gmDefaultRoadClasses() []gmRoadClass {
 			BenefitAffinity:   1.00,
 			MinDemandForClass: 0.48,
 			GentleSlopeExtra:  0.45,
-			SteepSlopeExtra:   3.35, // total 4.8/u at MaxSlope: climbing hills stays cheap vs bridging!
+			SteepSlopeExtra:   3.35, // total 4.8/u at MaxSlope + quadratic excavation volume cost over hills!
 			CliffPenalty:      240.0,
 			BankSetbackWeight: 5.5,
 			DeepBridgeEntry:   52.0,
@@ -85,6 +92,11 @@ func gmDefaultRoadClasses() []gmRoadClass {
 			EconBridgePerU:    24.0, // true 24x real-world bridge economics for network scoring!
 			EconBrookFixed:    160.0,
 			EconBrookPerU:     30.0, // huge penalty for asphalt across brooks!
+			MaxGrade:          0.11,
+			MaxCutDepth:       8.0,
+			MaxFillHeight:     2.2,
+			CutCostPerSqU:     0.65,
+			FillCostPerSqU:    0.45,
 		},
 		{
 			ID:                "gravel",
@@ -104,7 +116,7 @@ func gmDefaultRoadClasses() []gmRoadClass {
 			BenefitAffinity:   0.64,
 			MinDemandForClass: 0.12,
 			GentleSlopeExtra:  0.30,
-			SteepSlopeExtra:   1.90, // total 3.2/u at MaxSlope
+			SteepSlopeExtra:   1.90, // total 3.2/u at MaxSlope + lighter mountain-pass cut cost
 			CliffPenalty:      200.0,
 			BankSetbackWeight: 2.0,
 			DeepBridgeEntry:   44.0,
@@ -116,6 +128,11 @@ func gmDefaultRoadClasses() []gmRoadClass {
 			EconBridgePerU:    17.0,
 			EconBrookFixed:    10.0,
 			EconBrookPerU:     2.6, // tiny ford cost for gravel tracks!
+			MaxGrade:          0.17,
+			MaxCutDepth:       4.2,
+			MaxFillHeight:     1.4,
+			CutCostPerSqU:     0.42,
+			FillCostPerSqU:    0.30,
 		},
 	}
 }
@@ -143,8 +160,10 @@ const (
 // layers, and O(1)-reset stamped A* scratch buffers.
 type gmRoadAStarEnv struct {
 	cw, ch      int
+	gt          *gmTerrain
 	classes     []gmRoadClass
-	classCost   [][]float64 // [classIdx][cw*ch] per-world-unit static terrain cost
+	classCost   [][]float64 // [classIdx][cw*ch] per-world-unit static terrain & earthwork cost
+	estCut4u    []float64   // [cw*ch] estimated ridge/hill excavation depth (world units)
 	waterKind   []uint8     // [cw*ch] gmWater*
 	routedRank  []uint8     // [cw*ch] best class.Rank routed so far (0 = none)
 	bridgeReuse []bool      // [cw*ch] existing bridge deck centerlines & dry approach leads
@@ -158,6 +177,62 @@ type gmRoadAStarEnv struct {
 	pq       gmAStarHeap
 }
 
+// gmBoxBlurGrid4u computes a fast O(W*H) separable box blur over a cw*ch grid with radius r cells.
+func gmBoxBlurGrid4u(src []float64, cw, ch, r int) []float64 {
+	tmp := make([]float64, cw*ch)
+	dst := make([]float64, cw*ch)
+	if r < 1 {
+		copy(dst, src)
+		return dst
+	}
+	// Horizontal pass
+	for y := 0; y < ch; y++ {
+		row := y * cw
+		sum := 0.0
+		cnt := 0
+		for x := 0; x <= minInt(r, cw-1); x++ {
+			sum += src[row+x]
+			cnt++
+		}
+		for x := 0; x < cw; x++ {
+			tmp[row+x] = sum / float64(cnt)
+			addX := x + r + 1
+			if addX < cw {
+				sum += src[row+addX]
+				cnt++
+			}
+			remX := x - r
+			if remX >= 0 {
+				sum -= src[row+remX]
+				cnt--
+			}
+		}
+	}
+	// Vertical pass
+	for x := 0; x < cw; x++ {
+		sum := 0.0
+		cnt := 0
+		for y := 0; y <= minInt(r, ch-1); y++ {
+			sum += tmp[y*cw+x]
+			cnt++
+		}
+		for y := 0; y < ch; y++ {
+			dst[y*cw+x] = sum / float64(cnt)
+			addY := y + r + 1
+			if addY < ch {
+				sum += tmp[addY*cw+x]
+				cnt++
+			}
+			remY := y - r
+			if remY >= 0 {
+				sum -= tmp[remY*cw+x]
+				cnt--
+			}
+		}
+	}
+	return dst
+}
+
 func newGMRoadAStarEnv(gh *geomorphHydro, gt *gmTerrain, classes []gmRoadClass, cfg RefineConfig) *gmRoadAStarEnv {
 	cw, ch := gh.CW, gh.CH
 	total := cw * ch
@@ -166,8 +241,10 @@ func newGMRoadAStarEnv(gh *geomorphHydro, gt *gmTerrain, classes []gmRoadClass, 
 	env := &gmRoadAStarEnv{
 		cw:          cw,
 		ch:          ch,
+		gt:          gt,
 		classes:     classes,
 		classCost:   make([][]float64, len(classes)),
+		estCut4u:    make([]float64, total),
 		waterKind:   make([]uint8, total),
 		routedRank:  make([]uint8, total),
 		bridgeReuse: make([]bool, total),
@@ -179,6 +256,24 @@ func newGMRoadAStarEnv(gh *geomorphHydro, gt *gmTerrain, classes []gmRoadClass, 
 	}
 	for ci := range classes {
 		env.classCost[ci] = make([]float64, total)
+	}
+
+	// Precompute 4u dry terrain elevations and two-scale blurred baselines (56u ridge & 112u massif)
+	// so earthwork routing prices narrow spurs as excavatable cuts and tall mountains as costly climbs.
+	h4u := make([]float64, total)
+	for cy := 0; cy < ch; cy++ {
+		wy := float64(cy)*gmCellSize + 2.0
+		for cx := 0; cx < cw; cx++ {
+			wx := float64(cx)*gmCellSize + 2.0
+			h4u[cy*cw+cx] = math.Max(gt.WaterLevel, gt.sampleHeight1u(wx, wy))
+		}
+	}
+	base56 := gmBoxBlurGrid4u(h4u, cw, ch, 14)  // 56u radius: detects narrow ridges/spurs
+	base112 := gmBoxBlurGrid4u(h4u, cw, ch, 28) // 112u radius: detects broad hills/mountain massifs
+	for i := 0; i < total; i++ {
+		ridgeExcess := math.Max(0, h4u[i]-base56[i])
+		massifRise := math.Max(0, h4u[i]-base112[i])
+		env.estCut4u[i] = math.Max(ridgeExcess, massifRise*0.65)
 	}
 
 	gentle := math.Max(0.05, cfg.GentleMaxSlope)
@@ -248,10 +343,13 @@ func newGMRoadAStarEnv(gh *geomorphHydro, gt *gmTerrain, classes []gmRoadClass, 
 				continue
 			}
 
-			// Dry land: passable hills (both gentle and steep up to MaxSlope) are affordable relative
-			// to bridges; only vehicle-impassable cliffs (> MaxSlope) get heavy cliff penalties.
+			// Dry land: volume-based earthwork routing. Narrow steep spurs/ridges (estCut <= MaxCutDepth,
+			// slope <= 1.85*MaxSlope) can be punched straight through with a rocky road cut at excavation
+			// volume cost, while broad tall mountain massifs & peaks above MaxCutDepth incur prohibitive
+			// excavation cost so roads prefer valleys, natural saddles, or detours.
 			sl := gmCellMaxSlope1u(gt.Heights, gt.W, gt.H, int(wx), int(wy), 3)
 			wd := float64(gt.WaterDist[idx2])
+			estCut := env.estCut4u[idx4]
 			wetPen := 0.0
 			if surf == SurfSwamp {
 				wetPen = 2.6
@@ -261,14 +359,27 @@ func newGMRoadAStarEnv(gh *geomorphHydro, gt *gmTerrain, classes []gmRoadClass, 
 
 			for ci, c := range classes {
 				var cost float64
+				effCut := math.Max(0, estCut-0.55)
+				cutVolCost := c.CutCostPerSqU * effCut * effCut
+				if estCut > c.MaxCutDepth {
+					over := estCut - c.MaxCutDepth
+					cutVolCost += over*over*18.0 + c.CliffPenalty*0.45
+				}
 				if sl > maxSl {
-					cost = c.CliffPenalty + (sl-maxSl)*240.0
+					if estCut <= c.MaxCutDepth && sl <= maxSl*1.85 {
+						// Excavatable steep ridge/spur: pay full steep slope + excavation volume cost + rock-blasting surcharge
+						extraSl := (sl - maxSl) / math.Max(0.1, maxSl)
+						cost = 1.0 + c.GentleSlopeExtra + c.SteepSlopeExtra + cutVolCost + 4.5 + extraSl*14.0
+					} else {
+						// Sheer mountain cliff / tall massif face beyond practical open-cut depth
+						cost = c.CliffPenalty + (sl-maxSl)*240.0 + cutVolCost
+					}
 				} else if sl > gentle {
 					t := (sl - gentle) / (maxSl - gentle)
-					cost = 1.0 + c.GentleSlopeExtra + c.SteepSlopeExtra*t*t
+					cost = 1.0 + c.GentleSlopeExtra + c.SteepSlopeExtra*t*t + cutVolCost
 				} else {
 					t := sl / gentle
-					cost = 1.0 + c.GentleSlopeExtra*t
+					cost = 1.0 + c.GentleSlopeExtra*t + cutVolCost
 				}
 				if wd > 0 && wd < 16.0 {
 					cost += c.BankSetbackWeight * (1.0 - wd/16.0)
@@ -314,7 +425,7 @@ func (env *gmRoadAStarEnv) route(start, end vec.Vec2, ci int) ([]vec.Vec2, float
 	heap.Push(&env.pq, gmAStarItem{
 		idx: int32(sIdx),
 		g:   0,
-		f:   math.Hypot(float64(gx-sx), float64(gy-sy)) * gmCellSize * 1.15,
+		f:   math.Hypot(float64(gx-sx), float64(gy-sy)) * gmCellSize * 1.35,
 	})
 
 	const maxIter = 55000
@@ -397,7 +508,7 @@ func (env *gmRoadAStarEnv) route(start, end vec.Vec2, ci int) ([]vec.Vec2, float
 				env.stamp[ni] = st
 				env.gScore[ni] = ng
 				env.parent[ni] = int32(idx)
-				heur := math.Hypot(float64(gx-nx), float64(gy-ny)) * gmCellSize * 1.15
+				heur := math.Hypot(float64(gx-nx), float64(gy-ny)) * gmCellSize * 1.35
 				heap.Push(&env.pq, gmAStarItem{idx: int32(ni), g: ng, f: ng + heur})
 			}
 		}
@@ -425,8 +536,8 @@ func (env *gmRoadAStarEnv) route(start, end vec.Vec2, ci int) ([]vec.Vec2, float
 }
 
 // evaluateEconomicCost measures the true real-world civil-engineering build cost along a routed
-// polyline pts for road class ci: flat/sloped dry road + existing road/bridge reuse discounts +
-// full 17-30x new bridge construction costs (huge penalty for asphalt on brooks, tiny for gravel).
+// polyline pts for road class ci: flat/sloped dry road + exact 1D cut-and-fill excavation volume
+// required to maintain c.MaxGrade + existing road/bridge reuse discounts + full 17-30x new bridge costs.
 func (env *gmRoadAStarEnv) evaluateEconomicCost(pts []vec.Vec2, ci int) float64 {
 	if len(pts) < 2 {
 		return 0
@@ -435,6 +546,12 @@ func (env *gmRoadAStarEnv) evaluateEconomicCost(pts []vec.Vec2, ci int) float64 
 	costs := env.classCost[ci]
 	total := 0.0
 	prevWK := gmWaterNone
+
+	// Solve the actual grade-constrained vertical profile along pts (fast mode) to price real cut-and-fill earthworks!
+	var gradedZ []float64
+	if env.gt != nil {
+		gradedZ = gmSolvePolylineProfile1DFast(pts, env.gt, c.MaxGrade, c.MaxCutDepth, c.MaxFillHeight)
+	}
 
 	for i := 1; i < len(pts); i++ {
 		segLen := pts[i].Dist(pts[i-1])
@@ -467,6 +584,23 @@ func (env *gmRoadAStarEnv) evaluateEconomicCost(pts []vec.Vec2, ci int) float64 
 			uc := costs[idx]
 			if uc >= 1e6 {
 				uc = c.CliffPenalty
+			}
+			// Replace approximate cell cut estimate with exact solved 1D cut/fill volume cost along this corridor.
+			if len(gradedZ) == len(pts) && env.gt != nil {
+				rawMid := env.gt.sampleHeight1u(mid.X, mid.Y)
+				tarMid := 0.5 * (gradedZ[i-1] + gradedZ[i])
+				delta := rawMid - tarMid
+				if delta > 0 {
+					// Actual excavation cut depth needed to keep c.MaxGrade
+					uc = math.Max(1.0, uc-c.CutCostPerSqU*env.estCut4u[idx]*env.estCut4u[idx])
+					uc += c.CutCostPerSqU * delta * delta
+					if delta > c.MaxCutDepth {
+						over := delta - c.MaxCutDepth
+						uc += over * over * 16.0
+					}
+				} else if fill := -delta; fill > 0.15 {
+					uc += c.FillCostPerSqU * fill * fill
+				}
 			}
 			if rt := env.routedRank[idx]; rt > 0 {
 				if int(rt) <= c.Rank {
@@ -804,15 +938,18 @@ func (rn *gmRoadNetwork) planAndBuildGeomorphRoadNetwork(
 		builtPair[pairKey(a, b)] = true
 
 		rp := gmRoadPath{
-			Tier:     c.Rank,
-			ClassID:  c.ID,
-			MaskCode: c.MaskCode,
-			Points:   smoothPts,
-			HalfW:    c.HalfWidth,
-			Surface:  c.Surface,
-			FromZone: na.ZoneID,
-			ToZone:   nb.ZoneID,
-			IsOffmap: na.IsBorder || nb.IsBorder,
+			Tier:          c.Rank,
+			ClassID:       c.ID,
+			MaskCode:      c.MaskCode,
+			Points:        smoothPts,
+			HalfW:         c.HalfWidth,
+			MaxGrade:      c.MaxGrade,
+			MaxCutDepth:   c.MaxCutDepth,
+			MaxFillHeight: c.MaxFillHeight,
+			Surface:       c.Surface,
+			FromZone:      na.ZoneID,
+			ToZone:        nb.ZoneID,
+			IsOffmap:      na.IsBorder || nb.IsBorder,
 		}
 		rn.Roads = append(rn.Roads, rp)
 		if !mergedA {

@@ -10,16 +10,46 @@ import (
 
 // gmRoadPath is one routed highway, gravel road, off-map arterial, or bypass track in "geomorph".
 type gmRoadPath struct {
-	Tier     int    // class Rank (1 = primary arterial .. N = lightest track)
-	ClassID  string // gmRoadClass.ID ("highway", "gravel", ...)
-	MaskCode uint8  // RoadMask2u value (1 = paved arterial, 2 = gravel/track)
-	Points   []vec.Vec2
-	HalfW    float64
-	Surface  uint8
-	FromZone int
-	ToZone   int
-	IsSpur   bool
-	IsOffmap bool
+	Tier          int    // class Rank (1 = primary arterial .. N = lightest track)
+	ClassID       string // gmRoadClass.ID ("highway", "gravel", ...)
+	MaskCode      uint8  // RoadMask2u value (1 = paved arterial, 2 = gravel/track)
+	Points        []vec.Vec2
+	HalfW         float64
+	MaxGrade      float64   // max longitudinal grade |dz/ds| along centerline
+	MaxCutDepth   float64   // practical cut depth limit
+	MaxFillHeight float64   // modest dry-dip fill limit
+	SolvedElev    []float64 // solved graded centerline elevations (parallel to Points)
+	Surface       uint8
+	FromZone      int
+	ToZone        int
+	IsSpur        bool
+	IsOffmap      bool
+}
+
+func (rp gmRoadPath) effectiveEarthworkLimits() (maxGrade, maxCut, maxFill float64) {
+	maxGrade, maxCut, maxFill = rp.MaxGrade, rp.MaxCutDepth, rp.MaxFillHeight
+	if maxGrade <= 0 {
+		if rp.Tier <= 1 {
+			maxGrade = 0.11
+		} else {
+			maxGrade = 0.17
+		}
+	}
+	if maxCut <= 0 {
+		if rp.Tier <= 1 {
+			maxCut = 8.0
+		} else {
+			maxCut = 4.2
+		}
+	}
+	if maxFill <= 0 {
+		if rp.Tier <= 1 {
+			maxFill = 2.2
+		} else {
+			maxFill = 1.4
+		}
+	}
+	return maxGrade, maxCut, maxFill
 }
 
 // gmRoundabout marks a true XL-passable annular asphalt roundabout at an open Tier-1 hub.
@@ -28,6 +58,7 @@ type gmRoundabout struct {
 	ZoneID int
 	InnerR float64 // central island radius (~7.5u)
 	OuterR float64 // outer carriageway radius (~23.0u -> 15.5u XL ring lane)
+	PadZ   float64 // solved uniform terrace height shared with incoming road legs
 }
 
 // gmCrossroad records an orthogonal 90-degree town crossroad hub (+ or T).
@@ -56,6 +87,7 @@ type gmRoadNetwork struct {
 	BridgeMask2u      []bool  // true on 2u cells covered by any bridge deck/abutment
 	IntactBridges     int
 	RuinedBridges     int
+	astarEnv          *gmRoadAStarEnv // retained for Stage 8 enclave service spur routing
 }
 
 type gmAStarItem struct {
@@ -97,6 +129,7 @@ func buildGeomorphRoads(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, p Ge
 	// 1. Build extensible N-class road registry & precomputed 4u economic A* environment.
 	classes := gmDefaultRoadClasses()
 	env := newGMRoadAStarEnv(gh, gt, classes, cfg)
+	rn.astarEnv = env
 
 	// 2. Plan & build through-battlefield regional highways + benefit-minus-cost settlement links
 	//    + actual crossroads & annular roundabouts.
@@ -109,13 +142,15 @@ func buildGeomorphRoads(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, p Ge
 	//    and carve XL-passable shallow gravel bypass wading fords beside every pre-collapsed bridge!
 	rn.applyWreckBridgeCollapseAndBypassFords(gt, p, rng)
 
-	// 5. Grade dry road embankments, paint road surfaces (lowest rank first, arterial on top),
-	//    paint annular roundabouts, and re-enforce bridge soffit earthwork.
-	rn.gradeAndPaintRoads(gt, p, cfg)
+	// 5. Solve coupled road-graph longitudinal profiles (10-12% highway / 16-18% gravel grade caps),
+	//    apply unified single-pass road earthworks (no circular end-cap steps!), paint road surfaces
+	//    & roundabouts, re-enforce bridge soffits, and expose scree/rock on steep carved road-cut walls.
+	touched, touchedOrig := rn.gradeAndPaintRoads(gt, p, cfg)
 	rn.paintRoundabouts(gt, p)
 	for _, br := range rn.Bridges {
 		gmApplyBridgeCorridorEarthwork(gt, br)
 	}
+	rn.paintRoadCutWalls(gt, touched, touchedOrig)
 
 	// Mark BridgeMask2u for downstream settlement/ecology clearance.
 	rn.rebuildBridgeMask(gt)
@@ -931,15 +966,18 @@ func (rn *gmRoadNetwork) connectPlayableIslands(gh *geomorphHydro, zl *gmZoneLay
 		}
 		env.markRoad(pts, uint8(rc.Rank))
 		rn.Roads = append(rn.Roads, gmRoadPath{
-			Tier:     rc.Rank,
-			ClassID:  rc.ID,
-			MaskCode: rc.MaskCode,
-			Points:   pts,
-			HalfW:    rc.HalfWidth,
-			Surface:  rc.Surface,
-			FromZone: bestZ,
-			ToZone:   -1,
-			IsSpur:   true,
+			Tier:          rc.Rank,
+			ClassID:       rc.ID,
+			MaskCode:      rc.MaskCode,
+			Points:        pts,
+			HalfW:         rc.HalfWidth,
+			MaxGrade:      rc.MaxGrade,
+			MaxCutDepth:   rc.MaxCutDepth,
+			MaxFillHeight: rc.MaxFillHeight,
+			Surface:       rc.Surface,
+			FromZone:      bestZ,
+			ToZone:        -1,
+			IsSpur:        true,
 		})
 	}
 }
@@ -1021,15 +1059,18 @@ func (rn *gmRoadNetwork) applyWreckBridgeCollapseAndBypassFords(gt *gmTerrain, p
 			br.EndPos.Add(dir.Scale(18.0)),
 		}
 		rn.Roads = append(rn.Roads, gmRoadPath{
-			Tier:     2,
-			ClassID:  "gravel",
-			MaskCode: 2,
-			Points:   gmResamplePolyline(gmFilletPolyline(detourPts, 9.0, 3), 4.0),
-			HalfW:    6.0,
-			Surface:  SurfGravelRoad,
-			FromZone: -1,
-			ToZone:   -1,
-			IsSpur:   true,
+			Tier:          2,
+			ClassID:       "gravel",
+			MaskCode:      2,
+			Points:        gmResamplePolyline(gmFilletPolyline(detourPts, 9.0, 3), 4.0),
+			HalfW:         6.0,
+			MaxGrade:      0.17,
+			MaxCutDepth:   4.2,
+			MaxFillHeight: 1.4,
+			Surface:       SurfGravelRoad,
+			FromZone:      -1,
+			ToZone:        -1,
+			IsSpur:        true,
 		})
 	}
 }
@@ -1097,80 +1138,668 @@ func (gt *gmTerrain) carveSplashFord(center, crossDir vec.Vec2, halfSpan, laneHa
 	}
 }
 
-// gradeAndPaintRoads gently levels dry road corridors (never filling riverbeds under bridges!)
-// and paints weathered asphalt (SurfRoad) & crushed gravel (SurfGravelRoad) surfaces.
-func (rn *gmRoadNetwork) gradeAndPaintRoads(gt *gmTerrain, p GenerateParams, cfg RefineConfig) {
+// gmSolvePolylineProfile1DFast is a lightweight 2-pass cut-biased grade envelope used inside
+// evaluateEconomicCost during candidate A* screening (5x faster than the full C1 terrain solver).
+func gmSolvePolylineProfile1DFast(pts []vec.Vec2, gt *gmTerrain, maxGrade, maxCut, maxFill float64) []float64 {
+	n := len(pts)
+	z := make([]float64, n)
+	if n == 0 {
+		return z
+	}
 	wl := gt.WaterLevel
-	rn.rebuildBridgeMask(gt)
-
-	// Pass 1: Gentle dry-corridor height smoothing so roads never have sudden cliff bumps.
-	for _, rp := range rn.Roads {
-		if len(rp.Points) < 2 {
+	raw := make([]float64, n)
+	dry := make([]bool, n)
+	for i, pt := range pts {
+		h := gt.sampleHeight1u(pt.X, pt.Y)
+		raw[i] = h
+		z[i] = h
+		dry[i] = h >= wl+0.22
+	}
+	if n == 1 || maxGrade <= 0 {
+		return z
+	}
+	for i := 0; i < n; {
+		if !dry[i] {
+			i++
 			continue
 		}
-		// Compute smoothed centerline elevations along dry points.
-		elev := make([]float64, len(rp.Points))
-		dry := make([]bool, len(rp.Points))
-		for i, pt := range rp.Points {
-			h := gt.sampleHeight1u(pt.X, pt.Y)
-			elev[i] = h
-			sx := clampInt(int(pt.X)/2, 0, gt.SW-1)
-			sy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
-			dry[i] = h >= wl+0.25 && !rn.BridgeMask2u[sy*gt.SW+sx]
+		j := i
+		for j+1 < n && dry[j+1] {
+			j++
 		}
-		// 4 passes of 1D centerline smoothing across contiguous dry segments.
-		for pass := 0; pass < 4; pass++ {
-			tmp := append([]float64(nil), elev...)
-			for i := 1; i+1 < len(elev); i++ {
-				if dry[i] && dry[i-1] && dry[i+1] {
-					tmp[i] = 0.25*elev[i-1] + 0.50*elev[i] + 0.25*elev[i+1]
+		m := j - i + 1
+		if m >= 2 {
+			ds := make([]float64, m)
+			for k := 0; k < m; k++ {
+				if z[i+k] < wl+0.30 {
+					z[i+k] = wl + 0.30
+				}
+				if k > 0 {
+					ds[k] = math.Max(0.5, pts[i+k].Dist(pts[i+k-1]))
 				}
 			}
-			elev = tmp
+			for iter := 0; iter < 2; iter++ {
+				for k := 1; k < m-1; k++ {
+					avg := 0.5 * (z[i+k-1] + z[i+k+1])
+					if avg > z[i+k] {
+						z[i+k] = math.Min(raw[i+k]+maxFill, z[i+k]+(avg-z[i+k])*0.55)
+					}
+				}
+				for k := 1; k < m; k++ {
+					if lim := z[i+k-1] + maxGrade*ds[k]; z[i+k] > lim {
+						z[i+k] = math.Max(wl+0.30, lim)
+					}
+				}
+				for k := m - 2; k >= 0; k-- {
+					if lim := z[i+k+1] + maxGrade*ds[k+1]; z[i+k] > lim {
+						z[i+k] = math.Max(wl+0.30, lim)
+					}
+				}
+			}
+		}
+		i = j + 1
+	}
+	return z
+}
+
+// gmSolvePolylineProfile1D solves a cut-biased, grade-constrained 1D longitudinal elevation profile
+// along a road polyline so every contiguous dry span obeys |dz/ds| <= maxGrade (cutting through hills
+// and ridge spurs while allowing modest fills <= maxFill over small dry dips, and honoring any pinned
+// junction, roundabout, or bridge abutment elevations).
+func gmSolvePolylineProfile1D(
+	pts []vec.Vec2,
+	gt *gmTerrain,
+	bridgeMask []bool,
+	maxGrade, maxCut, maxFill float64,
+	pins map[int]float64,
+) []float64 {
+	n := len(pts)
+	out := make([]float64, n)
+	if n == 0 {
+		return out
+	}
+	wl := gt.WaterLevel
+	raw := make([]float64, n)
+	dry := make([]bool, n)
+	pinned := make([]bool, n)
+	for i, pt := range pts {
+		h := gt.sampleHeight1u(pt.X, pt.Y)
+		raw[i] = h
+		out[i] = h
+		inBridge := false
+		if len(bridgeMask) == gt.SW*gt.SH {
+			sx := clampInt(int(pt.X)/2, 0, gt.SW-1)
+			sy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
+			inBridge = bridgeMask[sy*gt.SW+sx]
+		}
+		if pz, ok := pins[i]; ok {
+			pinned[i] = true
+			dry[i] = true
+			out[i] = math.Max(wl+0.28, pz)
+		} else {
+			dry[i] = h >= wl+0.22 && !inBridge
+		}
+	}
+	if n == 1 || maxGrade <= 0 {
+		return out
+	}
+	if maxCut <= 0 {
+		maxCut = 8.0
+	}
+	if maxFill < 0 {
+		maxFill = 0
+	}
+
+	// Process each contiguous dry span independently so river/bridge water gaps never bridge terrain heights.
+	for i := 0; i < n; {
+		if !dry[i] {
+			i++
+			continue
+		}
+		j := i
+		for j+1 < n && dry[j+1] {
+			j++
+		}
+		m := j - i + 1
+		if m >= 2 {
+			z := make([]float64, m)
+			lo := make([]float64, m)
+			hi := make([]float64, m)
+			ds := make([]float64, m)
+			isPin := make([]bool, m)
+			for k := 0; k < m; k++ {
+				idx := i + k
+				isPin[k] = pinned[idx]
+				if isPin[k] {
+					z[k] = out[idx]
+					lo[k] = out[idx]
+					hi[k] = out[idx]
+				} else {
+					base := math.Max(wl+0.30, raw[idx])
+					z[k] = base
+					lo[k] = math.Max(wl+0.30, raw[idx]-maxCut)
+					hi[k] = math.Max(wl+0.30, raw[idx]+maxFill)
+				}
+				if k > 0 {
+					ds[k] = math.Max(0.5, pts[idx].Dist(pts[idx-1]))
+				}
+			}
+
+			// 1. Wide longitudinal pre-smoothing (12 passes, sigma ~ 9.8u at 4u spacing) wipes narrow spurs.
+			tmp := make([]float64, m)
+			for pass := 0; pass < 12; pass++ {
+				copy(tmp, z)
+				for k := 1; k < m-1; k++ {
+					if isPin[k] {
+						continue
+					}
+					v := 0.25*z[k-1] + 0.50*z[k] + 0.25*z[k+1]
+					tmp[k] = vec.Clamp(v, lo[k], hi[k])
+				}
+				copy(z, tmp)
+			}
+
+			// 2. Alternating cut-biased projection: modest dry-dip fill (<= maxFill) + exact bidirectional
+			//    downward-envelope grade enforcement (|dz/ds| <= maxGrade).
+			hardCutFloor := func(k int) float64 {
+				return math.Max(wl+0.30, raw[i+k]-maxCut*1.55)
+			}
+			for iter := 0; iter < 6; iter++ {
+				// Allow small concave dry dips to fill modestly up to hi[k] (maxFill) before cutting crests.
+				for fp := 0; fp < 2; fp++ {
+					copy(tmp, z)
+					for k := 1; k < m-1; k++ {
+						if isPin[k] {
+							continue
+						}
+						avg := 0.5 * (z[k-1] + z[k+1])
+						if avg > z[k] {
+							tmp[k] = math.Min(hi[k], z[k]+(avg-z[k])*0.55)
+						}
+					}
+					copy(z, tmp)
+				}
+				// Downward-envelope forward & backward sweeps (cut crests down to obey <= maxGrade).
+				for k := 1; k < m; k++ {
+					if isPin[k] {
+						continue
+					}
+					lim := z[k-1] + maxGrade*ds[k]
+					if z[k] > lim {
+						z[k] = math.Max(hardCutFloor(k), lim)
+					}
+				}
+				for k := m - 2; k >= 0; k-- {
+					if isPin[k] {
+						continue
+					}
+					lim := z[k+1] + maxGrade*ds[k+1]
+					if z[k] > lim {
+						z[k] = math.Max(hardCutFloor(k), lim)
+					}
+				}
+				// Upward tie-in sweeps so pinned bridge abutments / roundabouts never drop off a cliff.
+				for k := 1; k < m; k++ {
+					if isPin[k] {
+						continue
+					}
+					lim := z[k-1] - maxGrade*ds[k]
+					if z[k] < lim {
+						z[k] = math.Min(hi[k]+1.25, lim)
+					}
+				}
+				for k := m - 2; k >= 0; k-- {
+					if isPin[k] {
+						continue
+					}
+					lim := z[k+1] - maxGrade*ds[k+1]
+					if z[k] < lim {
+						z[k] = math.Min(hi[k]+1.25, lim)
+					}
+				}
+			}
+
+			// 3. Final curvature smoothing + one final strict bidirectional grade pass for C1 transitions.
+			for pass := 0; pass < 3; pass++ {
+				copy(tmp, z)
+				for k := 1; k < m-1; k++ {
+					if isPin[k] {
+						continue
+					}
+					v := 0.25*z[k-1] + 0.50*z[k] + 0.25*z[k+1]
+					tmp[k] = vec.Clamp(v, hardCutFloor(k), hi[k]+1.25)
+				}
+				copy(z, tmp)
+			}
+			for k := 1; k < m; k++ {
+				if isPin[k] {
+					continue
+				}
+				if lim := z[k-1] + maxGrade*ds[k]; z[k] > lim {
+					z[k] = math.Max(hardCutFloor(k), lim)
+				}
+			}
+			for k := m - 2; k >= 0; k-- {
+				if isPin[k] {
+					continue
+				}
+				if lim := z[k+1] + maxGrade*ds[k+1]; z[k] > lim {
+					z[k] = math.Max(hardCutFloor(k), lim)
+				}
+			}
+
+			for k := 0; k < m; k++ {
+				out[i+k] = z[k]
+			}
+		}
+		i = j + 1
+	}
+	return out
+}
+
+// gmQueryRoadElevation finds the closest solved road in solvedIdxs to pt within maxDist,
+// returning the interpolated elevation along that parent road, the road index, and whether matched.
+func (rn *gmRoadNetwork) querySolvedRoadElevation(pt vec.Vec2, solvedIdxs []int, extraPad float64) (float64, int, bool) {
+	bestD := math.Inf(1)
+	bestZ := 0.0
+	bestIdx := -1
+	for _, ri := range solvedIdxs {
+		rp := &rn.Roads[ri]
+		if len(rp.Points) < 2 || len(rp.SolvedElev) != len(rp.Points) {
+			continue
+		}
+		thresh := rp.HalfW + extraPad
+		for i := 0; i+1 < len(rp.Points); i++ {
+			a, b := rp.Points[i], rp.Points[i+1]
+			if pt.X < math.Min(a.X, b.X)-thresh || pt.X > math.Max(a.X, b.X)+thresh ||
+				pt.Y < math.Min(a.Y, b.Y)-thresh || pt.Y > math.Max(a.Y, b.Y)+thresh {
+				continue
+			}
+			d, t := gmDistPointToSegT(pt, a, b)
+			if d <= thresh && d < bestD {
+				bestD = d
+				bestZ = rp.SolvedElev[i]*(1.0-t) + rp.SolvedElev[i+1]*t
+				bestIdx = ri
+			}
+		}
+	}
+	return bestZ, bestIdx, bestIdx >= 0
+}
+
+// gmRoadBankWidth computes the realistic lateral grading skirt width outside halfW:
+// shallow cuts & modest fills keep gentle vehicle-enterable shoulders, while deeper cuts
+// hold a natural rock/scree cut batter that forms tactical defiles through hills and ridges.
+func gmRoadBankWidth(delta float64) float64 {
+	if delta > 0 {
+		// Cut into hillside (terrain higher than roadbed)
+		if delta <= 1.4 {
+			return math.Max(6.0, delta/0.30)
+		}
+		return vec.Clamp(4.6+delta*1.12, 6.0, 14.0)
+	}
+	// Modest fill embankment across dry dip
+	fill := -delta
+	return vec.Clamp(math.Max(6.0, fill/0.32), 6.0, 10.5)
+}
+
+// solveRoadProfileWithPins builds roundabout, bridge-abutment, and parent-road junction pins for road ri,
+// solves its cut-biased grade-constrained profile into rn.Roads[ri].SolvedElev, and reports whether its
+// start/end endpoints terminate at a T-junction on an already-solved parent road (for half-plane clipping).
+func (rn *gmRoadNetwork) solveRoadProfileWithPins(
+	ri int,
+	gt *gmTerrain,
+	solvedIdxs []int,
+	extraPins map[int]float64,
+) (startClip, endClip bool) {
+	rp := &rn.Roads[ri]
+	n := len(rp.Points)
+	if n < 2 {
+		return false, false
+	}
+	pins := make(map[int]float64, 8)
+	for k, v := range extraPins {
+		pins[k] = v
+	}
+
+	// 1. Pin road vertices entering/exiting roundabouts to each roundabout's uniform PadZ.
+	for _, rb := range rn.Roundabouts {
+		if rb.PadZ <= 0 {
+			continue
+		}
+		rPin := rb.OuterR + 4.0
+		rPinSq := rPin * rPin
+		for i, pt := range rp.Points {
+			if pt.DistSq(rb.Center) <= rPinSq {
+				pins[i] = rb.PadZ
+			}
+		}
+	}
+
+	// 2. Pin vertices right at bridge abutments to deck heights so approaches glide seamlessly onto decks.
+	for _, br := range rn.Bridges {
+		for i, pt := range rp.Points {
+			if pt.DistSq(br.StartPos) <= 36.0 {
+				pins[i] = br.DeckZStart - 0.05
+			} else if pt.DistSq(br.EndPos) <= 36.0 {
+				pins[i] = br.DeckZEnd - 0.05
+			}
+		}
+	}
+
+	// 3. Couple junctions with already-solved higher/earlier roads:
+	//    - Endpoints terminating on a parent road pin directly to parent's smooth elevation & enable half-plane clip.
+	//    - Interior crossings (+ crossroads) pin cleanly so intersecting highways meet at one exact elevation.
+	if len(solvedIdxs) > 0 {
+		if _, has := pins[0]; !has {
+			if pz, _, ok := rn.querySolvedRoadElevation(rp.Points[0], solvedIdxs, 5.5); ok {
+				pins[0] = pz
+				startClip = true
+			}
+		}
+		if _, has := pins[n-1]; !has {
+			if pz, _, ok := rn.querySolvedRoadElevation(rp.Points[n-1], solvedIdxs, 5.5); ok {
+				pins[n-1] = pz
+				endClip = true
+			}
+		}
+		for i := 1; i < n-1; i++ {
+			if _, has := pins[i]; has {
+				continue
+			}
+			if pz, _, ok := rn.querySolvedRoadElevation(rp.Points[i], solvedIdxs, 1.5); ok {
+				pins[i] = pz
+			}
+		}
+	}
+
+	maxG, maxC, maxF := rp.effectiveEarthworkLimits()
+	rp.SolvedElev = gmSolvePolylineProfile1D(rp.Points, gt, rn.BridgeMask2u, maxG, maxC, maxF, pins)
+	return startClip, endClip
+}
+
+// applyRoadEarthworks applies solved road profiles for roadIdxs onto gt.Heights in a single unified
+// closest-segment-per-road pass (scoped to the tight bounding box of roadIdxs) with junction half-plane
+// clipping and smooth cross-road blending, eliminating circular t=0 end-cap steps and self-overwrites.
+// Returns the list of modified 1u pixel indices and their original pre-earthwork elevations.
+func (rn *gmRoadNetwork) applyRoadEarthworks(
+	gt *gmTerrain,
+	roadIdxs []int,
+	startClips, endClips map[int]bool,
+) ([]int32, []float32) {
+	W, H := gt.W, gt.H
+	wl := gt.WaterLevel
+	const maxBankPad = 14.5
+
+	// Compute tight bounding box across roadIdxs so single-spur grading allocates ~100KB instead of ~70MB.
+	bMinX, bMinY := W-1, H-1
+	bMaxX, bMaxY := 0, 0
+	anyPts := false
+	for _, ri := range roadIdxs {
+		rp := &rn.Roads[ri]
+		if len(rp.Points) < 2 || len(rp.SolvedElev) != len(rp.Points) {
+			continue
+		}
+		pad := rp.HalfW + maxBankPad
+		for _, pt := range rp.Points {
+			if x := int(math.Floor(pt.X - pad)); x < bMinX {
+				bMinX = x
+			}
+			if x := int(math.Ceil(pt.X + pad)); x > bMaxX {
+				bMaxX = x
+			}
+			if y := int(math.Floor(pt.Y - pad)); y < bMinY {
+				bMinY = y
+			}
+			if y := int(math.Ceil(pt.Y + pad)); y > bMaxY {
+				bMaxY = y
+			}
+			anyPts = true
+		}
+	}
+	if !anyPts {
+		return nil, nil
+	}
+	bMinX = clampInt(bMinX, 0, W-1)
+	bMaxX = clampInt(bMaxX, 0, W-1)
+	bMinY = clampInt(bMinY, 0, H-1)
+	bMaxY = clampInt(bMaxY, 0, H-1)
+	bw := bMaxX - bMinX + 1
+	bh := bMaxY - bMinY + 1
+	bTotal := bw * bh
+
+	roadStamp := make([]uint32, bTotal)
+	roadBestD := make([]float32, bTotal)
+	roadBestZ := make([]float32, bTotal)
+	var curStamp uint32
+
+	globalIdx := make([]int32, bTotal) // 0 = unseen, else 1-based index into globalTouched
+	accOneMinusW := make([]float32, 0, minInt(bTotal, 65536))
+	accP := make([]float32, 0, minInt(bTotal, 65536))
+	accPZ := make([]float32, 0, minInt(bTotal, 65536))
+	globalTouched := make([]int32, 0, minInt(bTotal, 65536))
+	globalOrig := make([]float32, 0, minInt(bTotal, 65536))
+	localTouched := make([]int32, 0, minInt(bTotal, 16384))
+
+	for _, ri := range roadIdxs {
+		rp := &rn.Roads[ri]
+		if len(rp.Points) < 2 || len(rp.SolvedElev) != len(rp.Points) {
+			continue
+		}
+		halfW := rp.HalfW
+		maxOuter := halfW + maxBankPad
+		clipStart := startClips[ri]
+		clipEnd := endClips[ri]
+
+		// Determine dry flags per point (matching the 1D solver).
+		dry := make([]bool, len(rp.Points))
+		for i, pt := range rp.Points {
+			sx := clampInt(int(pt.X)/2, 0, gt.SW-1)
+			sy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
+			dry[i] = rp.SolvedElev[i] >= wl+0.25 && !rn.BridgeMask2u[sy*gt.SW+sx]
 		}
 
-		// Stamp cross-section leveling along dry segments.
-		halfW := rp.HalfW
-		outerW := halfW + 7.0
-		for i := 0; i+1 < len(rp.Points); i++ {
+		curStamp++
+		localTouched = localTouched[:0]
+		nSeg := len(rp.Points) - 1
+		for i := 0; i < nSeg; i++ {
 			if !dry[i] && !dry[i+1] {
 				continue
 			}
 			a, b := rp.Points[i], rp.Points[i+1]
-			za, zb := elev[i], elev[i+1]
-			x0 := clampInt(int(math.Floor(math.Min(a.X, b.X)-outerW)), 0, gt.W-1)
-			x1 := clampInt(int(math.Ceil(math.Max(a.X, b.X)+outerW)), 0, gt.W-1)
-			y0 := clampInt(int(math.Floor(math.Min(a.Y, b.Y)-outerW)), 0, gt.H-1)
-			y1 := clampInt(int(math.Ceil(math.Max(a.Y, b.Y)+outerW)), 0, gt.H-1)
+			za, zb := rp.SolvedElev[i], rp.SolvedElev[i+1]
+			abx, aby := b.X-a.X, b.Y-a.Y
+			l2 := abx*abx + aby*aby
+			invL2 := 0.0
+			if l2 >= 1e-8 {
+				invL2 = 1.0 / l2
+			}
+			// Estimate tight per-segment bank skirt width from local relief so flat plains scan a compact box.
+			midX, midY := 0.5*(a.X+b.X), 0.5*(a.Y+b.Y)
+			maxRel := math.Max(
+				math.Abs(gt.sampleHeight1u(a.X, a.Y)-za),
+				math.Max(math.Abs(gt.sampleHeight1u(b.X, b.Y)-zb), math.Abs(gt.sampleHeight1u(midX, midY)-0.5*(za+zb))),
+			)
+			segOuter := math.Min(maxOuter, halfW+gmRoadBankWidth(maxRel+1.6)+1.5)
+			segOuterSq := segOuter * segOuter
+			x0 := clampInt(int(math.Floor(math.Min(a.X, b.X)-segOuter)), bMinX, bMaxX)
+			x1 := clampInt(int(math.Ceil(math.Max(a.X, b.X)+segOuter)), bMinX, bMaxX)
+			y0 := clampInt(int(math.Floor(math.Min(a.Y, b.Y)-segOuter)), bMinY, bMaxY)
+			y1 := clampInt(int(math.Ceil(math.Max(a.Y, b.Y)+segOuter)), bMinY, bMaxY)
 			for y := y0; y <= y1; y++ {
-				row := y * gt.W
+				row := y * W
+				bRow := (y - bMinY) * bw
+				sy := clampInt(y/2, 0, gt.SH-1)
+				fy := float64(y)
+				pay := fy - a.Y
 				for x := x0; x <= x1; x++ {
 					sx := clampInt(x/2, 0, gt.SW-1)
-					sy := clampInt(y/2, 0, gt.SH-1)
 					if rn.BridgeMask2u[sy*gt.SW+sx] {
 						continue
 					}
-					cur := float64(gt.Heights[row+x])
-					if cur < wl-0.25 {
+					idx := row + x
+					if float64(gt.Heights[idx]) < wl-0.20 {
 						continue
 					}
-					d, t := gmDistPointToSegT(vec.V2(float64(x), float64(y)), a, b)
-					if d >= outerW {
+					pax := float64(x) - a.X
+					t := 0.0
+					if invL2 > 0 {
+						t = (pax*abx + pay*aby) * invL2
+						if t < 0 {
+							t = 0
+						} else if t > 1 {
+							t = 1
+						}
+					}
+					// Half-plane clip at T-junction endpoints so a branch road NEVER stamps a circular
+					// t=0 / t=1 shelf back across the sloped main highway it joins!
+					if clipStart && i == 0 && t <= 0.001 {
 						continue
 					}
-					targetZ := math.Max(wl+0.30, za*(1.0-t)+zb*t)
-					w := 1.0 - vec.Smoothstep(halfW*0.75, outerW, d)
-					gt.Heights[row+x] = float32(vec.Lerp(cur, targetZ, w*0.72))
+					if clipEnd && i == nSeg-1 && t >= 0.999 {
+						continue
+					}
+					dx := pax - abx*t
+					dy := pay - aby*t
+					dSq := dx*dx + dy*dy
+					if dSq >= segOuterSq {
+						continue
+					}
+					df := float32(math.Sqrt(dSq))
+					z := za*(1.0-t) + zb*t
+					bIdx := bRow + (x - bMinX)
+					if roadStamp[bIdx] != curStamp {
+						roadStamp[bIdx] = curStamp
+						roadBestD[bIdx] = df
+						roadBestZ[bIdx] = float32(z)
+						localTouched = append(localTouched, int32(bIdx))
+					} else if df < roadBestD[bIdx] {
+						roadBestD[bIdx] = df
+						roadBestZ[bIdx] = float32(z)
+					}
 				}
+			}
+		}
+
+		priMult := 1.0
+		if rp.Tier <= 1 && !rp.IsSpur {
+			priMult = 2.4
+		} else if rp.Tier <= 1 {
+			priMult = 1.4
+		}
+
+		for _, bIdx32 := range localTouched {
+			bIdx := int(bIdx32)
+			x := bMinX + bIdx%bw
+			y := bMinY + bIdx/bw
+			idx := y*W + x
+			cur := float64(gt.Heights[idx])
+			d := float64(roadBestD[bIdx])
+			tarZ := math.Max(wl+0.30, float64(roadBestZ[bIdx]))
+			bankW := gmRoadBankWidth(cur - tarZ)
+			outerW := halfW + bankW
+			if d >= outerW {
+				continue
+			}
+			var w float64
+			if d <= halfW*0.92 {
+				w = 1.0 // flat full-width carriageway cross-section (zero hillside tilt on asphalt!)
+			} else {
+				w = 1.0 - vec.Smoothstep(halfW*0.92, outerW, d)
+			}
+			if w <= 0.002 {
+				continue
+			}
+			dEff := math.Max(0.0, d-halfW*0.35)
+			pWeight := float32(w * priMult / (0.25 + dEff*dEff))
+			slot := globalIdx[bIdx]
+			if slot == 0 {
+				slot = int32(len(globalTouched) + 1)
+				globalIdx[bIdx] = slot
+				globalTouched = append(globalTouched, int32(idx))
+				globalOrig = append(globalOrig, gt.Heights[idx])
+				accOneMinusW = append(accOneMinusW, float32(1.0-w))
+				accP = append(accP, pWeight)
+				accPZ = append(accPZ, pWeight*float32(tarZ))
+			} else {
+				k := int(slot - 1)
+				accOneMinusW[k] *= float32(1.0 - w)
+				accP[k] += pWeight
+				accPZ[k] += pWeight * float32(tarZ)
 			}
 		}
 	}
 
-	// Pass 2: Paint road surfaces onto gt.Surfaces (lowest-priority rank first, Rank 1 arterial on top).
-	paintOrder := make([]int, len(rn.Roads))
-	for i := range paintOrder {
-		paintOrder[i] = i
+	// Single unified write to gt.Heights across all touched pixels.
+	for k, idx32 := range globalTouched {
+		if accP[k] <= 1e-6 {
+			continue
+		}
+		idx := int(idx32)
+		cur := float64(globalOrig[k])
+		tarZ := float64(accPZ[k]) / float64(accP[k])
+		finalW := vec.Clamp(1.0-float64(accOneMinusW[k]), 0.0, 1.0)
+		gt.Heights[idx] = float32(vec.Lerp(cur, tarZ, finalW))
 	}
+	return globalTouched, globalOrig
+}
+
+// paintRoadCutWalls exposes natural SurfScree and SurfRock materials on newly carved steep road-cut
+// embankments outside the road carriageway, keeping waterline buffers clean so no grass-below-rock
+// bank inversions occur.
+func (rn *gmRoadNetwork) paintRoadCutWalls(gt *gmTerrain, touched1u []int32, touchedOrig []float32) {
+	if len(touched1u) == 0 || len(touched1u) != len(touchedOrig) {
+		return
+	}
+	W, H := gt.W, gt.H
+	sw, sh := gt.SW, gt.SH
+	maxCut2u := make([]float32, sw*sh)
+	touched2u := make([]int32, 0, len(touched1u)/4+1)
+	for k, idx32 := range touched1u {
+		idx := int(idx32)
+		cut := touchedOrig[k] - gt.Heights[idx]
+		if cut < 0.70 {
+			continue
+		}
+		x, y := idx%W, idx/W
+		cx, cy := clampInt(x/2, 0, sw-1), clampInt(y/2, 0, sh-1)
+		idx2 := cy*sw + cx
+		if maxCut2u[idx2] == 0 {
+			touched2u = append(touched2u, int32(idx2))
+		}
+		if cut > maxCut2u[idx2] {
+			maxCut2u[idx2] = cut
+		}
+	}
+	for _, idx232 := range touched2u {
+		idx2 := int(idx232)
+		if rn.RoadMask2u[idx2] != 0 || rn.BridgeMask2u[idx2] {
+			continue
+		}
+		s := gt.Surfaces[idx2]
+		if s == SurfWater || s == SurfRoad || s == SurfGravelRoad || s == SurfConcrete || s == SurfLava {
+			continue
+		}
+		if gt.WaterDist[idx2] <= 8.5 {
+			continue
+		}
+		cx, cy := idx2%sw, idx2/sw
+		wx := clampInt(cx*2+1, 1, W-2)
+		wy := clampInt(cy*2+1, 1, H-2)
+		cutDepth := float64(maxCut2u[idx2])
+		sl := gmCellMaxSlope1u(gt.Heights, W, H, wx, wy, 1)
+		if sl >= 0.56 && cutDepth >= 1.25 {
+			gt.Surfaces[idx2] = SurfRock
+		} else if sl >= 0.36 && cutDepth >= 0.75 {
+			if s != SurfRock {
+				gt.Surfaces[idx2] = SurfScree
+			}
+		}
+	}
+}
+
+func (rn *gmRoadNetwork) paintRoadSurfacesSubset(gt *gmTerrain, roadIdxs []int) {
+	wl := gt.WaterLevel
+	paintOrder := append([]int(nil), roadIdxs...)
 	sort.SliceStable(paintOrder, func(i, j int) bool {
 		return rn.Roads[paintOrder[i]].Tier > rn.Roads[paintOrder[j]].Tier
 	})
@@ -1219,6 +1848,72 @@ func (rn *gmRoadNetwork) gradeAndPaintRoads(gt *gmTerrain, p GenerateParams, cfg
 	}
 }
 
+// gradeAndPaintRoads solves coupled grade-constrained vertical profiles across the entire road graph,
+// grades dry road corridors & cut embankments in a single unified pass (never filling riverbeds under
+// bridges or stamping circular T-junction end-caps!), and paints road surfaces onto gt.Surfaces.
+func (rn *gmRoadNetwork) gradeAndPaintRoads(gt *gmTerrain, p GenerateParams, cfg RefineConfig) ([]int32, []float32) {
+	rn.rebuildBridgeMask(gt)
+
+	// 1. Pre-solve each roundabout's uniform terrace height so incoming road legs tie in seamlessly.
+	for i := range rn.Roundabouts {
+		rb := &rn.Roundabouts[i]
+		rb.PadZ = math.Max(gt.WaterLevel+0.45, gt.sampleHeight1u(rb.Center.X, rb.Center.Y))
+	}
+
+	// 2. Solve road vertical profiles in priority order (Rank 1 arteries first, then spurs & gravel)
+	//    so main highways keep smooth continuous hillside climbs and T-branches tie into them cleanly.
+	solveOrder := make([]int, len(rn.Roads))
+	for i := range solveOrder {
+		solveOrder[i] = i
+	}
+	sort.SliceStable(solveOrder, func(i, j int) bool {
+		a, b := rn.Roads[solveOrder[i]], rn.Roads[solveOrder[j]]
+		if a.Tier != b.Tier {
+			return a.Tier < b.Tier
+		}
+		if a.IsSpur != b.IsSpur {
+			return !a.IsSpur
+		}
+		return false
+	})
+
+	solvedIdxs := make([]int, 0, len(solveOrder))
+	startClips := make(map[int]bool, len(solveOrder))
+	endClips := make(map[int]bool, len(solveOrder))
+	for _, ri := range solveOrder {
+		sc, ec := rn.solveRoadProfileWithPins(ri, gt, solvedIdxs, nil)
+		startClips[ri] = sc
+		endClips[ri] = ec
+		solvedIdxs = append(solvedIdxs, ri)
+	}
+
+	// 3. Apply unified single-pass 2D terrain earthworks and paint asphalt/gravel road surfaces.
+	touched, touchedOrig := rn.applyRoadEarthworks(gt, solveOrder, startClips, endClips)
+	rn.paintRoadSurfacesSubset(gt, solveOrder)
+	return touched, touchedOrig
+}
+
+// gradeAndPaintSpur grades and paints a single Stage 8 enclave service spur using the exact same
+// coupled profile solver, half-plane T-junction clip, and cut-wall material system as Stage 7 roads.
+func (rn *gmRoadNetwork) gradeAndPaintSpur(gt *gmTerrain, spurIdx int, enclaveCenterZ float64) {
+	if spurIdx < 0 || spurIdx >= len(rn.Roads) {
+		return
+	}
+	solvedIdxs := make([]int, 0, len(rn.Roads)-1)
+	for i := range rn.Roads {
+		if i != spurIdx && len(rn.Roads[i].SolvedElev) == len(rn.Roads[i].Points) && len(rn.Roads[i].Points) >= 2 {
+			solvedIdxs = append(solvedIdxs, i)
+		}
+	}
+	extraPins := map[int]float64{
+		0: math.Max(gt.WaterLevel+0.30, enclaveCenterZ),
+	}
+	sc, ec := rn.solveRoadProfileWithPins(spurIdx, gt, solvedIdxs, extraPins)
+	touched, touchedOrig := rn.applyRoadEarthworks(gt, []int{spurIdx}, map[int]bool{spurIdx: sc}, map[int]bool{spurIdx: ec})
+	rn.paintRoadSurfacesSubset(gt, []int{spurIdx})
+	rn.paintRoadCutWalls(gt, touched, touchedOrig)
+}
+
 // paintRoundabouts flattens and paints true XL-passable annular asphalt ring roundabouts.
 func (rn *gmRoadNetwork) paintRoundabouts(gt *gmTerrain, p GenerateParams) {
 	islandSurf := uint8(SurfGround)
@@ -1226,7 +1921,14 @@ func (rn *gmRoadNetwork) paintRoundabouts(gt *gmTerrain, p GenerateParams) {
 		islandSurf = SurfSand
 	}
 	for _, rb := range rn.Roundabouts {
-		gmFlattenTerracePad(gt.Heights, gt.W, gt.H, rb.Center, rb.OuterR+3.0, rb.OuterR+14.0, gt.WaterLevel+0.45, gt.WaterLevel)
+		padMin := gt.WaterLevel + 0.45
+		if rb.PadZ > padMin {
+			// Ensure roundabout pad matches the exact elevation solved for its incoming highways.
+			cx := clampInt(int(rb.Center.X), 0, gt.W-1)
+			cy := clampInt(int(rb.Center.Y), 0, gt.H-1)
+			gt.Heights[cy*gt.W+cx] = float32(rb.PadZ)
+		}
+		gmFlattenTerracePad(gt.Heights, gt.W, gt.H, rb.Center, rb.OuterR+3.0, rb.OuterR+14.0, padMin, gt.WaterLevel)
 		rMax := rb.OuterR + 3.0
 		cx0 := clampInt(int(rb.Center.X-rMax)/2, 0, gt.SW-1)
 		cx1 := clampInt(int(rb.Center.X+rMax)/2, 0, gt.SW-1)

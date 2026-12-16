@@ -3,6 +3,7 @@ package mapgen
 import (
 	"flag"
 	"math"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -662,8 +663,11 @@ func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
 		t.Fatalf("expected robot maxSlope > tracked maxSlope, got robot=%.2f tracked=%.2f",
 			profs[gmMobRobot].MaxSlope, profs[gmMobTracked].MaxSlope)
 	}
-	if profs[gmMobTracked].SurfSpeed[SurfWater] != 0 || profs[gmMobWheeled].SurfSpeed[SurfLava] != 0 {
-		t.Fatalf("expected water/lava impassable (0 speed)")
+	if profs[gmMobTracked].SurfSpeed[SurfWater] != 0 || profs[gmMobWheeled].SurfSpeed[SurfSwamp] != 0 {
+		t.Fatalf("expected deep_water (all) and swamp (wheeled) impassable (0 speed)")
+	}
+	if profs[gmMobTracked].SurfSpeed[SurfLava] <= 0 || profs[gmMobWheeled].SurfSpeed[SurfLava] <= 0 {
+		t.Fatalf("expected lava to have slow (>0) speed")
 	}
 
 	// Synthetic marsh-band mobility test: simulate wheeled=0 on SurfMarsh while tracked/robot remain passable.
@@ -1073,5 +1077,260 @@ func TestGeomorphMountainsCrossMapEdges(t *testing.T) {
 
 	if edgeMountainSeeds < 4 {
 		t.Errorf("expected mountains to naturally cross map edges on at least 4/%d seeds, got %d", len(seeds), edgeMountainSeeds)
+	}
+}
+
+// TestGeomorphRoadEarthworksGradeCapsCutWallsAndTJunctions verifies:
+//  1. 1D cut-biased longitudinal profile solver enforces <=11% highway and <=17% gravel grade caps
+//     by excavating hills/ridges while limiting dry-dip fills.
+//  2. Hillside T-junctions keep the climbing main highway continuous (zero circular t=0 bump/step!)
+//     and tie the branch road cleanly into the junction elevation.
+//  3. Deep road cuts through a hill ridge produce a flat carriageway cross-section and automatically
+//     expose SurfScree / SurfRock on the steep carved cut walls.
+//  4. Full end-to-end map generation on the Snapshot 3 seed (267652053) and a mountainous map keeps
+//     dry interior asphalt roads gentle with zero validation errors.
+func TestGeomorphRoadEarthworksGradeCapsCutWallsAndTJunctions(t *testing.T) {
+	// 1. Synthetic 1D ridge + dry dip profile cap check (highway 11% vs gravel 17%).
+	{
+		const W, H = 256, 256
+		sw, sh := W/2, H/2
+		gt := &gmTerrain{
+			W: W, H: H, SW: sw, SH: sh, WaterLevel: 7.0,
+			Heights:   make([]float32, W*H),
+			Surfaces:  make([]uint8, sw*sh),
+			WaterDist: make([]float32, sw*sh),
+		}
+		for i := range gt.WaterDist {
+			gt.WaterDist[i] = 100.0
+		}
+		for y := 0; y < H; y++ {
+			for x := 0; x < W; x++ {
+				fx := float64(x)
+				// Base 10.0m + sharp 5.5m hill ridge at x=128 (sigma=12u) + modest 1.6m dry dip at x=72
+				ridge := 5.5 * math.Exp(-((fx-128.0)*(fx-128.0))/(2.0*12.0*12.0))
+				dip := -1.6 * math.Exp(-((fx-72.0)*(fx-72.0))/(2.0*8.0*8.0))
+				gt.Heights[y*W+x] = float32(10.0 + ridge + dip)
+			}
+		}
+		pts := gmResamplePolyline([]vec.Vec2{vec.V2(24, 128), vec.V2(232, 128)}, 4.0)
+
+		zHwy := gmSolvePolylineProfile1D(pts, gt, nil, 0.11, 8.0, 2.2, nil)
+		zGrv := gmSolvePolylineProfile1D(pts, gt, nil, 0.17, 4.2, 1.4, nil)
+
+		maxGradeHwy := 0.0
+		maxCutHwy := 0.0
+		for i := 0; i < len(pts); i++ {
+			if cut := gt.sampleHeight1u(pts[i].X, pts[i].Y) - zHwy[i]; cut > maxCutHwy {
+				maxCutHwy = cut
+			}
+			if i > 0 {
+				g := math.Abs(zHwy[i]-zHwy[i-1]) / pts[i].Dist(pts[i-1])
+				if g > maxGradeHwy {
+					maxGradeHwy = g
+				}
+			}
+		}
+		if maxGradeHwy > 0.115 {
+			t.Fatalf("highway longitudinal grade exceeded 11%% cap: got %.3f", maxGradeHwy)
+		}
+		if maxCutHwy < 2.0 {
+			t.Fatalf("expected highway to cut deeply into 5.5m ridge (>=2.0m cut), got %.2fm", maxCutHwy)
+		}
+
+		maxGradeGrv := 0.0
+		maxCutGrv := 0.0
+		for i := 0; i < len(pts); i++ {
+			if cut := gt.sampleHeight1u(pts[i].X, pts[i].Y) - zGrv[i]; cut > maxCutGrv {
+				maxCutGrv = cut
+			}
+			if i > 0 {
+				g := math.Abs(zGrv[i]-zGrv[i-1]) / pts[i].Dist(pts[i-1])
+				if g > maxGradeGrv {
+					maxGradeGrv = g
+				}
+			}
+		}
+		if maxGradeGrv > 0.175 {
+			t.Fatalf("gravel longitudinal grade exceeded 17%% cap: got %.3f", maxGradeGrv)
+		}
+		if maxCutGrv >= maxCutHwy {
+			t.Fatalf("expected looser-grade gravel cut (%.2fm) to cut less deeply than highway (%.2fm)", maxCutGrv, maxCutHwy)
+		}
+
+		// 3. Apply unified 2D highway cut through that same 5.5m ridge & verify flat carriageway + scree/rock cut walls!
+		rn := &gmRoadNetwork{
+			RoadMask2u:   make([]uint8, sw*sh),
+			BridgeMask2u: make([]bool, sw*sh),
+			Roads: []gmRoadPath{
+				{
+					Tier: 1, ClassID: "highway", MaskCode: 1, Points: pts, HalfW: 7.5,
+					MaxGrade: 0.11, MaxCutDepth: 8.0, MaxFillHeight: 2.2, Surface: SurfRoad,
+				},
+			},
+		}
+		p := DefaultGenerateParams("small", "abandoned_earth", 1)
+		cfg := DefaultRefineConfig("cut_test", 1)
+		touched, touchedOrig := rn.gradeAndPaintRoads(gt, p, cfg)
+		rn.paintRoadCutWalls(gt, touched, touchedOrig)
+
+		// Verify carriageway across the ridge crest (x=128, |y-128| <= 5) is flat & gentle
+		for dy := -5; dy <= 5; dy++ {
+			sl := gmCellMaxSlope1u(gt.Heights, W, H, 128, 128+dy, 1)
+			if sl > 0.15 {
+				t.Fatalf("expected flat carriageway inside hill cut at (128, %d), got slope=%.3f", 128+dy, sl)
+			}
+		}
+		// Verify steep carved cut-walls flanking the road at x=128 expose SurfScree or SurfRock!
+		cutWallRocky := 0
+		for dy := -18; dy <= 18; dy++ {
+			if dy >= -8 && dy <= 8 {
+				continue
+			}
+			cy := (128 + dy) / 2
+			cx := 128 / 2
+			if s := gt.Surfaces[cy*sw+cx]; s == SurfScree || s == SurfRock {
+				cutWallRocky++
+			}
+		}
+		if cutWallRocky == 0 {
+			t.Fatalf("expected steep 3m+ road cut walls flanking (128,128) to expose SurfScree or SurfRock")
+		}
+	}
+
+	// 2. Hillside T-junction test (reproduces Snapshot 3 bump): climbing main highway + perpendicular branch spur.
+	{
+		const W, H = 256, 256
+		sw, sh := W/2, H/2
+		gt := &gmTerrain{
+			W: W, H: H, SW: sw, SH: sh, WaterLevel: 7.0,
+			Heights:   make([]float32, W*H),
+			Surfaces:  make([]uint8, sw*sh),
+			WaterDist: make([]float32, sw*sh),
+		}
+		for i := range gt.WaterDist {
+			gt.WaterDist[i] = 100.0
+		}
+		// Uniform 10% hillside climbing +X (main highway climbs SW->NE / W->E; branch joins from +Y south)
+		for y := 0; y < H; y++ {
+			for x := 0; x < W; x++ {
+				gt.Heights[y*W+x] = float32(9.0 + 0.09*float64(x) + 0.04*float64(y))
+			}
+		}
+		mainPts := gmResamplePolyline([]vec.Vec2{vec.V2(32, 128), vec.V2(224, 128)}, 4.0)
+		branchPts := gmResamplePolyline([]vec.Vec2{vec.V2(128, 128), vec.V2(128, 224)}, 4.0)
+		rn := &gmRoadNetwork{
+			RoadMask2u:   make([]uint8, sw*sh),
+			BridgeMask2u: make([]bool, sw*sh),
+			Roads: []gmRoadPath{
+				{
+					Tier: 1, ClassID: "highway", MaskCode: 1, Points: mainPts, HalfW: 7.5,
+					MaxGrade: 0.11, MaxCutDepth: 8.0, MaxFillHeight: 2.2, Surface: SurfRoad,
+				},
+				{
+					Tier: 1, ClassID: "highway", MaskCode: 1, Points: branchPts, HalfW: 6.5,
+					MaxGrade: 0.11, MaxCutDepth: 8.0, MaxFillHeight: 2.2, Surface: SurfRoad, IsSpur: true,
+				},
+			},
+		}
+		p := DefaultGenerateParams("small", "abandoned_earth", 2)
+		cfg := DefaultRefineConfig("tjunc_test", 2)
+		touched, touchedOrig := rn.gradeAndPaintRoads(gt, p, cfg)
+		rn.paintRoadCutWalls(gt, touched, touchedOrig)
+
+		// Along the climbing main highway through the T-junction (x = 96..160, y = 128), slope must stay
+		// smooth & monotonic with ZERO circular tabletop shelf or step bump!
+		maxMainSlope := 0.0
+		for x := 96; x <= 160; x++ {
+			sl := gmCellMaxSlope1u(gt.Heights, W, H, x, 128, 1)
+			if sl > maxMainSlope {
+				maxMainSlope = sl
+			}
+			if x > 96 && gt.Heights[128*W+x] < gt.Heights[128*W+x-1]-0.02 {
+				t.Fatalf("non-monotonic dip/bump on climbing highway at x=%d: %.3f < %.3f",
+					x, gt.Heights[128*W+x], gt.Heights[128*W+x-1])
+			}
+		}
+		if maxMainSlope > 0.145 {
+			t.Fatalf("hillside T-junction created bump/step on main highway: maxSlope=%.3f (want <=0.145)", maxMainSlope)
+		}
+		// Branch throat entering the T-junction (x=128, y=128..152) must also stay smooth & gentle!
+		for y := 128; y <= 152; y++ {
+			sl := gmCellMaxSlope1u(gt.Heights, W, H, 128, y, 1)
+			if sl > 0.155 {
+				t.Fatalf("hillside T-junction throat step on branch road at (128,%d): slope=%.3f (want <=0.155)", y, sl)
+			}
+		}
+	}
+
+	// 4. End-to-end verification on Snapshot 3 seed (267652053, large) & mountainous small map.
+	for _, tc := range []struct {
+		name   string
+		preset string
+		seed   int64
+		mtnH   float64
+	}{
+		{name: "snapshot3_seed", preset: "large", seed: 267652053, mtnH: 0.50},
+		{name: "mountain_highways", preset: "small", seed: 901, mtnH: 0.72},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := DefaultGenerateParams(tc.preset, "abandoned_earth", tc.seed)
+			p.Generator = "geomorph"
+			p.MountainHeight = tc.mtnH
+			p.CandidateBudget = 2
+			cfg := DefaultRefineConfig(tc.name, tc.seed)
+			pkg, issues, err := GenerateMap(p, cfg)
+			if err != nil {
+				t.Fatalf("GenerateMap(%s): %v", tc.name, err)
+			}
+			for _, iss := range issues {
+				if iss.Severity == "error" {
+					t.Errorf("%s validation error: %s", tc.name, iss)
+				}
+			}
+
+			W := pkg.Meta.Width
+			sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
+			var roadSlopes []float64
+			gentleRoad := 0
+			for cy := 2; cy < sh-2; cy++ {
+				for cx := 2; cx < sw-2; cx++ {
+					if pkg.Surfaces[cy*sw+cx] != SurfRoad {
+						continue
+					}
+					// Check interior dry asphalt cells (surrounded by road on 4 sides, clear of bridge abutments)
+					if pkg.Surfaces[cy*sw+cx-1] != SurfRoad || pkg.Surfaces[cy*sw+cx+1] != SurfRoad ||
+						pkg.Surfaces[(cy-1)*sw+cx] != SurfRoad || pkg.Surfaces[(cy+1)*sw+cx] != SurfRoad {
+						continue
+					}
+					wx, wy := cx*2+1, cy*2+1
+					if float64(pkg.Heights[wy*W+wx]) < pkg.Meta.WaterLevel+0.30 {
+						continue
+					}
+					gx := 0.5 * float64(pkg.Heights[wy*W+wx+1]-pkg.Heights[wy*W+wx-1])
+					gy := 0.5 * float64(pkg.Heights[(wy+1)*W+wx]-pkg.Heights[(wy-1)*W+wx])
+					sl := math.Hypot(gx, gy)
+					roadSlopes = append(roadSlopes, sl)
+					if sl <= cfg.GentleMaxSlope {
+						gentleRoad++
+					}
+				}
+			}
+			if len(roadSlopes) < 50 {
+				t.Fatalf("%s: expected >=50 interior asphalt road cells, got %d", tc.name, len(roadSlopes))
+			}
+			sort.Float64s(roadSlopes)
+			p50 := roadSlopes[len(roadSlopes)/2]
+			p95 := roadSlopes[int(float64(len(roadSlopes))*0.95)]
+			gentlePct := 100.0 * float64(gentleRoad) / float64(len(roadSlopes))
+			t.Logf("%s: interiorRoadCells=%d gentle(<=0.25)=%.1f%% p50Slope=%.3f p95Slope=%.3f",
+				tc.name, len(roadSlopes), gentlePct, p50, p95)
+			if gentlePct < 92.0 {
+				t.Errorf("%s: expected >=92%% of interior asphalt road cells gentle (<=0.25), got %.1f%% (p95=%.3f)",
+					tc.name, gentlePct, p95)
+			}
+			if p50 > 0.10 {
+				t.Errorf("%s: expected median interior asphalt road slope <=0.10, got %.3f", tc.name, p50)
+			}
+		})
 	}
 }

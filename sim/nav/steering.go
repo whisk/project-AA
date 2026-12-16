@@ -62,10 +62,14 @@ func ApplyTrafficPassing(
 	ci := subj.ClassIdx
 
 	spaceFactor := 1.0
+	subjOnRoad := false
+	curMoveCost := 1.0
 	if grid != nil {
 		ucx, ucy := grid.WorldToCell(subj.Pos)
 		clr := float64(grid.Clearance[ci][ucy*grid.Cols+ucx])
 		spaceFactor = vec.Clamp((clr-2.2)/3.2, 0.0, 1.0)
+		subjOnRoad = grid.IsFastRoadCell(ucx, ucy)
+		curMoveCost = grid.MoveCost(ci, ucx, ucy)
 	}
 	if subj.FinalApproaching {
 		spaceFactor *= 0.35
@@ -80,6 +84,9 @@ func ApplyTrafficPassing(
 			return false
 		}
 		if maxSafeDepth > 0 && ter.WaterLevel-ter.HeightAt(probe.X, probe.Y) > maxSafeDepth {
+			return false
+		}
+		if ter.SurfaceAt(probe.X, probe.Y).DPS > 0 && ter.SurfaceAt(subj.Pos.X, subj.Pos.Y).DPS <= 0 {
 			return false
 		}
 		return true
@@ -126,6 +133,21 @@ func ApplyTrafficPassing(
 				clr += 0.8
 			}
 			score := clr - float64(grid.WreckCost[pidx])*0.06
+			probeCost := grid.MoveCost(ci, pcx, pcy)
+			if okLat {
+				lcx, lcy := grid.WorldToCell(probeLat)
+				if lc := grid.MoveCost(ci, lcx, lcy); lc > probeCost {
+					probeCost = lc
+				}
+				if subjOnRoad && (!grid.IsFastRoadCell(pcx, pcy) || !grid.IsFastRoadCell(lcx, lcy)) {
+					score -= 2.5
+				}
+			} else if subjOnRoad && !grid.IsFastRoadCell(pcx, pcy) {
+				score -= 2.5
+			}
+			if probeCost > curMoveCost {
+				score -= (probeCost - curMoveCost) * 3.0
+			}
 			if preferred != 0 && side == preferred {
 				score += 2.2
 			}
@@ -265,7 +287,7 @@ func ApplyTrafficPassing(
 
 		// 3. Slower or heavier moving vehicle ahead
 		oFwd := o.Vel.Dot(wantDir)
-		if ahead > 0 && d < combR*2.6 && math.Abs(lat) <= corridorW && (oFwd < subj.MaxSpeed*0.72 || o.Mass > subj.Mass*1.5) {
+		if ahead > 0 && d < combR*2.6 && math.Abs(lat) <= corridorW && (oFwd < subj.MaxSpeed*0.72 || (o.Mass > subj.Mass*1.5 && oFwd < subj.MaxSpeed*0.85)) {
 			side := chooseFlank(lat, o.ID)
 			if side != 0 {
 				strength := (0.55 + 0.95*prox) * (1.0 - math.Abs(lat)/(corridorW*1.15))
@@ -289,7 +311,19 @@ func ApplyTrafficPassing(
 				}
 				if flankSafe(pushSide, subj.Radius+1.8) {
 					overlap := vec.Clamp((sepDist-d)/1.35, 0, 1)
-					deflect += pushSide * (0.28 + 0.44*overlap) * spaceFactor
+					pushScale := spaceFactor
+					if subjOnRoad && grid != nil {
+						probe := subj.Pos.Add(rightDir.Scale(pushSide * (subj.Radius + 1.8)))
+						pcx, pcy := grid.WorldToCell(probe)
+						if !grid.IsFastRoadCell(pcx, pcy) {
+							if d >= combR+0.35 {
+								pushScale = 0
+							} else {
+								pushScale *= 0.25
+							}
+						}
+					}
+					deflect += pushSide * (0.28 + 0.44*overlap) * pushScale
 				}
 			}
 			if ahead > 0.2 && ahead < combR+1.35 && math.Abs(lat) < combR*0.85 && oFwd > 0.5 && subj.MaxSpeed > 0.1 {
@@ -340,6 +374,9 @@ func GuardCliffHeading(ter *terrain.Terrain, grid *terrain.NavGrid, subj Subject
 		}
 		cx, cy := grid.WorldToCell(p)
 		if !grid.Passable(subj.ClassIdx, cx, cy) {
+			return false, -1e9
+		}
+		if ter.SurfaceAt(p.X, p.Y).DPS > 0 && ter.SurfaceAt(subj.Pos.X, subj.Pos.Y).DPS <= 0 {
 			return false, -1e9
 		}
 		idx := cy*grid.Cols + cx

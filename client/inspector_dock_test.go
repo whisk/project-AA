@@ -24,9 +24,9 @@ func TestTerrainWadeThresholdsFromEmbeddedData(t *testing.T) {
 }
 
 func TestFormatCornerTerrainReadoutLine(t *testing.T) {
-	waterSurf := data.SurfaceDef{Name: "water", Passable: false}
-	groundSurf := data.SurfaceDef{Name: "ground", Passable: true, Speed: data.SurfaceSpeed{M: 1.0}}
-	roadSurf := data.SurfaceDef{Name: "road", Passable: true, Speed: data.SurfaceSpeed{M: 1.35}}
+	waterSurf := data.SurfaceDef{Name: "deep_water"}
+	groundSurf := data.SurfaceDef{Name: "ground", Speed: data.SurfaceSpeed{Foot: 0.88, Wheels: 0.72, Tracks: 0.76}}
+	roadSurf := data.SurfaceDef{Name: "road", Speed: data.SurfaceSpeed{Foot: 0.95, Wheels: 0.95, Tracks: 0.95}}
 	const wl = 7.0
 	const uni, heavy = 0.484, 1.276
 
@@ -87,7 +87,7 @@ func TestFormatCornerTerrainReadoutLine(t *testing.T) {
 			slope:          terrain.SlopeCliff,
 			bridgeLabel:    "Bridge #2",
 			onIntactBridge: true,
-			wantParts:      []string{"Bridge #2", "Elev +2.4m", "Gentle", "130% spd"},
+			wantParts:      []string{"Bridge #2", "Elev +2.4m", "Gentle", "95% spd"},
 			wantSlope:      terrain.SlopeGentle,
 		},
 		{
@@ -97,7 +97,7 @@ func TestFormatCornerTerrainReadoutLine(t *testing.T) {
 			slope:          terrain.SlopeGentle,
 			bridgeLabel:    "Bridge #1",
 			onIntactBridge: true,
-			wantParts:      []string{"Bridge #1", "Elev +1.8m", "135% spd"},
+			wantParts:      []string{"Bridge #1", "Elev +1.8m", "95% spd"},
 			wantSlope:      terrain.SlopeGentle,
 		},
 		{
@@ -105,7 +105,7 @@ func TestFormatCornerTerrainReadoutLine(t *testing.T) {
 			surf:      groundSurf,
 			zVal:      wl + 0.50,
 			slope:     terrain.SlopeGentle,
-			wantParts: []string{"Ground", "Elev +0.5m", "Gentle", "100% spd"},
+			wantParts: []string{"Ground", "Elev +0.5m", "Gentle", "76% spd"},
 			wantSlope: terrain.SlopeGentle,
 		},
 	}

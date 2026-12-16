@@ -58,6 +58,17 @@ type BodySpec struct {
 	WadeDepth       float64 // max water depth (world units) before engine floods; 0 = non-living (sinks to bed, never drowns)
 }
 
+// EffectiveLocomotion returns the mobile locomotion category for this physics body.
+func (s BodySpec) EffectiveLocomotion() data.LocomotionType {
+	if s.Foot {
+		return data.LocomotionFoot
+	}
+	if s.Wheeled {
+		return data.LocomotionWheels
+	}
+	return data.LocomotionTracks
+}
+
 // BodyState2D is the horizontal kinematic state owned by the 2D physics backend.
 type BodyState2D struct {
 	Pos    vec.Vec2
@@ -147,8 +158,8 @@ type Backend interface {
 type Factory func() Backend
 
 type physCliff struct {
-	seg     terrain.CliffSegment
-	forFoot bool
+	seg terrain.CliffSegment
+	loc data.LocomotionType
 }
 
 // World combines a 2D Backend with the custom vertical terrain/cliff/airborne layer.
@@ -211,15 +222,19 @@ func NewWorldWithOptions(backend Backend, ter *terrain.Terrain, gd *data.GameDat
 		}
 	}
 
-	// Register traced one-way cliff segments in deterministic slice order:
-	// vehicle cliffs (MaxSlope) followed by steeper foot cliffs (EffectiveRobotMaxSlope).
-	w.cliffs = make([]physCliff, 0, len(ter.CliffSegments)+len(ter.FootCliffSegments))
+	// Register traced one-way cliff segments in deterministic slice order per locomotion slope contour:
+	// tracked cliffs (0.70), steeper foot cliffs (0.88), and stricter wheeled cliffs (0.55).
+	w.cliffs = make([]physCliff, 0, len(ter.CliffSegments)+len(ter.FootCliffSegments)+len(ter.WheelCliffSegments))
 	for _, seg := range ter.CliffSegments {
-		w.cliffs = append(w.cliffs, physCliff{seg: seg, forFoot: false})
+		w.cliffs = append(w.cliffs, physCliff{seg: seg, loc: data.LocomotionTracks})
 		backend.AddCliff(CliffID(len(w.cliffs)), seg.A, seg.B)
 	}
 	for _, seg := range ter.FootCliffSegments {
-		w.cliffs = append(w.cliffs, physCliff{seg: seg, forFoot: true})
+		w.cliffs = append(w.cliffs, physCliff{seg: seg, loc: data.LocomotionFoot})
+		backend.AddCliff(CliffID(len(w.cliffs)), seg.A, seg.B)
+	}
+	for _, seg := range ter.WheelCliffSegments {
+		w.cliffs = append(w.cliffs, physCliff{seg: seg, loc: data.LocomotionWheels})
 		backend.AddCliff(CliffID(len(w.cliffs)), seg.A, seg.B)
 	}
 	return w
@@ -503,7 +518,7 @@ func (w *World) AllowBodyCliff(bodyID BodyID, cliffID CliffID) bool {
 		return false
 	}
 	entry := w.cliffs[idx]
-	if b.Spec.Foot != entry.forFoot {
+	if b.Spec.EffectiveLocomotion() != entry.loc {
 		return false
 	}
 	seg := entry.seg
@@ -574,6 +589,9 @@ func (w *World) stepSub(dt float64) {
 		slope := grad.Len()
 		bodyMaxSlope := b.Spec.MaxSlope
 		if bodyMaxSlope <= 0 {
+			bodyMaxSlope = w.gd.Physics.MaxSlopeFor(b.Spec.EffectiveLocomotion())
+		}
+		if bodyMaxSlope <= 0 {
 			bodyMaxSlope = maxSlope
 		}
 
@@ -621,18 +639,22 @@ func (w *World) stepSub(dt float64) {
 
 		if inWater {
 			wadeDepth := b.Spec.WadeDepth
-			fric := 0.85 // wet gravel/mud riverbed (tracked vehicles retain solid low-gear climbing bite)
+			fric := math.Max(0.25, math.Min(0.95, surf.Friction*0.92))
+			if surf.IsDeepWater() {
+				fric = 0.85
+			}
 			w.backend.SetFriction(id, fric*b.Spec.Friction)
 
 			allowDrive := false
 			driveScale := 0.0
 			if wadeDepth > 0 {
 				if waterDepth <= wadeDepth {
-					// Shallow wading / ford: passable with depth-scaled hydrodynamic drag
+					// Shallow wading / ford: underlying riverbed terrain speed * lerp(1.0, 0.50, depth/wadeDepth)
 					b.Sinking = false
 					b.SinkTimer = math.Max(0, b.SinkTimer-dt*1.5)
 					wadeFrac := vec.Clamp(waterDepth/wadeDepth, 0, 1)
-					driveScale = vec.Lerp(0.90, 0.48, wadeFrac)
+					bedSpeed := surfaceSpeedMult(surf, b.Spec)
+					driveScale = bedSpeed * data.ShallowWaterSpeedScale(waterDepth, wadeDepth)
 					allowDrive = b.HasDrive
 					if allowDrive {
 						w.backend.SetDamping(id, vec.Lerp(0.45, 1.15, wadeFrac), vec.Lerp(2.2, 2.8, wadeFrac))
@@ -737,9 +759,9 @@ func (w *World) stepSub(dt float64) {
 		b.Sinking = false
 		b.SinkTimer = math.Max(0, b.SinkTimer-dt*2.0)
 
-		// Surface friction & passive ground damping (coarse 2x2 water cells above WaterLevel act as wet shoreline)
+		// Surface friction & passive ground damping
 		fric := math.Max(0.05, surf.Friction)
-		if surf.Name == "water" {
+		if surf.IsDeepWater() {
 			fric = 0.85
 		}
 		w.backend.SetFriction(id, fric*b.Spec.Friction)
@@ -820,10 +842,7 @@ func (w *World) stepSub(dt float64) {
 
 		// Stage 1: Drive force & steering torque (grounded non-sinking units only)
 		if b.HasDrive && slope <= bodyMaxSlope*1.05 {
-			speedMult := surfaceSpeedMult(surf, b.Spec.SizeClass, b.Spec.Wheeled)
-			if surf.Name == "water" {
-				speedMult = 0.78
-			}
+			speedMult := surfaceSpeedMult(surf, b.Spec)
 			targetSpeed := b.DriveSpeed * speedMult
 			fwd := vec.FromAngle(b.Angle)
 			if b.Spec.Foot {
@@ -933,6 +952,9 @@ func (w *World) stepSub(dt float64) {
 				slope := grad.Len()
 				bodyMaxSlope := b.Spec.MaxSlope
 				if bodyMaxSlope <= 0 {
+					bodyMaxSlope = w.gd.Physics.MaxSlopeFor(b.Spec.EffectiveLocomotion())
+				}
+				if bodyMaxSlope <= 0 {
 					bodyMaxSlope = maxSlope
 				}
 				if slope > bodyMaxSlope {
@@ -1013,15 +1035,18 @@ func (w *World) stepSub(dt float64) {
 			drop := b.Z - groundZ
 			grad := w.ter.GradientAt(b.Pos.X, b.Pos.Y)
 			slope := grad.Len()
-			// Any body whose centre is on a cliff face (slope > maxSlope) must slide/launch off
+			bodyMaxSlope := b.Spec.MaxSlope
+			if bodyMaxSlope <= 0 {
+				bodyMaxSlope = w.gd.Physics.MaxSlopeFor(b.Spec.EffectiveLocomotion())
+			}
+			if bodyMaxSlope <= 0 {
+				bodyMaxSlope = maxSlope
+			}
+			// Any body whose centre is on a slope steeper than its walkable limit must slide/launch off
 			// into the valley rather than stalling halfway down the cliff wall.
-			goingOffBrink := slope > maxSlope
+			goingOffBrink := slope > bodyMaxSlope
 			if drop > stepH || goingOffBrink {
 				b.Airborne = true
-				bodyMaxSlope := b.Spec.MaxSlope
-				if bodyMaxSlope <= 0 {
-					bodyMaxSlope = maxSlope
-				}
 				if slope > bodyMaxSlope {
 					downhill := grad.Norm().Neg()
 					launchSpeed := math.Max(7.2, b.Spec.Radius*2.8)
@@ -1038,7 +1063,7 @@ func (w *World) stepSub(dt float64) {
 				if b.Z < clearZ {
 					b.Z = clearZ
 				}
-				if b.Z <= groundZ && slope <= maxSlope {
+				if b.Z <= groundZ && slope <= bodyMaxSlope {
 					b.Z = groundZ
 					b.VZ = 0
 					b.Airborne = false
@@ -1247,27 +1272,8 @@ func rampCmdSpeed(cur, target, maxAcc, maxBrake, dt float64) float64 {
 	return cur
 }
 
-func surfaceSpeedMult(s data.SurfaceDef, sc data.SizeClass, wheeled bool) float64 {
-	if wheeled && s.Speed.Wheeled > 0 {
-		return s.Speed.Wheeled
-	}
-	switch sc {
-	case data.SizeXS:
-		if s.Speed.XS > 0 {
-			return s.Speed.XS
-		}
-		return s.Speed.S
-	case data.SizeS:
-		return s.Speed.S
-	case data.SizeM:
-		return s.Speed.M
-	case data.SizeL:
-		return s.Speed.L
-	case data.SizeXL:
-		return s.Speed.XL
-	default:
-		return 1.0
-	}
+func surfaceSpeedMult(s data.SurfaceDef, spec BodySpec) float64 {
+	return s.SpeedFor(spec.EffectiveLocomotion())
 }
 
 func wrapAngle(a float64) float64 {

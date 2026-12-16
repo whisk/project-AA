@@ -44,28 +44,26 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 	for cy := 0; cy < sh; cy++ {
 		for cx := 0; cx < sw; cx++ {
 			idx := cy*sw + cx
-			if pkg.Surfaces[idx] == SurfLava {
+			if pkg.Surfaces[idx] == SurfLava || pkg.Surfaces[idx] == SurfWater {
 				impassable[idx] = true
 				continue
 			}
-			if pkg.Surfaces[idx] == SurfWater {
-				// Match sim/terrain/nav.go universal wading depth (scout_buggy 0.55*0.88 = 0.484u):
-				// shallow gravel wading fords (<= 0.46u) are passable for S..XL; deeper water is impassable!
-				x0, y0 := cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize
-				maxDepth := 0.0
-				for dy := 0; dy < 2; dy++ {
-					yy := clampInt(y0+dy, 0, h-1)
-					for dx := 0; dx < 2; dx++ {
-						xx := clampInt(x0+dx, 0, w-1)
-						if d := wl - float64(pkg.Heights[yy*w+xx]); d > maxDepth {
-							maxDepth = d
-						}
+			// Match sim/terrain/nav.go universal wading depth (scout_buggy 0.55*0.88 = 0.484u):
+			// shallow wading fords (<= 0.46u) are passable for all classes; deeper water is impassable to wheels.
+			x0, y0 := cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize
+			maxDepth := 0.0
+			for dy := 0; dy < 2; dy++ {
+				yy := clampInt(y0+dy, 0, h-1)
+				for dx := 0; dx < 2; dx++ {
+					xx := clampInt(x0+dx, 0, w-1)
+					if d := wl - float64(pkg.Heights[yy*w+xx]); d > maxDepth {
+						maxDepth = d
 					}
 				}
-				if maxDepth > 0.46 {
-					impassable[idx] = true
-					continue
-				}
+			}
+			if maxDepth > 0.46 {
+				impassable[idx] = true
+				continue
 			}
 			// Check the 2x2 heightmap pixels covered by this cell for any cliff-class slope.
 			if cellMaxSlope(pkg.Heights, w, h, cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize) > cfg.MaxSlope {
@@ -157,7 +155,9 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 		cx := clampInt(int(pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 		cy := clampInt(int(pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
 		idx := cy*sw + cx
-		if pkg.Surfaces[idx] == SurfWater || pkg.Surfaces[idx] == SurfLava {
+		hx := clampInt(int(pos.X), 0, w-1)
+		hy := clampInt(int(pos.Y), 0, h-1)
+		if pkg.Surfaces[idx] == SurfWater || pkg.Surfaces[idx] == SurfLava || float64(pkg.Heights[hy*w+hx]) < wl-0.05 {
 			issues = append(issues, ValidationIssue{
 				Severity:   "error",
 				SketchCell: sketchCell,

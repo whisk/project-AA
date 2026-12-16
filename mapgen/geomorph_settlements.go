@@ -680,62 +680,71 @@ func (st *gmSettlements) placeHiddenEnclaves(
 			return false
 		}
 
-		// Optional gravel (30%) or asphalt (20%) service spur connecting cleanly at a T-junction.
+		// Optional gravel (30%) or asphalt (20%) service spur routed & graded through the unified
+		// earthwork solver so spurs never paint ungraded strips across hillside cuts or highway embankments.
 		if (access == "gravel" || access == "asphalt") && !onIsland {
-			if targetPt, ok := gmNearestRoadPoint(rn, center, 260.0); ok && gmChordMostlyDry(center, targetPt, gt) {
+			if targetPt, ok := gmNearestRoadPoint(rn, center, 260.0); ok {
 				surf := uint8(SurfGravelRoad)
 				halfW := 4.8
 				maskVal := uint8(2)
+				maxG, maxC, maxF := 0.17, 4.2, 1.4
+				filletR, filletSteps, simpEps := 10.0, 4, 5.0
+				spurCI := 1
 				if access == "asphalt" {
 					surf = SurfRoad
 					halfW = 6.2
 					maskVal = 1
+					maxG, maxC, maxF = 0.11, 8.0, 2.2
+					filletR, filletSteps, simpEps = 14.0, 4, 6.5
+					spurCI = 0
 				}
-				// Slight bend for gravel spurs, straight chord for asphalt service spurs.
-				pts := []vec.Vec2{center, targetPt}
-				if access == "gravel" {
-					mid := center.Lerp(targetPt, 0.5)
-					dir := targetPt.Sub(center).Norm()
-					perp := vec.V2(-dir.Y, dir.X)
-					mid = mid.Add(perp.Scale(rng.Range(-14.0, 14.0)))
-					pts = gmFilletPolyline([]vec.Vec2{center, mid, targetPt}, 12.0, 4)
-				}
-				pts = gmResamplePolyline(pts, 4.0)
-				rn.Roads = append(rn.Roads, gmRoadPath{
-					Tier:    int(maskVal),
-					Points:  pts,
-					HalfW:   halfW,
-					Surface: surf,
-					IsSpur:  true,
-				})
-				// Paint spur onto gt.Surfaces (dry cells only).
-				for i := 0; i+1 < len(pts); i++ {
-					a, b := pts[i], pts[i+1]
-					cx0 := clampInt(int(math.Min(a.X, b.X)-halfW-2)/2, 0, gt.SW-1)
-					cx1 := clampInt(int(math.Max(a.X, b.X)+halfW+2)/2, 0, gt.SW-1)
-					cy0 := clampInt(int(math.Min(a.Y, b.Y)-halfW-2)/2, 0, gt.SH-1)
-					cy1 := clampInt(int(math.Max(a.Y, b.Y)+halfW+2)/2, 0, gt.SH-1)
-					for cy := cy0; cy <= cy1; cy++ {
-						wy := float64(cy*2) + 1.0
-						for cx := cx0; cx <= cx1; cx++ {
-							idx := cy*gt.SW + cx
-							if gt.Surfaces[idx] == SurfWater || rn.BridgeMask2u[idx] {
-								continue
-							}
-							wx := float64(cx*2) + 1.0
-							if gt.sampleHeight1u(wx, wy) < gt.WaterLevel+0.10 {
-								continue
-							}
-							if d, _ := gmDistPointToSegT(vec.V2(wx, wy), a, b); d <= halfW {
-								if surf == SurfRoad || gt.Surfaces[idx] != SurfRoad {
-									gt.Surfaces[idx] = surf
-								}
-								if rn.RoadMask2u[idx] == 0 {
-									rn.RoadMask2u[idx] = maskVal
-								}
-							}
-						}
+				var pts []vec.Vec2
+				if rn.astarEnv != nil && len(rn.astarEnv.classes) > 0 {
+					if spurCI >= len(rn.astarEnv.classes) {
+						spurCI = len(rn.astarEnv.classes) - 1
 					}
+					if routed, _, okR := rn.astarEnv.route(center, targetPt, spurCI); okR && len(routed) >= 2 {
+						pts = gmResamplePolyline(gmFilletPolyline(gmSimplifyRoadDry(routed, gt, simpEps), filletR, filletSteps), 4.0)
+					}
+				}
+				if len(pts) < 2 && gmChordMostlyDry(center, targetPt, gt) {
+					pts = gmResamplePolyline([]vec.Vec2{center, targetPt}, 4.0)
+				}
+				// Verify the spur stays strictly dry (no water/bridge crossings) and has a gradable elevation drop.
+				spurOK := len(pts) >= 2
+				polyLen := 0.0
+				for i := 0; i < len(pts) && spurOK; i++ {
+					if i > 0 {
+						polyLen += pts[i].Dist(pts[i-1])
+					}
+					sx := clampInt(int(pts[i].X)/2, 0, gt.SW-1)
+					sy := clampInt(int(pts[i].Y)/2, 0, gt.SH-1)
+					if gt.LakeMask2u[sy*gt.SW+sx] > 0 || rn.BridgeMask2u[sy*gt.SW+sx] || gt.sampleHeight1u(pts[i].X, pts[i].Y) < gt.WaterLevel+0.15 {
+						spurOK = false
+					}
+				}
+				centerZ := gt.sampleHeight1u(center.X, center.Y)
+				targetZ := gt.sampleHeight1u(targetPt.X, targetPt.Y)
+				if spurOK && polyLen > 1.0 && math.Abs(centerZ-targetZ) > polyLen*(maxG*1.45)+1.8 {
+					spurOK = false
+				}
+				if spurOK {
+					spurIdx := len(rn.Roads)
+					rn.Roads = append(rn.Roads, gmRoadPath{
+						Tier:          int(maskVal),
+						ClassID:       access,
+						MaskCode:      maskVal,
+						Points:        pts,
+						HalfW:         halfW,
+						MaxGrade:      maxG,
+						MaxCutDepth:   maxC,
+						MaxFillHeight: maxF,
+						Surface:       surf,
+						IsSpur:        true,
+					})
+					rn.gradeAndPaintSpur(gt, spurIdx, centerZ)
+				} else {
+					access = "none"
 				}
 			} else {
 				access = "none"

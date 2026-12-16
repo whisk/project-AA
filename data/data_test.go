@@ -10,8 +10,11 @@ func TestLoadEmbedded(t *testing.T) {
 	if gd.Physics.TickRate != 30 || gd.Physics.Substeps != 2 {
 		t.Fatalf("unexpected tick/substeps: %+v", gd.Physics)
 	}
-	if _, ok := gd.Surfaces.ByName["water"]; !ok {
-		t.Fatalf("missing water surface")
+	if _, ok := gd.Surfaces.ByName["deep_water"]; !ok {
+		t.Fatalf("missing deep_water surface")
+	}
+	if _, ok := gd.Surfaces.SurfaceID("water"); !ok {
+		t.Fatalf("expected legacy water SurfaceID lookup alias to resolve to deep_water")
 	}
 	if _, ok := gd.Surfaces.ByName["rock"]; !ok {
 		t.Fatalf("missing rock surface")
@@ -49,6 +52,10 @@ func TestDataSchemaInvariants(t *testing.T) {
 	if gd.Physics.Gravity <= 0 || gd.Physics.GentleMaxSlope <= 0 || gd.Physics.MaxSlope <= gd.Physics.GentleMaxSlope {
 		t.Fatalf("invalid physics slope/gravity config: %+v", gd.Physics)
 	}
+	if gd.Physics.MaxSlopeFor(LocomotionWheels) >= gd.Physics.MaxSlopeFor(LocomotionTracks) ||
+		gd.Physics.MaxSlopeFor(LocomotionTracks) >= gd.Physics.MaxSlopeFor(LocomotionFoot) {
+		t.Fatalf("expected maxSlope ordering wheels < tracks < foot, got %+v", gd.Physics.Locomotion)
+	}
 	if gd.Physics.WaterLevel <= 0 || gd.Physics.WaterSinkSeconds <= 0 {
 		t.Fatalf("invalid water config: %+v", gd.Physics)
 	}
@@ -83,6 +90,7 @@ func TestDataSchemaInvariants(t *testing.T) {
 
 	// 3. Units invariants & weapon cross-references
 	validClass := map[SizeClass]bool{SizeXS: true, SizeS: true, SizeM: true, SizeL: true, SizeXL: true}
+	wheeledCount := 0
 	for key, u := range gd.Units.Units {
 		if !validClass[u.Class] {
 			t.Errorf("unit %q has unknown class %q", key, u.Class)
@@ -95,17 +103,31 @@ func TestDataSchemaInvariants(t *testing.T) {
 				t.Errorf("unit %q references missing weapon %q", key, u.Weapon)
 			}
 		}
+		if u.IsWheeled() {
+			wheeledCount++
+			if key != "scout_buggy" {
+				t.Errorf("expected only scout_buggy on wheels, got %q", key)
+			}
+		}
 		if !u.Static {
+			if u.Locomotion != LocomotionFoot && u.Locomotion != LocomotionWheels && u.Locomotion != LocomotionTracks {
+				t.Errorf("mobile unit %q has invalid locomotion %q", key, u.Locomotion)
+			}
 			if u.Mass <= 0 || u.Speed <= 0 || u.Accel <= 0 || u.Brake <= 0 || u.TurnRate <= 0 {
 				t.Errorf("mobile unit %q requires positive mass/speed/accel/brake/turnRate, got %+v", key, u)
 			}
 			if u.WadeDepth <= 0 {
 				t.Errorf("mobile unit %q requires positive wadeDepth", key)
 			}
-			if !u.Robot && (u.Suspension.Stiffness <= 0 || u.Suspension.Damping <= 0 || u.Suspension.Travel <= 0) {
+			if !u.IsFoot() && (u.Suspension.Stiffness <= 0 || u.Suspension.Damping <= 0 || u.Suspension.Travel <= 0) {
 				t.Errorf("mobile vehicle %q requires valid suspension config, got %+v", key, u.Suspension)
 			}
+		} else if u.Locomotion != LocomotionStatic {
+			t.Errorf("static unit %q must have locomotion=static, got %q", key, u.Locomotion)
 		}
+	}
+	if wheeledCount != 1 {
+		t.Errorf("expected exactly 1 wheeled unit (scout_buggy), got %d", wheeledCount)
 	}
 
 	// 4. Surfaces invariants
@@ -113,8 +135,29 @@ func TestDataSchemaInvariants(t *testing.T) {
 		if s.Name == "" || s.Friction <= 0 || s.Roughness < 0 || s.Roughness > 1.0 {
 			t.Errorf("surface %q invalid friction/roughness: %+v", s.Name, s)
 		}
-		if s.Passable && (s.Speed.XS <= 0 || s.Speed.S <= 0 || s.Speed.M <= 0 || s.Speed.L <= 0 || s.Speed.XL <= 0) {
-			t.Errorf("passable surface %q must have positive class speeds: %+v", s.Name, s.Speed)
+		for _, loc := range AllMobileLocomotions {
+			sp := s.SpeedFor(loc)
+			if sp < 0 || sp > MaxSurfaceSpeedCap {
+				t.Errorf("surface %q %s speed %.3f exceeds [0, %.2f]", s.Name, loc, sp, MaxSurfaceSpeedCap)
+			}
+		}
+		switch s.Name {
+		case "deep_water":
+			if s.AnyPassable() {
+				t.Errorf("deep_water must have 0 speed for all locomotions: %+v", s.Speed)
+			}
+		case "swamp":
+			if s.PassableFor(LocomotionWheels) || !s.PassableFor(LocomotionFoot) || !s.PassableFor(LocomotionTracks) {
+				t.Errorf("swamp must block wheels (0) and allow foot/tracks (>0): %+v", s.Speed)
+			}
+		case "lava":
+			if s.DPS <= 0 || !s.PassableFor(LocomotionFoot) || !s.PassableFor(LocomotionWheels) || !s.PassableFor(LocomotionTracks) {
+				t.Errorf("lava must be slow (>0 speed) and damaging (DPS>0): %+v", s)
+			}
+		case "road", "concrete":
+			if s.Speed.Foot != 0.95 || s.Speed.Wheels != 0.95 || s.Speed.Tracks != 0.95 {
+				t.Errorf("%s expected 0.95 speed across all locomotions, got %+v", s.Name, s.Speed)
+			}
 		}
 	}
 }

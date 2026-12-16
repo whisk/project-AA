@@ -52,8 +52,9 @@ type Terrain struct {
 	dirtyMaxY         int
 
 	// Traced cliff segments with downhill normals (used for physics and cliff-readability checks).
-	CliffSegments     []CliffSegment
-	FootCliffSegments []CliffSegment // steeper slope contour for bipedal foot robots (EffectiveRobotMaxSlope)
+	CliffSegments      []CliffSegment // tracked vehicle slope contour (MaxSlopeFor(LocomotionTracks))
+	FootCliffSegments  []CliffSegment // steeper slope contour for bipedal foot robots (MaxSlopeFor(LocomotionFoot))
+	WheelCliffSegments []CliffSegment // stricter slope contour for wheeled vehicles (MaxSlopeFor(LocomotionWheels))
 
 	// Live destructible segmented 3D bridges (deck height overlay + 2u spatial index).
 	Bridges       []*BridgeState
@@ -85,11 +86,100 @@ func New(pkg *mapfmt.MapPackage, gd *data.GameData) *Terrain {
 		Meta:           pkg.Meta,
 		GameData:       gd,
 	}
+	t.normalizeShallowWaterSurfaces()
 	t.initBridges()
 	t.rebuildOccluderAll()
-	t.CliffSegments = t.traceCliffsAt(gd.Physics.MaxSlope)
-	t.FootCliffSegments = t.traceCliffsAt(gd.Physics.EffectiveRobotMaxSlope())
+	t.CliffSegments = t.traceCliffsAt(gd.Physics.MaxSlopeFor(data.LocomotionTracks))
+	t.FootCliffSegments = t.traceCliffsAt(gd.Physics.MaxSlopeFor(data.LocomotionFoot))
+	t.WheelCliffSegments = t.traceCliffsAt(gd.Physics.MaxSlopeFor(data.LocomotionWheels))
 	return t
+}
+
+// normalizeShallowWaterSurfaces migrates legacy submerged "water"/"deep_water" cells whose depth
+// is within wadeable range (0 < maxDepth <= MaxWadeDepth) onto real underlying shore/riverbed
+// terrain (sand, mud, rock, marsh, ground), reserving "deep_water" strictly for deep rivers/lakes.
+func (t *Terrain) normalizeShallowWaterSurfaces() {
+	if t == nil || t.GameData == nil || t.WaterLevel <= 0 || len(t.Surfaces) == 0 {
+		return
+	}
+	deepID, ok := t.GameData.Surfaces.SurfaceID("deep_water")
+	if !ok {
+		return
+	}
+	maxWade := t.GameData.MaxWadeDepth() * 1.02
+	fallbackID := uint8(0)
+	biome := t.GameData.Surfaces.Biome(t.Biome)
+	if bid, ok := t.GameData.Surfaces.SurfaceID(biome.BaseSurface); ok {
+		fallbackID = bid
+	}
+	if sandID, ok := t.GameData.Surfaces.SurfaceID("sand"); ok && (biome.BaseSurface == "ground" || biome.BaseSurface == "sand") {
+		fallbackID = sandID
+	}
+
+	orig := append([]uint8(nil), t.Surfaces...)
+	isBedCandidate := func(sid uint8) bool {
+		if sid == deepID || int(sid) >= len(t.GameData.Surfaces.ByID) {
+			return false
+		}
+		name := t.GameData.Surfaces.ByID[sid].Name
+		return name != "" && name != "deep_water" && name != "water" && name != "lava" &&
+			name != "road" && name != "concrete"
+	}
+
+	for cy := 0; cy < t.SurfRows; cy++ {
+		py0 := cy * mapfmt.SurfaceCellSize
+		for cx := 0; cx < t.SurfCols; cx++ {
+			idx := cy*t.SurfCols + cx
+			if orig[idx] != deepID {
+				continue
+			}
+			px0 := cx * mapfmt.SurfaceCellSize
+			maxDep := 0.0
+			for dy := 0; dy < mapfmt.SurfaceCellSize; dy++ {
+				wy := clampInt(py0+dy, 0, t.Height-1)
+				for dx := 0; dx < mapfmt.SurfaceCellSize; dx++ {
+					wx := clampInt(px0+dx, 0, t.Width-1)
+					if dep := t.WaterLevel - float64(t.Heights[wy*t.Width+wx]); dep > maxDep {
+						maxDep = dep
+					}
+				}
+			}
+			if maxDep <= 0 || maxDep > maxWade {
+				continue
+			}
+			rep := fallbackID
+			found := false
+			for r := 1; r <= 12 && !found; r++ {
+				bestDistSq := 1 << 30
+				for dy := -r; dy <= r; dy++ {
+					ny := cy + dy
+					if ny < 0 || ny >= t.SurfRows {
+						continue
+					}
+					for dx := -r; dx <= r; dx++ {
+						if dx != -r && dx != r && dy != -r && dy != r {
+							continue
+						}
+						nx := cx + dx
+						if nx < 0 || nx >= t.SurfCols {
+							continue
+						}
+						cand := orig[ny*t.SurfCols+nx]
+						if !isBedCandidate(cand) {
+							continue
+						}
+						d2 := dx*dx + dy*dy
+						if d2 < bestDistSq {
+							bestDistSq = d2
+							rep = cand
+							found = true
+						}
+					}
+				}
+			}
+			t.Surfaces[idx] = rep
+		}
+	}
 }
 
 // InCanopyAt reports whether world position (x, y) lies underneath a living tree canopy
@@ -538,8 +628,8 @@ func (t *Terrain) PaintSurfaceFootprint(poly []vec.Vec2, pos vec.Vec2, radius fl
 			idx := cy*t.SurfCols + cx
 			curID := t.Surfaces[idx]
 			if int(curID) < len(t.GameData.Surfaces.ByID) {
-				curName := t.GameData.Surfaces.ByID[curID].Name
-				if curName == "water" || curName == "lava" {
+				curSurf := t.GameData.Surfaces.ByID[curID]
+				if curSurf.IsDeepWater() || curSurf.Name == "lava" {
 					continue
 				}
 			}

@@ -335,7 +335,7 @@ func TestPathfindingWildGauntlet(t *testing.T) {
 		minMapSize:   512,
 		minMainUnits: 12,
 		minMainTurns: 7,
-		maxTicks:     28000,
+		maxTicks:     38000,
 		detTicks:     2400,
 	})
 }
@@ -355,7 +355,7 @@ func TestPathfindingCityGauntlet(t *testing.T) {
 		minMainUnits: 14,
 		minMainTurns: 9,
 		minBuildings: 25,
-		maxTicks:     26000,
+		maxTicks:     36000,
 		detTicks:     2400,
 	})
 }
@@ -382,7 +382,7 @@ func TestPathfindingMazeGauntlet(t *testing.T) {
 				minMapSize:   448,
 				minMainUnits: 6,
 				minMainTurns: 1,
-				maxTicks:     26000,
+				maxTicks:     38000,
 				detTicks:     2400,
 			})
 		})

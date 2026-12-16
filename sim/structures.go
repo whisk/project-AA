@@ -201,9 +201,9 @@ func (w *World) CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool,
 		return false, "Out of bounds"
 	}
 
-	// 1. Passable ground (not deep water, cliff, or steep slope)
+	// 1. Passable non-damaging ground (not deep water, lava, cliff, or steep slope)
 	surf := w.ter.SurfaceAt(pos.X, pos.Y)
-	if !surf.Passable {
+	if !surf.AnyPassable() || surf.DPS > 0 {
 		return false, "Impassable terrain"
 	}
 	if w.ter.HeightAt(pos.X, pos.Y) < w.ter.WaterLevel-0.05 {

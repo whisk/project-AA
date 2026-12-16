@@ -382,6 +382,9 @@ func (w *World) issueGroupPatrolOrder(targets []*Unit, dest vec.Vec2, queue, ful
 		members[i] = nav.FormationMember{Anchor: anchor, Radius: u.Radius}
 	}
 	allOffsets := nav.ComputeFormationOffsets(members, dest)
+	for i := range allOffsets {
+		allOffsets[i] = nav.FitFormationOffsetToRoad(w.nav, dest, allOffsets[i])
+	}
 	spdCap := w.groupSpeedCap(targets, fullSpeed)
 
 	for i, u := range targets {
@@ -442,6 +445,9 @@ func (w *World) issueGroupMoveOrder(targets []*Unit, ordKind OrderKind, dest vec
 		members[i] = nav.FormationMember{Anchor: anchor, Radius: u.Radius}
 	}
 	allOffsets := nav.ComputeFormationOffsets(members, dest)
+	for i := range allOffsets {
+		allOffsets[i] = nav.FitFormationOffsetToRoad(w.nav, dest, allOffsets[i])
+	}
 	if snappedToFlag && len(targets) > 1 {
 		bestIdx := 0
 		bestD2 := members[0].Anchor.DistSq(dest)

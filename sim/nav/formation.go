@@ -74,6 +74,28 @@ func SnapFormationSlot(grid *terrain.NavGrid, ci int, start, desired vec.Vec2) v
 	return grid.CellCenter(gx, gy)
 }
 
+// FitFormationOffsetToRoad gently tightens a small group's formation offset (to 0.68x, keeping >=3.2u
+// hull clearance) when dest itself was clicked on a road and the full offset would spill off-road onto grass.
+func FitFormationOffsetToRoad(grid *terrain.NavGrid, dest, off vec.Vec2) vec.Vec2 {
+	if grid == nil || off.LenSq() < 1e-4 {
+		return off
+	}
+	dcx, dcy := grid.WorldToCell(dest)
+	if !grid.IsFastRoadCell(dcx, dcy) {
+		return off
+	}
+	fcx, fcy := grid.WorldToCell(dest.Add(off))
+	if grid.IsFastRoadCell(fcx, fcy) {
+		return off
+	}
+	tight := off.Scale(0.68)
+	tcx, tcy := grid.WorldToCell(dest.Add(tight))
+	if grid.IsFastRoadCell(tcx, tcy) {
+		return tight
+	}
+	return off
+}
+
 // OffsetGroupWaypoints applies lateral formation offset off to intermediate waypoints where passable,
 // finishing at finalSlot and trimming any leading waypoints already behind unitPos.
 func OffsetGroupWaypoints(grid *terrain.NavGrid, ci int, unitPos, finalSlot, off vec.Vec2, sharedWPs []vec.Vec2) []vec.Vec2 {
@@ -84,17 +106,35 @@ func OffsetGroupWaypoints(grid *terrain.NavGrid, ci int, unitPos, finalSlot, off
 			continue
 		}
 		if grid != nil {
-			shifted := wp.Add(off.Scale(0.85))
-			cx, cy := grid.WorldToCell(shifted)
-			if grid.Passable(ci, cx, cy) {
+			wcx, wcy := grid.WorldToCell(wp)
+			wpOnRoad := grid.IsFastRoadCell(wcx, wcy)
+			wpInRoad := wpOnRoad && grid.IsInteriorFastRoadCell(wcx, wcy)
+			acceptShift := func(cand vec.Vec2, requireInterior bool) bool {
+				cx, cy := grid.WorldToCell(cand)
+				if !grid.Passable(ci, cx, cy) {
+					return false
+				}
+				if requireInterior && !grid.IsInteriorFastRoadCell(cx, cy) {
+					return false
+				}
+				if wpOnRoad && !grid.IsFastRoadCell(cx, cy) {
+					return false
+				}
+				return true
+			}
+			if shifted := wp.Add(off.Scale(0.85)); acceptShift(shifted, wpInRoad) {
 				wps = append(wps, shifted)
 				continue
 			}
-			shiftedHalf := wp.Add(off.Scale(0.45))
-			hcx, hcy := grid.WorldToCell(shiftedHalf)
-			if grid.Passable(ci, hcx, hcy) {
+			if shiftedHalf := wp.Add(off.Scale(0.40)); acceptShift(shiftedHalf, wpInRoad) {
 				wps = append(wps, shiftedHalf)
 				continue
+			}
+			if wpOnRoad {
+				if shiftedLane := wp.Add(off.Scale(0.25)); acceptShift(shiftedLane, false) {
+					wps = append(wps, shiftedLane)
+					continue
+				}
 			}
 		}
 		wps = append(wps, wp)

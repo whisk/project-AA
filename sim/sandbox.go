@@ -593,6 +593,10 @@ func BuildPathGauntlet(seed int64, gd *data.GameData, factory phys.Factory) (*Wo
 	waterID, _ := gd.Surfaces.SurfaceID("water")
 	sandID, _ := gd.Surfaces.SurfaceID("sand")
 	roadID, _ := gd.Surfaces.SurfaceID("road")
+	gravelRoadID, okGravel := gd.Surfaces.SurfaceID("gravel_road")
+	if !okGravel {
+		gravelRoadID = roadID
+	}
 
 	rectMask := func(x, y, x0, y0, x1, y1, edge float64) float64 {
 		mx := vec.Smoothstep(x0-edge, x0+edge, x) * (1.0 - vec.Smoothstep(x1-edge, x1+edge, x))
@@ -667,11 +671,18 @@ func BuildPathGauntlet(seed int64, gd *data.GameData, factory phys.Factory) (*Wo
 			hv := float64(pkg.Heights[int(wy)*W+int(wx)])
 			idx := cy*surfCols + cx
 			if hv < waterLevel {
-				pkg.Surfaces[idx] = waterID
+				if waterLevel-hv > gd.MaxWadeDepth() {
+					pkg.Surfaces[idx] = waterID
+				} else if wy >= 188 {
+					pkg.Surfaces[idx] = gravelRoadID // firm gravel/cobble bed across Heavy-only South River ford
+				} else {
+					pkg.Surfaces[idx] = sandID // shallow sandy creek bed
+				}
 			} else if hv < waterLevel+0.7 {
 				pkg.Surfaces[idx] = sandID
-			} else if (wy >= 171 && wy <= 183 && wx >= 146 && wx <= 202) ||
-				(wx >= 230 && wx <= 254 && wy >= 158 && wy <= 200) ||
+			} else if wy >= 171 && wy <= 183 && wx >= 158 && wx <= 190 {
+				pkg.Surfaces[idx] = sandID // dry earthen/sandy causeway bridge
+			} else if (wx >= 230 && wx <= 254 && wy >= 158 && wy <= 200) ||
 				(wy >= 118 && wy <= 140 && wx >= 52 && wx <= 92) {
 				pkg.Surfaces[idx] = roadID
 			}

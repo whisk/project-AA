@@ -3,146 +3,130 @@
     {
       "id": 0,
       "name": "ground",
-      "passable": true,
       "friction": 1.0,
       "roughness": 0.42,
       "dps": 0,
-      "speed": { "XS": 1.0, "S": 1.0, "M": 1.0, "L": 1.0, "XL": 1.0, "wheeled": 1.0 }
+      "speed": { "foot": 0.88, "wheels": 0.72, "tracks": 0.76 }
     },
     {
       "id": 1,
       "name": "road",
-      "passable": true,
       "friction": 1.0,
       "roughness": 0.08,
       "dps": 0,
-      "speed": { "XS": 1.08, "S": 1.3, "M": 1.3, "L": 1.3, "XL": 1.3, "wheeled": 1.3 }
+      "speed": { "foot": 0.95, "wheels": 0.95, "tracks": 0.95 }
     },
     {
       "id": 2,
       "name": "mud",
-      "passable": true,
       "friction": 0.9,
       "roughness": 0.65,
       "dps": 0,
-      "speed": { "XS": 0.90, "S": 0.6, "M": 0.6, "L": 0.5, "XL": 0.5, "wheeled": 0.45 }
+      "speed": { "foot": 0.78, "wheels": 0.34, "tracks": 0.45 }
     },
     {
       "id": 3,
       "name": "sand",
-      "passable": true,
       "friction": 0.85,
       "roughness": 0.48,
       "dps": 0,
-      "speed": { "XS": 0.90, "S": 0.75, "M": 0.75, "L": 0.75, "XL": 0.75, "wheeled": 0.6 }
+      "speed": { "foot": 0.78, "wheels": 0.45, "tracks": 0.58 }
     },
     {
       "id": 4,
       "name": "snow",
-      "passable": true,
       "friction": 0.5,
       "roughness": 0.32,
       "dps": 0,
-      "speed": { "XS": 0.90, "S": 0.8, "M": 0.8, "L": 0.8, "XL": 0.8, "wheeled": 0.75 }
+      "speed": { "foot": 0.78, "wheels": 0.52, "tracks": 0.60 }
     },
     {
       "id": 5,
       "name": "rock",
-      "passable": true,
       "friction": 1.0,
       "roughness": 0.85,
       "dps": 0,
-      "speed": { "XS": 0.95, "S": 0.9, "M": 0.9, "L": 0.9, "XL": 0.9, "wheeled": 0.85 }
+      "speed": { "foot": 0.84, "wheels": 0.62, "tracks": 0.68 }
     },
     {
       "id": 6,
       "name": "rubble",
-      "passable": true,
       "friction": 1.0,
       "roughness": 1.0,
       "dps": 0,
-      "speed": { "XS": 0.92, "S": 0.7, "M": 0.7, "L": 0.7, "XL": 0.7, "wheeled": 0.6 }
+      "speed": { "foot": 0.80, "wheels": 0.40, "tracks": 0.54 }
     },
     {
       "id": 7,
-      "name": "water",
-      "passable": false,
+      "name": "deep_water",
       "friction": 0.3,
       "roughness": 0.2,
       "dps": 0,
-      "speed": { "XS": 0.0, "S": 0.0, "M": 0.0, "L": 0.0, "XL": 0.0, "wheeled": 0.0 }
+      "speed": { "foot": 0.0, "wheels": 0.0, "tracks": 0.0 }
     },
     {
       "id": 8,
       "name": "lava",
-      "passable": false,
       "friction": 0.5,
       "roughness": 0.2,
       "dps": 300,
-      "speed": { "XS": 0.0, "S": 0.0, "M": 0.0, "L": 0.0, "XL": 0.0, "wheeled": 0.0 }
+      "speed": { "foot": 0.35, "wheels": 0.22, "tracks": 0.35 }
     },
     {
       "id": 9,
       "name": "gravel_road",
-      "passable": true,
       "friction": 0.95,
       "roughness": 0.24,
       "dps": 0,
-      "speed": { "XS": 1.05, "S": 1.18, "M": 1.18, "L": 1.18, "XL": 1.15, "wheeled": 1.12 }
+      "speed": { "foot": 0.92, "wheels": 0.85, "tracks": 0.88 }
     },
     {
       "id": 10,
       "name": "marsh",
-      "passable": true,
       "friction": 0.78,
       "roughness": 0.75,
       "dps": 0,
-      "speed": { "XS": 0.85, "S": 0.50, "M": 0.50, "L": 0.42, "XL": 0.42, "wheeled": 0.38 }
+      "speed": { "foot": 0.74, "wheels": 0.25, "tracks": 0.36 }
     },
     {
       "id": 11,
       "name": "concrete",
-      "passable": true,
       "friction": 1.05,
       "roughness": 0.06,
       "dps": 0,
-      "speed": { "XS": 1.08, "S": 1.15, "M": 1.15, "L": 1.15, "XL": 1.15, "wheeled": 1.15 }
+      "speed": { "foot": 0.95, "wheels": 0.95, "tracks": 0.95 }
     },
     {
       "id": 12,
       "name": "scorched",
-      "passable": true,
       "friction": 0.95,
       "roughness": 0.72,
       "dps": 0,
-      "speed": { "XS": 0.95, "S": 0.85, "M": 0.85, "L": 0.85, "XL": 0.85, "wheeled": 0.80 }
+      "speed": { "foot": 0.84, "wheels": 0.58, "tracks": 0.65 }
     },
     {
       "id": 13,
       "name": "swamp",
-      "passable": true,
       "friction": 0.72,
       "roughness": 0.82,
       "dps": 0,
-      "speed": { "XS": 0.78, "S": 0.42, "M": 0.42, "L": 0.34, "XL": 0.34, "wheeled": 0.30 }
+      "speed": { "foot": 0.68, "wheels": 0.0, "tracks": 0.28 }
     },
     {
       "id": 14,
       "name": "scree",
-      "passable": true,
       "friction": 0.90,
       "roughness": 0.72,
       "dps": 0,
-      "speed": { "XS": 0.92, "S": 0.88, "M": 0.88, "L": 0.88, "XL": 0.88, "wheeled": 0.76 }
+      "speed": { "foot": 0.80, "wheels": 0.55, "tracks": 0.66 }
     },
     {
       "id": 15,
       "name": "forest_floor",
-      "passable": true,
       "friction": 0.96,
       "roughness": 0.50,
       "dps": 0,
-      "speed": { "XS": 0.98, "S": 0.94, "M": 0.94, "L": 0.94, "XL": 0.94, "wheeled": 0.84 }
+      "speed": { "foot": 0.86, "wheels": 0.60, "tracks": 0.72 }
     }
   ],
   "biomes": {
@@ -163,7 +147,7 @@
         "rubble": [126, 120, 112],
         "concrete": [152, 152, 146],
         "scorched": [62, 56, 50],
-        "water": [42, 98, 146],
+        "deep_water": [42, 98, 146],
         "lava": [235, 84, 24]
       },
       "highTint": [168, 182, 136],
@@ -187,7 +171,7 @@
         "rubble": [142, 124, 102],
         "concrete": [168, 158, 140],
         "scorched": [76, 62, 50],
-        "water": [46, 116, 134],
+        "deep_water": [46, 116, 134],
         "lava": [235, 84, 24]
       },
       "highTint": [224, 198, 152],
@@ -211,7 +195,7 @@
         "rubble": [122, 128, 136],
         "concrete": [156, 164, 172],
         "scorched": [68, 70, 74],
-        "water": [34, 76, 118],
+        "deep_water": [34, 76, 118],
         "lava": [235, 84, 24]
       },
       "highTint": [240, 246, 252],
@@ -235,7 +219,7 @@
         "rubble": [102, 94, 88],
         "concrete": [126, 122, 118],
         "scorched": [44, 38, 36],
-        "water": [44, 78, 92],
+        "deep_water": [44, 78, 92],
         "lava": [244, 92, 22]
       },
       "highTint": [128, 114, 106],
@@ -259,7 +243,7 @@
         "rubble": [132, 124, 114],
         "concrete": [160, 156, 146],
         "scorched": [64, 56, 48],
-        "water": [38, 108, 162],
+        "deep_water": [38, 108, 162],
         "lava": [240, 80, 20]
       },
       "highTint": [174, 186, 124],
@@ -283,7 +267,7 @@
         "rubble": [132, 124, 114],
         "concrete": [164, 162, 154],
         "scorched": [58, 52, 46],
-        "water": [40, 96, 142],
+        "deep_water": [40, 96, 142],
         "lava": [235, 84, 24]
       },
       "highTint": [158, 170, 132],

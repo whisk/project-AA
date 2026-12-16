@@ -338,7 +338,7 @@ func TestBehavior_IdleEngagesVisibleEnemyOutsideRangeWithinLeash(t *testing.T) {
 
 	blueFired := false
 	redKilledTick := -1
-	for tick := 0; tick < 540; tick++ {
+	for tick := 0; tick < 720; tick++ {
 		w.Step()
 		if !blueFired && countShotsFromTick(w, blue, 0) > 0 {
 			blueFired = true
@@ -559,7 +559,7 @@ func TestBehavior_MoveReachesDestinationAndFiresOnMove(t *testing.T) {
 
 	firedWhileMoving := false
 	reachedTick := -1
-	for tick := 0; tick < 540; tick++ {
+	for tick := 0; tick < 720; tick++ {
 		w.Step()
 		b, ok := findSnap(w, blue)
 		if !ok {
@@ -605,7 +605,7 @@ func TestBehavior_MoveRoamBiasesPathWithinMovingLeash(t *testing.T) {
 
 	minY := start.Y
 	reachedAway := false
-	for tick := 0; tick < 600; tick++ {
+	for tick := 0; tick < 800; tick++ {
 		wAway.Step()
 		u, ok := findSnap(wAway, uAway)
 		if !ok {
@@ -642,7 +642,7 @@ func TestBehavior_MoveRoamBiasesPathWithinMovingLeash(t *testing.T) {
 
 	maxY := start.Y
 	reachedToward := false
-	for tick := 0; tick < 700; tick++ {
+	for tick := 0; tick < 940; tick++ {
 		wToward.Step()
 		u, ok := findSnap(wToward, uToward)
 		if !ok {
@@ -1010,7 +1010,7 @@ func TestBehavior_TankCombatManeuverForthBackAndSide(t *testing.T) {
 	bSpan := span{startB.X, startB.X, startB.Y, startB.Y}
 	rSpan := span{startR.X, startR.X, startR.Y, startR.Y}
 	maxAngleErr := 0.0
-	for tick := 0; tick < 600; tick++ {
+	for tick := 0; tick < 920; tick++ {
 		wA.Step()
 		b, okB := findSnap(wA, blue)
 		r, okR := findSnap(wA, red)

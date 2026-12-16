@@ -52,27 +52,28 @@ func loadGeomorphMobilityProfiles(cfg RefineConfig) [gmNumMobilityProfiles]gmMob
 	gd := loadEmbeddedGameData()
 
 	gentle := cfg.GentleMaxSlope
-	maxSl := cfg.MaxSlope
-	robotMult := 1.35
+	trackMaxSl := cfg.MaxSlope
+	wheelMaxSl := 0.55
+	footMaxSl := 0.88
 	if gd != nil {
 		if gentle <= 0 {
 			gentle = gd.Physics.GentleMaxSlope
 		}
-		if maxSl <= 0 {
-			maxSl = gd.Physics.MaxSlope
-		}
-		if gd.Physics.MaxSlope > 0 {
-			robotMult = gd.Physics.EffectiveRobotMaxSlope() / gd.Physics.MaxSlope
-		}
+		trackMaxSl = gd.Physics.MaxSlopeFor(data.LocomotionTracks)
+		wheelMaxSl = gd.Physics.MaxSlopeFor(data.LocomotionWheels)
+		footMaxSl = gd.Physics.MaxSlopeFor(data.LocomotionFoot)
 	}
 	if gentle <= 0 {
 		gentle = 0.30
 	}
-	if maxSl <= gentle {
-		maxSl = 0.65
+	if trackMaxSl <= gentle {
+		trackMaxSl = 0.70
 	}
-	if robotMult < 1.0 {
-		robotMult = 1.35
+	if wheelMaxSl <= gentle {
+		wheelMaxSl = 0.55
+	}
+	if footMaxSl < trackMaxSl {
+		footMaxSl = trackMaxSl * 1.25
 	}
 
 	// Derive live per-locomotion wading limits directly from units.json (*0.88 NavGrid safety factor)
@@ -88,11 +89,11 @@ func loadGeomorphMobilityProfiles(cfg RefineConfig) [gmNumMobilityProfiles]gmMob
 				continue
 			}
 			eff := u.WadeDepth * 0.88
-			if u.Wheeled {
+			if u.IsWheeled() {
 				if eff < minWheeled {
 					minWheeled = eff
 				}
-			} else if u.Robot || u.Class == data.SizeXS {
+			} else if u.IsFoot() || u.Class == data.SizeXS {
 				if eff < minRobot {
 					minRobot = eff
 				}
@@ -118,65 +119,56 @@ func loadGeomorphMobilityProfiles(cfg RefineConfig) [gmNumMobilityProfiles]gmMob
 			Name:           "tracked",
 			Weight:         0.50,
 			GentleMaxSlope: gentle,
-			MaxSlope:       maxSl,
+			MaxSlope:       trackMaxSl,
 			WadeDepth:      trackedWade,
-			WadeSpeed:      0.55,
+			WadeSpeed:      0.50,
 		},
 		{
 			Name:           "wheeled",
 			Weight:         0.30,
 			GentleMaxSlope: gentle,
-			MaxSlope:       maxSl,
+			MaxSlope:       wheelMaxSl,
 			WadeDepth:      wheeledWade,
-			WadeSpeed:      0.55,
+			WadeSpeed:      0.42,
 		},
 		{
 			Name:           "robot",
 			Weight:         0.20,
 			GentleMaxSlope: gentle,
-			MaxSlope:       maxSl * robotMult,
+			MaxSlope:       footMaxSl,
 			WadeDepth:      robotWade,
-			WadeSpeed:      0.55,
+			WadeSpeed:      0.58,
 		},
 	}
 
 	// Default fallback speeds if embedded data is ever unavailable.
 	for p := 0; p < gmNumMobilityProfiles; p++ {
 		for s := 0; s < 16; s++ {
-			profs[p].SurfSpeed[s] = 1.0
+			profs[p].SurfSpeed[s] = 0.76
 		}
 		profs[p].SurfSpeed[SurfWater] = 0
-		profs[p].SurfSpeed[SurfLava] = 0
-		profs[p].SurfSpeed[SurfRoad] = 1.30
-		profs[p].SurfSpeed[SurfGravelRoad] = 1.18
-		profs[p].SurfSpeed[SurfConcrete] = 1.15
-		profs[p].SurfSpeed[SurfMarsh] = 0.50
-		profs[p].SurfSpeed[SurfSwamp] = 0.42
-		profs[p].SurfSpeed[SurfMud] = 0.60
-		profs[p].SurfSpeed[SurfSand] = 0.75
-		profs[p].SurfSpeed[SurfRubble] = 0.70
-		profs[p].SurfSpeed[SurfScree] = 0.88
-		profs[p].SurfSpeed[SurfForestFloor] = 0.94
+		profs[p].SurfSpeed[SurfLava] = 0.35
+		profs[p].SurfSpeed[SurfRoad] = 0.95
+		profs[p].SurfSpeed[SurfGravelRoad] = 0.88
+		profs[p].SurfSpeed[SurfConcrete] = 0.95
+		profs[p].SurfSpeed[SurfMarsh] = 0.36
+		profs[p].SurfSpeed[SurfSwamp] = 0.28
+		profs[p].SurfSpeed[SurfMud] = 0.45
+		profs[p].SurfSpeed[SurfSand] = 0.58
+		profs[p].SurfSpeed[SurfRubble] = 0.54
+		profs[p].SurfSpeed[SurfScree] = 0.66
+		profs[p].SurfSpeed[SurfForestFloor] = 0.72
 	}
+	profs[gmMobWheeled].SurfSpeed[SurfSwamp] = 0
 
 	if gd != nil {
 		for _, sd := range gd.Surfaces.Surfaces {
 			if int(sd.ID) >= 16 {
 				continue
 			}
-			if !sd.Passable {
-				profs[gmMobTracked].SurfSpeed[sd.ID] = 0
-				profs[gmMobWheeled].SurfSpeed[sd.ID] = 0
-				profs[gmMobRobot].SurfSpeed[sd.ID] = 0
-				continue
-			}
-			profs[gmMobTracked].SurfSpeed[sd.ID] = math.Max(0, sd.Speed.M)
-			profs[gmMobWheeled].SurfSpeed[sd.ID] = math.Max(0, sd.Speed.Wheeled)
-			xs := sd.Speed.XS
-			if xs <= 0 {
-				xs = sd.Speed.S
-			}
-			profs[gmMobRobot].SurfSpeed[sd.ID] = math.Max(0, xs)
+			profs[gmMobTracked].SurfSpeed[sd.ID] = math.Max(0, sd.SpeedFor(data.LocomotionTracks))
+			profs[gmMobWheeled].SurfSpeed[sd.ID] = math.Max(0, sd.SpeedFor(data.LocomotionWheels))
+			profs[gmMobRobot].SurfSpeed[sd.ID] = math.Max(0, sd.SpeedFor(data.LocomotionFoot))
 		}
 	}
 	return profs
@@ -323,13 +315,25 @@ func computeMultiClassGeodesicField(
 				costGrid[idx] = 1e6
 				continue
 			}
+			dep := float64(cellDepth[idx])
 			if surf == SurfWater {
-				if float64(cellDepth[idx]) > prof.WadeDepth {
+				if dep > prof.WadeDepth {
 					costGrid[idx] = 1e6
 					continue
 				}
-				costGrid[idx] = 1.0 / prof.WadeSpeed
+				effWade := prof.WadeSpeed * data.ShallowWaterSpeedScale(dep, prof.WadeDepth)
+				if effWade <= 0.02 {
+					costGrid[idx] = 1e6
+				} else {
+					costGrid[idx] = 1.0 / effWade
+				}
 				continue
+			}
+			if dep > 0.04 {
+				if dep > prof.WadeDepth {
+					costGrid[idx] = 1e6
+					continue
+				}
 			}
 			sl := float64(cellSlope[idx])
 			if sl > prof.MaxSlope {
@@ -340,10 +344,13 @@ func computeMultiClassGeodesicField(
 			if int(surf) < 16 {
 				sp = prof.SurfSpeed[surf]
 			} else {
-				sp = 1.0
+				sp = 0.76
+			}
+			if dep > 0.04 {
+				sp *= data.ShallowWaterSpeedScale(dep, prof.WadeDepth)
 			}
 			if sp <= 0.01 {
-				// Per-class impassable surface (e.g. wheeled units blocked from marsh/swamp)!
+				// Per-class impassable surface (e.g. wheeled units blocked from swamp)!
 				costGrid[idx] = 1e6
 				continue
 			}

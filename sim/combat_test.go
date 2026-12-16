@@ -1392,7 +1392,7 @@ func TestSmartUnitsLeashHighGroundOverridePersistentHoldAndDeterminism(t *testin
 	w4.Enqueue(sim.Command{Kind: sim.CmdSetMoveStance, Player: 0, UnitIDs: []uint32{bHold}, Value: float64(sim.MoveHold)})
 	moveDest := vec.V2(70, 72)
 	w4.Enqueue(sim.Command{Kind: sim.CmdMove, Player: 0, UnitIDs: []uint32{bHold}, Target: moveDest})
-	for tick := 0; tick < 120; tick++ {
+	for tick := 0; tick < 165; tick++ {
 		w4.Step()
 	}
 	var arrivedPos vec.Vec2

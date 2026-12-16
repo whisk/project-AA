@@ -111,8 +111,8 @@ func TestNavGridWheeledAndAllUnitMobilityProfiles(t *testing.T) {
 		"artillery":            terrain.NavM,
 		"heavy_tank":           terrain.NavL,
 		"long_range_artillery": terrain.NavL,
+		"missile_launcher":     terrain.NavL,
 		"scout_buggy":          terrain.NavSWheeled,
-		"missile_launcher":     terrain.NavLWheeled,
 	}
 	for key, wantCI := range expectNav {
 		uDef, ok := gd.Units.Units[key]
@@ -201,15 +201,15 @@ func TestNavGridWheeledAndAllUnitMobilityProfiles(t *testing.T) {
 	}
 	ng := terrain.NewNavGrid(ter, []terrain.ObstacleFootprint{treeObs})
 
-	// 1. ActiveClasses: 0..4 plus wheeled S & L are active; wheeled M (no unit yet) is inactive.
-	if !ng.ActiveClasses[terrain.NavSWheeled] || !ng.ActiveClasses[terrain.NavLWheeled] {
-		t.Fatalf("expected NavSWheeled and NavLWheeled to be active")
+	// 1. ActiveClasses: 0..4 plus wheeled S (scout_buggy) are active; wheeled M & L (no units) are inactive.
+	if !ng.ActiveClasses[terrain.NavSWheeled] {
+		t.Fatalf("expected NavSWheeled to be active")
 	}
-	if ng.ActiveClasses[terrain.NavMWheeled] {
-		t.Fatalf("expected NavMWheeled to remain inactive while no wheeled M unit exists")
+	if ng.ActiveClasses[terrain.NavMWheeled] || ng.ActiveClasses[terrain.NavLWheeled] {
+		t.Fatalf("expected NavMWheeled and NavLWheeled to remain inactive while only scout_buggy is wheeled")
 	}
 
-	// 2. Surface MoveCost differentiates wheeled, tracked S/M/L, and foot XS accurately.
+	// 2. Surface MoveCost differentiates foot, tracks (shared across S/M/L/XL), and wheels accurately.
 	checkCost := func(name string, pos vec.Vec2, ci int) float64 {
 		cx, cy := ng.WorldToCell(pos)
 		c := ng.MoveCost(ci, cx, cy)
@@ -224,9 +224,12 @@ func TestNavGridWheeledAndAllUnitMobilityProfiles(t *testing.T) {
 	cMarshL := checkCost("marsh", marshPt, terrain.NavL)
 	cMarshSW := checkCost("marsh", marshPt, terrain.NavSWheeled)
 	cMarshLW := checkCost("marsh", marshPt, terrain.NavLWheeled)
-	if !(cMarshXS < cMarshS && cMarshS < cMarshL && cMarshL < cMarshSW) {
-		t.Fatalf("expected marsh MoveCost XS < S < L < SWheeled, got XS=%.3f S=%.3f L=%.3f SW=%.3f",
+	if !(cMarshXS < cMarshS && cMarshL < cMarshSW) {
+		t.Fatalf("expected marsh MoveCost foot < tracks < wheels, got XS=%.3f S=%.3f L=%.3f SW=%.3f",
 			cMarshXS, cMarshS, cMarshL, cMarshSW)
+	}
+	if absF(cMarshS-cMarshL) > 1e-6 {
+		t.Fatalf("expected tracked S and tracked L to share marsh surface cost, got %.3f vs %.3f", cMarshS, cMarshL)
 	}
 	if absF(cMarshSW-cMarshLW) > 1e-6 {
 		t.Fatalf("expected wheeled S and wheeled L to share marsh surface cost, got %.3f vs %.3f", cMarshSW, cMarshLW)
@@ -244,8 +247,12 @@ func TestNavGridWheeledAndAllUnitMobilityProfiles(t *testing.T) {
 	}
 	roadPt := vec.V2(22, 16)
 	rx, ry := ng.WorldToCell(roadPt)
-	if ng.MoveCost(terrain.NavSWheeled, rx, ry) >= ng.MoveCost(terrain.NavXS, rx, ry) {
-		t.Fatalf("expected wheeled S road cost < foot XS road cost (1.30 vs 1.08 speed)")
+	cRoadXS := ng.MoveCost(terrain.NavXS, rx, ry)
+	cRoadS := ng.MoveCost(terrain.NavS, rx, ry)
+	cRoadSW := ng.MoveCost(terrain.NavSWheeled, rx, ry)
+	if !(cRoadSW < cRoadS && cRoadS < cRoadXS) {
+		t.Fatalf("expected vehicle road preference MoveCost wheels < tracks < foot, got SW=%.3f S=%.3f XS=%.3f",
+			cRoadSW, cRoadS, cRoadXS)
 	}
 
 	// 3. Per-class wading depths block wheeled units from tracked-only fords.
@@ -262,14 +269,11 @@ func TestNavGridWheeledAndAllUnitMobilityProfiles(t *testing.T) {
 	if !ng.Passable(terrain.NavS, midX, midY) {
 		t.Fatalf("expected light_tank (NavS, wade 0.75) to pass 0.58u ford")
 	}
-	if !ng.Passable(terrain.NavLWheeled, midX, midY) {
-		t.Fatalf("expected missile_launcher (NavLWheeled, wade 0.70) to pass 0.58u ford")
-	}
-	if ng.Passable(terrain.NavLWheeled, deepX, deepY) {
-		t.Fatalf("expected missile_launcher (NavLWheeled, wade 0.70) to be blocked by 0.76u ford")
+	if ng.Passable(terrain.NavS, deepX, deepY) {
+		t.Fatalf("expected light_tank (NavS, wade 0.75) to be blocked by 0.76u ford")
 	}
 	if !ng.Passable(terrain.NavL, deepX, deepY) {
-		t.Fatalf("expected tracked heavy (NavL, wade 1.05) to pass 0.76u ford")
+		t.Fatalf("expected tracked heavy/MLRS (NavL, wade >=1.05) to pass 0.76u ford")
 	}
 
 	// 4. Tree crushing: tracked L/XL crush, foot XS weaves, wheeled L (missile_launcher) is BLOCKED.
@@ -350,4 +354,121 @@ func absF(v float64) float64 {
 		return -v
 	}
 	return v
+}
+
+func TestLocomotionSwampLavaSlopeAndShallowRiverbed(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	const W, H = 96, 96
+	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+	pkg := &mapfmt.MapPackage{
+		Meta: mapfmt.MapMeta{
+			Name:       "locomotion_rules",
+			Width:      W,
+			Height:     H,
+			Biome:      "temperate",
+			WaterLevel: 2.0,
+		},
+		Heights:  make([]float32, W*H),
+		Surfaces: make([]uint8, sw*sh),
+	}
+	for i := range pkg.Heights {
+		pkg.Heights[i] = 4.0
+	}
+	swampID, _ := gd.Surfaces.SurfaceID("swamp")
+	lavaID, _ := gd.Surfaces.SurfaceID("lava")
+	gravelID, _ := gd.Surfaces.SurfaceID("gravel_road")
+	mudID, _ := gd.Surfaces.SurfaceID("mud")
+
+	// Paint swamp patch at x=[8..24], y=[8..24]; lava patch at x=[32..48], y=[8..24].
+	// Paint shallow ford (depth 0.35u -> h=1.65) with gravel_road at x=[8..24], y=[36..52]
+	// and mud at x=[32..48], y=[36..52].
+	// Build two ramps at y=[64..88]:
+	//   - x=[8..28]: slope 0.58 (> wheels 0.55*0.92, <= tracks 0.70*0.92)
+	//   - x=[48..68]: slope 0.74 (> tracks 0.70*0.92, <= foot 0.88*0.92)
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			if y >= 34 && y <= 54 && ((x >= 6 && x <= 26) || (x >= 30 && x <= 50)) {
+				pkg.Heights[y*W+x] = 1.65
+			}
+			if y >= 64 && y <= 88 {
+				if x >= 8 && x <= 28 {
+					pkg.Heights[y*W+x] = float32(4.0 + float64(x-8)*0.58)
+				} else if x > 28 && x < 48 {
+					pkg.Heights[y*W+x] = float32(4.0 + 20.0*0.58)
+				} else if x >= 48 && x <= 68 {
+					pkg.Heights[y*W+x] = float32(4.0 + 20.0*0.58 + float64(x-48)*0.74)
+				} else if x > 68 {
+					pkg.Heights[y*W+x] = float32(4.0 + 20.0*0.58 + 20.0*0.74)
+				}
+			}
+		}
+	}
+	for cy := 0; cy < sh; cy++ {
+		wy := cy*2 + 1
+		for cx := 0; cx < sw; cx++ {
+			wx := cx*2 + 1
+			idx := cy*sw + cx
+			switch {
+			case wy >= 8 && wy <= 24 && wx >= 8 && wx <= 24:
+				pkg.Surfaces[idx] = swampID
+			case wy >= 8 && wy <= 24 && wx >= 32 && wx <= 48:
+				pkg.Surfaces[idx] = lavaID
+			case wy >= 34 && wy <= 54 && wx >= 6 && wx <= 26:
+				pkg.Surfaces[idx] = gravelID
+			case wy >= 34 && wy <= 54 && wx >= 30 && wx <= 50:
+				pkg.Surfaces[idx] = mudID
+			}
+		}
+	}
+
+	ter := terrain.New(pkg, gd)
+	ng := terrain.NewNavGrid(ter, nil)
+
+	// 1. Swamp blocks wheels (speed=0) while allowing foot & tracks.
+	swX, swY := ng.WorldToCell(vec.V2(16, 16))
+	if ng.Passable(terrain.NavSWheeled, swX, swY) {
+		t.Fatalf("expected swamp (wheels=0) to block wheeled units")
+	}
+	if !ng.Passable(terrain.NavXS, swX, swY) || !ng.Passable(terrain.NavS, swX, swY) {
+		t.Fatalf("expected swamp to remain passable for foot and tracked units")
+	}
+
+	// 2. Lava is passable (>0 speed) for all locomotions, carries heavy DPS cost, and blocks safe LOS shortcutting.
+	lvX, lvY := ng.WorldToCell(vec.V2(40, 16))
+	if !ng.Passable(terrain.NavXS, lvX, lvY) || !ng.Passable(terrain.NavSWheeled, lvX, lvY) || !ng.Passable(terrain.NavS, lvX, lvY) {
+		t.Fatalf("expected lava to be passable for foot, wheels, and tracks")
+	}
+	if c := ng.MoveCost(terrain.NavS, lvX, lvY); c < 30.0 {
+		t.Fatalf("expected lava MoveCost to include heavy DPS avoidance (>30), got %.2f", c)
+	}
+	if ng.HasLineOfSight(terrain.NavS, vec.V2(28, 16), vec.V2(56, 16)) {
+		t.Fatalf("expected HasLineOfSight not to string-pull safe paths straight across lava")
+	}
+
+	// 3. Shallow riverbed combines underlying terrain speed with water depth: gravel ford beats mud ford.
+	gfX, gfY := ng.WorldToCell(vec.V2(16, 44))
+	mfX, mfY := ng.WorldToCell(vec.V2(40, 44))
+	if ng.MoveCost(terrain.NavS, gfX, gfY) >= ng.MoveCost(terrain.NavS, mfX, mfY) {
+		t.Fatalf("expected shallow gravel_road ford cost < shallow mud ford cost (%.2f vs %.2f)",
+			ng.MoveCost(terrain.NavS, gfX, gfY), ng.MoveCost(terrain.NavS, mfX, mfY))
+	}
+
+	// 4. Locomotion slope limits: 0.58 ramp blocks wheels, passes tracks & foot; 0.74 ramp blocks tracks, passes foot.
+	r1X, r1Y := ng.WorldToCell(vec.V2(18, 76))
+	if ng.Passable(terrain.NavSWheeled, r1X, r1Y) {
+		t.Fatalf("expected 0.58 slope ramp to block wheels (maxSlope 0.55)")
+	}
+	if !ng.Passable(terrain.NavS, r1X, r1Y) || !ng.Passable(terrain.NavXS, r1X, r1Y) {
+		t.Fatalf("expected 0.58 slope ramp to pass tracks (0.70) and foot (0.88)")
+	}
+	r2X, r2Y := ng.WorldToCell(vec.V2(58, 76))
+	if ng.Passable(terrain.NavS, r2X, r2Y) || ng.Passable(terrain.NavSWheeled, r2X, r2Y) {
+		t.Fatalf("expected 0.74 slope ramp to block tracks (0.70) and wheels (0.55)")
+	}
+	if !ng.Passable(terrain.NavXS, r2X, r2Y) {
+		t.Fatalf("expected 0.74 slope ramp to pass foot (0.88)")
+	}
 }

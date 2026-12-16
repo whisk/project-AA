@@ -51,7 +51,7 @@ func generateGeomorphMap(p GenerateParams, spec presetSpec, cfg RefineConfig) (*
 	fullK := minInt(spec.FullK, 5)
 	if p.Width*p.Height >= 2048*1536 {
 		macroN = 16
-		fullK = 4
+		fullK = 5
 	}
 	if p.CandidateBudget == 1 {
 		macroN = 1
@@ -128,14 +128,16 @@ func generateGeomorphMap(p GenerateParams, spec presetSpec, cfg RefineConfig) (*
 	//   - Up to maxHardRetries batches when any hard validation error or factory half/kind mismatch remains
 	maxFairRetries := 2
 	maxHardRetries := 4
+	fairTarget := 0.90
 	if p.Width*p.Height >= 2048*1536 {
 		maxFairRetries = 1
 		maxHardRetries = 2
+		fairTarget = 0.88
 	}
 	batchStart := fullK
 	for retries := 0; retries < maxHardRetries && best != nil && batchStart < len(macros); retries++ {
 		hardFail := best.errCount > 0 || best.fairness.HalfMismatch > 0 || best.fairness.KindMismatch > 0
-		fairFail := retries < maxFairRetries && best.fairness.Score < 0.90
+		fairFail := retries < maxFairRetries && best.fairness.Score < fairTarget
 		if !hardFail && !fairFail {
 			break
 		}
@@ -252,6 +254,39 @@ func synthesizeGeomorphCandidate(mc *gmMacroCandidate, p GenerateParams, cfg Ref
 
 	// Rasterize 2u SectorGrid directly from geography-first BSP polygons.
 	sectorGrid := rasterizeGeomorphSectorGrid(zl, gt.SW, gt.SH)
+
+	// Expose real riverbed terrain on shallow wading reaches (<= MaxWadeDepth), keeping SurfWater ("deep_water") only in deep channels/lakes.
+	var fordMask []bool
+	if rn != nil && len(rn.RoadMask2u) == len(gt.Surfaces) {
+		fordMask = make([]bool, len(gt.Surfaces))
+		for i, m := range rn.RoadMask2u {
+			fordMask[i] = (m == 1 || m == 2) && (len(rn.BridgeMask2u) != len(gt.Surfaces) || !rn.BridgeMask2u[i])
+		}
+	}
+	exposeShallowRiverbedSurfaces(gt.Heights, gt.Surfaces, gt.W, gt.H, gt.WaterLevel, p.Biome, fordMask)
+
+	// Re-enforce downslope talus continuity on final heights/surfaces so newly exposed shallow riverbeds
+	// and carved road cuts never leave a waterline grass cell downslope of rock/scree.
+	{
+		sw, sh := gt.SW, gt.SH
+		waterMask := make([]bool, sw*sh)
+		cellH := make([]float64, sw*sh)
+		for cy := 0; cy < sh; cy++ {
+			wy0, wy1 := cy*2, minInt(gt.H-1, cy*2+1)
+			for cx := 0; cx < sw; cx++ {
+				wx0, wx1 := cx*2, minInt(gt.W-1, cx*2+1)
+				idx := cy*sw + cx
+				cellH[idx] = 0.25 * (float64(gt.Heights[wy0*gt.W+wx0]) + float64(gt.Heights[wy0*gt.W+wx1]) +
+					float64(gt.Heights[wy1*gt.W+wx0]) + float64(gt.Heights[wy1*gt.W+wx1]))
+				if gt.Surfaces[idx] == SurfWater {
+					waterMask[idx] = true
+				}
+			}
+		}
+		finalWaterDist := make([]float32, sw*sh)
+		computeWaterDistanceField(waterMask, finalWaterDist, sw, sh)
+		enforceGeomorphDownslopeTalus(gt.Surfaces, cellH, finalWaterDist, sw, sh)
+	}
 
 	pkg := &mapfmt.MapPackage{
 		Meta: mapfmt.MapMeta{

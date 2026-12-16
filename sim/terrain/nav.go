@@ -69,7 +69,18 @@ func NavClassFor(c data.SizeClass, wheeled bool) int {
 
 // UnitNavClass returns the navigation layer index [0..NumNavClasses-1] for a UnitDef.
 func UnitNavClass(uDef data.UnitDef) int {
-	return NavClassFor(uDef.Class, uDef.Wheeled)
+	return NavClassFor(uDef.Class, uDef.IsWheeled())
+}
+
+// NavLocomotion returns the mobile data.LocomotionType governed by navigation layer ci.
+func NavLocomotion(ci int) data.LocomotionType {
+	if ci == NavXS {
+		return data.LocomotionFoot
+	}
+	if IsWheeledNavClass(ci) {
+		return data.LocomotionWheels
+	}
+	return data.LocomotionTracks
 }
 
 // IsWheeledNavClass reports whether navigation layer ci represents a wheeled mobility profile.
@@ -157,14 +168,18 @@ type NavGrid struct {
 	ClassWadeDepth [numClasses]float64
 	ActiveClasses  [numClasses]bool // layers eagerly prebuilt by HPA* (0..4 plus wheeled classes present in units.json)
 
-	BaseBlocked     []bool             // true on vehicle cliff slopes or lava (terrain-intrinsic blockers for S..XL)
-	FootBaseBlocked []bool             // true on steep foot-cliff slopes (> robotMaxSlope) or lava (terrain blockers for XS)
-	BridgeNarrow    []bool             // true on intact legacy narrow bridge decks (blocks L/XL classes)
-	CellSlope       []float32          // max terrain slope across the 2x2 heightmap pixels in each cell
-	CliffProx       []float32          // Euclidean distance (world units) to nearest vehicle cliff/lava cell
-	FootCliffProx   []float32          // Euclidean distance (world units) to nearest foot cliff/lava cell
-	WaterDepth      []float32          // max water depth across the 2x2 heightmap pixels in each cell
-	ObstacleMask    [numClasses][]uint16 // per-size-class count of static obstacles blocking each cell
+	BaseBlocked      []bool             // true on tracked cliff slopes (> tracks maxSlope) or bridge barriers
+	FootBaseBlocked  []bool             // true on steep foot-cliff slopes (> foot maxSlope) or bridge barriers
+	WheelBaseBlocked []bool             // true on steep wheeled slopes (> wheels maxSlope) or bridge barriers
+	BridgeDeck       []bool             // true on intact elevated bridge decks (overrides raw water/surface below)
+	BridgeSurf       []uint8            // road/gravel_road surface ID on intact bridge decks
+	BridgeNarrow     []bool             // true on intact legacy narrow bridge decks (blocks L/XL classes)
+	CellSlope        []float32          // max terrain slope across the 2x2 heightmap pixels in each cell
+	CliffProx        []float32          // Euclidean distance (world units) to nearest tracked cliff cell
+	FootCliffProx    []float32          // Euclidean distance (world units) to nearest foot cliff cell
+	WheelCliffProx   []float32          // Euclidean distance (world units) to nearest wheeled cliff cell
+	WaterDepth       []float32          // max water depth across the 2x2 heightmap pixels in each cell
+	ObstacleMask     [numClasses][]uint16 // per-size-class count of static obstacles blocking each cell
 
 	// Exact Euclidean clearance (world units) from cell centre to nearest impassable boundary
 	// per size class (honoring class-specific water wading depths).
@@ -192,18 +207,22 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 	cols, rows := ter.SurfCols, ter.SurfRows
 	n := cols * rows
 	ng := &NavGrid{
-		Ter:             ter,
-		Cols:            cols,
-		Rows:            rows,
-		BaseBlocked:     make([]bool, n),
-		FootBaseBlocked: make([]bool, n),
-		BridgeNarrow:    make([]bool, n),
-		CellSlope:       make([]float32, n),
-		CliffProx:       make([]float32, n),
-		FootCliffProx:   make([]float32, n),
-		WaterDepth:      make([]float32, n),
-		WreckCost:       make([]uint8, n),
-		IdleUnitCost:    make([]uint8, n),
+		Ter:              ter,
+		Cols:             cols,
+		Rows:             rows,
+		BaseBlocked:      make([]bool, n),
+		FootBaseBlocked:  make([]bool, n),
+		WheelBaseBlocked: make([]bool, n),
+		BridgeDeck:       make([]bool, n),
+		BridgeSurf:       make([]uint8, n),
+		BridgeNarrow:     make([]bool, n),
+		CellSlope:        make([]float32, n),
+		CliffProx:        make([]float32, n),
+		FootCliffProx:    make([]float32, n),
+		WheelCliffProx:   make([]float32, n),
+		WaterDepth:       make([]float32, n),
+		WreckCost:        make([]uint8, n),
+		IdleUnitCost:     make([]uint8, n),
 	}
 	for ci := 0; ci < numClasses; ci++ {
 		ng.ObstacleMask[ci] = make([]uint16, n)
@@ -221,17 +240,10 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 		}
 		ng.ClassRadii[ci] = r
 	}
-	// Representative wade depths per nav class (overridden by the tightest non-static unit in each
-	// nav class from units.json so no unit in a layer is ever routed into over-depth water).
-	ng.ClassWadeDepth = [numClasses]float64{
-		0.85, // NavXS (foot robots)
-		0.75, // NavS (tracked S)
-		1.05, // NavM (tracked M)
-		1.45, // NavL (tracked L)
-		2.15, // NavXL (tracked XL)
-		0.55, // NavSWheeled (scout_buggy)
-		0.65, // NavMWheeled (future wheeled M)
-		0.70, // NavLWheeled (missile_launcher)
+	// Default wade depths per nav class from locomotion physics profiles (overridden by the tightest
+	// non-static unit in each active nav class from units.json so no unit is routed into over-depth water).
+	for ci := 0; ci < numClasses; ci++ {
+		ng.ClassWadeDepth[ci] = gd.Physics.DefaultWadeDepthFor(NavLocomotion(ci))
 	}
 	for ci := 0; ci < NumSizeClasses; ci++ {
 		ng.ActiveClasses[ci] = true
@@ -254,24 +266,20 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 		ng.CompID[ci] = make([]int32, n)
 	}
 
-	// 1. Precompute static terrain blockers (cliffs with conservative safety margin, lava),
-	// per-cell max slope, and water depth per 2-unit cell.
-	hardMaxSlope := gd.Physics.MaxSlope * 1.05
-	navMaxSlope := gd.Physics.MaxSlope * 0.92
-	footHardMaxSlope := gd.Physics.EffectiveRobotMaxSlope() * 1.05
-	footNavMaxSlope := gd.Physics.EffectiveRobotMaxSlope() * 0.92
+	// 1. Precompute static terrain slope blockers per locomotion type (tracks, foot, wheels)
+	// and water depth per 2-unit cell. Damaging surfaces like lava remain passable (penalized in MoveCost).
+	hardMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionTracks) * 1.05
+	navMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionTracks) * 0.92
+	footHardMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionFoot) * 1.05
+	footNavMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionFoot) * 0.92
+	wheelHardMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionWheels) * 1.05
+	wheelNavMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionWheels) * 0.92
 	wl := ter.WaterLevel
 	for cy := 0; cy < rows; cy++ {
 		py0 := cy * NavCellSize
 		for cx := 0; cx < cols; cx++ {
 			px0 := cx * NavCellSize
 			idx := cy*cols + cx
-
-			surf := ter.SurfaceAt(float64(px0)+1.0, float64(py0)+1.0)
-			if surf.Name == "lava" {
-				ng.BaseBlocked[idx] = true
-				ng.FootBaseBlocked[idx] = true
-			}
 
 			maxSl := 0.0
 			maxInnerSubSl := 0.0
@@ -316,6 +324,9 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 			if maxSl > footNavMaxSlope || maxInnerSubSl > footHardMaxSlope {
 				ng.FootBaseBlocked[idx] = true
 			}
+			if maxSl > wheelNavMaxSlope || maxInnerSubSl > wheelHardMaxSlope {
+				ng.WheelBaseBlocked[idx] = true
+			}
 			ng.WaterDepth[idx] = float32(maxDep)
 		}
 	}
@@ -353,6 +364,9 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 					if edgeSl > footHardMaxSlope && !ng.FootBaseBlocked[idx] && !ng.FootBaseBlocked[nIdx] {
 						ng.FootBaseBlocked[idx] = true
 					}
+					if edgeSl > wheelHardMaxSlope && !ng.WheelBaseBlocked[idx] && !ng.WheelBaseBlocked[nIdx] {
+						ng.WheelBaseBlocked[idx] = true
+					}
 				}
 			}
 			if cy+1 < rows {
@@ -381,6 +395,9 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 					if edgeSl > footHardMaxSlope && !ng.FootBaseBlocked[idx] && !ng.FootBaseBlocked[nIdx] {
 						ng.FootBaseBlocked[idx] = true
 					}
+					if edgeSl > wheelHardMaxSlope && !ng.WheelBaseBlocked[idx] && !ng.WheelBaseBlocked[nIdx] {
+						ng.WheelBaseBlocked[idx] = true
+					}
 				}
 			}
 		}
@@ -389,10 +406,11 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 	if len(ter.Bridges) > 0 {
 		ng.applyBridgeCellsInWindow(0, 0, cols-1, rows-1)
 	}
-	// Precompute exact Euclidean distance from every cell to the nearest cliff/lava cell
+	// Precompute exact Euclidean distance from every cell to the nearest cliff cell per locomotion
 	// so MoveCost can apply a smooth cliff-brink repulsion skirt without per-tick cost.
 	computeBoundaryClearanceInto(ng.BaseBlocked, cols, rows, float64(NavCellSize), ng.CliffProx)
 	computeBoundaryClearanceInto(ng.FootBaseBlocked, cols, rows, float64(NavCellSize), ng.FootCliffProx)
+	computeBoundaryClearanceInto(ng.WheelBaseBlocked, cols, rows, float64(NavCellSize), ng.WheelCliffProx)
 
 	// 2. Stamp initial static obstacles
 	if staticObstacles != nil {
@@ -438,10 +456,32 @@ func NewNavGrid(ter *Terrain, staticObstacles []ObstacleFootprint) *NavGrid {
 }
 
 func (ng *NavGrid) baseBlockedForClass(ci int) []bool {
-	if ci == ClassIndex(data.SizeXS) {
+	switch NavLocomotion(ci) {
+	case data.LocomotionFoot:
 		return ng.FootBaseBlocked
+	case data.LocomotionWheels:
+		return ng.WheelBaseBlocked
+	default:
+		return ng.BaseBlocked
 	}
-	return ng.BaseBlocked
+}
+
+func (ng *NavGrid) cellEffectiveSurface(idx int) data.SurfaceDef {
+	sid := ng.Ter.Surfaces[idx]
+	if ng.BridgeDeck[idx] {
+		sid = ng.BridgeSurf[idx]
+	}
+	if int(sid) < len(ng.Ter.GameData.Surfaces.ByID) {
+		return ng.Ter.GameData.Surfaces.ByID[sid]
+	}
+	return ng.Ter.GameData.Surfaces.ByID[0]
+}
+
+func (ng *NavGrid) cellSurfaceBlocked(ci, idx int) bool {
+	if ng.Ter == nil || ng.Ter.GameData == nil {
+		return false
+	}
+	return !ng.cellEffectiveSurface(idx).PassableFor(NavLocomotion(ci))
 }
 
 // RebuildAll recomputes per-class Euclidean clearance and connected components across the full map.
@@ -454,7 +494,7 @@ func (ng *NavGrid) RebuildAll() {
 		bb := ng.baseBlockedForClass(ci)
 		blockNarrow := ci == NavL || ci == NavXL || ci == NavLWheeled
 		for i := 0; i < n; i++ {
-			impassable[i] = bb[i] || om[i] > 0 || ng.WaterDepth[i] > wadeMax || (blockNarrow && ng.BridgeNarrow[i])
+			impassable[i] = bb[i] || ng.cellSurfaceBlocked(ci, i) || om[i] > 0 || ng.WaterDepth[i] > wadeMax || (blockNarrow && ng.BridgeNarrow[i])
 		}
 		computeBoundaryClearanceInto(impassable, ng.Cols, ng.Rows, float64(NavCellSize), ng.Clearance[ci])
 		ng.rebuildComponents(ci)
@@ -515,7 +555,7 @@ func (ng *NavGrid) UpdateStaticObstacles(minX, minY, maxX, maxY float64, activeS
 			for lx := 0; lx < ww; lx++ {
 				gx := wc0 + lx
 				gi := gy*ng.Cols + gx
-				subImp[ly*ww+lx] = bb[gi] || om[gi] > 0 || ng.WaterDepth[gi] > wadeMax || (blockNarrow && ng.BridgeNarrow[gi])
+				subImp[ly*ww+lx] = bb[gi] || ng.cellSurfaceBlocked(ci, gi) || om[gi] > 0 || ng.WaterDepth[gi] > wadeMax || (blockNarrow && ng.BridgeNarrow[gi])
 			}
 		}
 		computeLocalClearanceInto(subImp, ww, wh, wc0, wr0, ng.Cols, ng.Rows, float64(NavCellSize), subClr)
@@ -556,14 +596,20 @@ func (ng *NavGrid) applyBridgeCellsInWindow(c0, r0, c1, r1 int) {
 			if onDeck {
 				ng.BaseBlocked[idx] = false
 				ng.FootBaseBlocked[idx] = false
+				ng.WheelBaseBlocked[idx] = false
+				ng.BridgeDeck[idx] = true
+				ng.BridgeSurf[idx] = ter.SurfaceIDAt(wx, wy)
 				ng.WaterDepth[idx] = 0
 				ng.CellSlope[idx] = 0.06
 				ng.BridgeNarrow[idx] = narrow
 			} else if inBarrier || inGap {
 				ng.BaseBlocked[idx] = true
 				ng.FootBaseBlocked[idx] = true
+				ng.WheelBaseBlocked[idx] = true
+				ng.BridgeDeck[idx] = false
 				ng.BridgeNarrow[idx] = false
 			} else {
+				ng.BridgeDeck[idx] = false
 				ng.BridgeNarrow[idx] = false
 			}
 		}
@@ -583,10 +629,12 @@ func (ng *NavGrid) RefreshBridgeRegion(minX, minY, maxX, maxY float64) {
 	r0 := clampInt(int(math.Floor(minY/float64(NavCellSize)))-2, 0, ng.Rows-1)
 	r1 := clampInt(int(math.Ceil(maxY/float64(NavCellSize)))+2, 0, ng.Rows-1)
 
-	hardMaxSlope := gd.Physics.MaxSlope * 1.05
-	navMaxSlope := gd.Physics.MaxSlope * 0.92
-	footHardMaxSlope := gd.Physics.EffectiveRobotMaxSlope() * 1.05
-	footNavMaxSlope := gd.Physics.EffectiveRobotMaxSlope() * 0.92
+	hardMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionTracks) * 1.05
+	navMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionTracks) * 0.92
+	footHardMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionFoot) * 1.05
+	footNavMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionFoot) * 0.92
+	wheelHardMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionWheels) * 1.05
+	wheelNavMaxSlope := gd.Physics.MaxSlopeFor(data.LocomotionWheels) * 0.92
 	wl := ter.WaterLevel
 
 	for cy := r0; cy <= r1; cy++ {
@@ -597,19 +645,10 @@ func (ng *NavGrid) RefreshBridgeRegion(minX, minY, maxX, maxY float64) {
 			idx := row + cx
 			ng.BaseBlocked[idx] = false
 			ng.FootBaseBlocked[idx] = false
+			ng.WheelBaseBlocked[idx] = false
+			ng.BridgeDeck[idx] = false
 			ng.BridgeNarrow[idx] = false
 
-			wxCenter := float64(px0) + float64(NavCellSize)*0.5
-			wyCenter := float64(py0) + float64(NavCellSize)*0.5
-			surfID := ter.Surfaces[clampInt(cy, 0, ter.SurfRows-1)*ter.SurfCols+clampInt(cx, 0, ter.SurfCols-1)]
-			if int(surfID) < len(gd.Surfaces.ByID) && gd.Surfaces.ByID[surfID].Name == "lava" {
-				ng.BaseBlocked[idx] = true
-				ng.FootBaseBlocked[idx] = true
-				ng.WaterDepth[idx] = 0
-				continue
-			}
-			_ = wxCenter
-			_ = wyCenter
 			maxSl := 0.0
 			maxDep := 0.0
 			for dy := 0; dy < NavCellSize; dy++ {
@@ -639,6 +678,9 @@ func (ng *NavGrid) RefreshBridgeRegion(minX, minY, maxX, maxY float64) {
 			}
 			if maxSl > footNavMaxSlope || maxSl > footHardMaxSlope {
 				ng.FootBaseBlocked[idx] = true
+			}
+			if maxSl > wheelNavMaxSlope || maxSl > wheelHardMaxSlope {
+				ng.WheelBaseBlocked[idx] = true
 			}
 		}
 	}
@@ -670,7 +712,7 @@ func (ng *NavGrid) RefreshBridgeRegion(minX, minY, maxX, maxY float64) {
 			for lx := 0; lx < ww; lx++ {
 				gx := wc0 + lx
 				gi := gy*ng.Cols + gx
-				subImp[ly*ww+lx] = bb[gi] || om[gi] > 0 || ng.WaterDepth[gi] > wadeMax || (blockNarrow && ng.BridgeNarrow[gi])
+				subImp[ly*ww+lx] = bb[gi] || ng.cellSurfaceBlocked(ci, gi) || om[gi] > 0 || ng.WaterDepth[gi] > wadeMax || (blockNarrow && ng.BridgeNarrow[gi])
 			}
 		}
 		computeLocalClearanceInto(subImp, ww, wh, wc0, wr0, ng.Cols, ng.Rows, float64(NavCellSize), subClr)
@@ -914,52 +956,76 @@ func (ng *NavGrid) MoveCost(ci, cx, cy int) float64 {
 	idx := cy*ng.Cols + cx
 	cost := 1.0
 
-	isXS := ci == ClassIndex(data.SizeXS)
-	// Surface speed preference (roads cheaper, rough/slow surfaces pricier; matches phys.surfaceSpeedMult)
-	sid := ng.Ter.Surfaces[idx]
-	if int(sid) < len(ng.Ter.GameData.Surfaces.ByID) {
-		s := ng.Ter.GameData.Surfaces.ByID[sid]
-		if s.Name != "water" && s.Name != "lava" {
-			var mult float64
-			if IsWheeledNavClass(ci) && s.Speed.Wheeled > 0 {
-				mult = s.Speed.Wheeled
+	loc := NavLocomotion(ci)
+	isXS := loc == data.LocomotionFoot
+	// Surface speed preference (1 / effectiveSpeed), combining underlying terrain speed with
+	// shallow-water wading lerp(1.0, 0.50, depth/wadeDepth) and heavy hazard avoidance for DPS surfaces.
+	s := ng.cellEffectiveSurface(idx)
+	mult := s.SpeedFor(loc)
+	wd := float64(ng.WaterDepth[idx])
+	if !ng.BridgeDeck[idx] && wd > 0.04 {
+		mult *= data.ShallowWaterSpeedScale(wd, ng.ClassWadeDepth[ci])
+	}
+	if mult > 0.05 {
+		cost = 1.0 / mult
+	} else {
+		cost = 25.0
+	}
+	onFastRoad := (ng.BridgeDeck[idx] || s.Speed.Tracks >= 0.84 || s.Name == "road" || s.Name == "gravel_road" || s.Name == "concrete") && wd <= 0.08
+	if onFastRoad {
+		// Stronger road preference for vehicles (tracks & wheels) so tanks and buggies stick to nearby
+		// asphalt/gravel roads around corners and bends, while foot robots stick to pure fastest-path physics
+		// and all off-road obstacle/boulder/slope detouring weights keep their exact baseline balance.
+		switch loc {
+		case data.LocomotionWheels:
+			if !ng.BridgeDeck[idx] && s.Name == "gravel_road" {
+				cost *= 0.72
 			} else {
-				switch NavBaseSizeIndex(ci) {
-				case NavXS:
-					if s.Speed.XS > 0 {
-						mult = s.Speed.XS
-					} else {
-						mult = s.Speed.S
-					}
-				case NavS:
-					mult = s.Speed.S
-				case NavM:
-					mult = s.Speed.M
-				case NavL:
-					mult = s.Speed.L
-				default:
-					mult = s.Speed.XL
-				}
+				cost *= 0.65
 			}
-			if mult > 0.1 {
-				cost = 1.0 / mult
+		case data.LocomotionTracks:
+			if !ng.BridgeDeck[idx] && s.Name == "gravel_road" {
+				cost *= 0.74
+			} else {
+				cost *= 0.68
 			}
 		}
+		// Carriageway lane-centering margin so vehicles follow the interior of asphalt roads instead of scraping grass curbs.
+		if !ng.IsInteriorFastRoadCell(cx, cy) {
+			cost += 0.12
+		} else if (cx > 0 && cy > 0 && !ng.IsFastRoadCell(cx-1, cy-1)) ||
+			(cx+1 < ng.Cols && cy > 0 && !ng.IsFastRoadCell(cx+1, cy-1)) ||
+			(cx > 0 && cy+1 < ng.Rows && !ng.IsFastRoadCell(cx-1, cy+1)) ||
+			(cx+1 < ng.Cols && cy+1 < ng.Rows && !ng.IsFastRoadCell(cx+1, cy+1)) {
+			cost += 0.03
+		}
+	}
+	if !ng.BridgeDeck[idx] && wd > 0.08 {
+		// Mild dry-land preference so units don't splash along shorelines right beside dry roads/ground,
+		// while fast gravel/rock fords remain cheaper than long detours.
+		cost += 0.25
+	}
+	if !ng.BridgeDeck[idx] && s.DPS > 0 {
+		// Heavy hazard avoidance so units detour around damaging lava unless forced or ordered onto it.
+		cost += s.DPS * 0.12
 	}
 
-	// Smooth quadratic slope penalty (robots handle steep slopes with far less penalty than vehicles)
+	// Smooth quadratic slope penalty relative to locomotion's maxSlope
+	locMaxSlope := ng.Ter.GameData.Physics.MaxSlopeFor(loc)
 	if sl := float64(ng.CellSlope[idx]); sl > 0.12 {
-		if isXS {
-			ratio := vec.Clamp(sl/math.Max(0.1, ng.Ter.GameData.Physics.EffectiveRobotMaxSlope()), 0, 1)
+		ratio := vec.Clamp(sl/math.Max(0.1, locMaxSlope), 0, 1)
+		switch loc {
+		case data.LocomotionFoot:
 			cost += 0.9 * ratio * ratio
-		} else {
-			ratio := vec.Clamp(sl/math.Max(0.1, ng.Ter.GameData.Physics.MaxSlope), 0, 1)
-			cost += 3.2 * ratio * ratio
+		case data.LocomotionWheels:
+			cost += 3.8 * ratio * ratio
+		default:
+			cost += 3.0 * ratio * ratio
 		}
 	}
 
 	// Smooth low-clearance repulsion skirt within 3.2u of any class-specific impassable boundary
-	// (cliffs, rocks, AND deep water) so units stay centered on bridges, shallow fords, and ramps.
+	// (cliffs, rocks, 0-speed swamp/deep_water) so units stay centered on bridges, fords, and ramps.
 	clrMargin := 3.2
 	if isXS {
 		clrMargin = 2.0
@@ -970,22 +1036,19 @@ func (ng *NavGrid) MoveCost(ci, cx, cy int) float64 {
 		cost += 2.4 * f * f
 	}
 
-	// Cliff-brink repulsion skirt within 4.5u of cliffs so tanks stay centered in ramps & canyons
+	// Cliff-brink repulsion skirt within 4.5u of locomotion-specific cliffs
 	cliffMargin := 4.5
 	cliffProx := float64(ng.CliffProx[idx])
-	if isXS {
+	switch loc {
+	case data.LocomotionFoot:
 		cliffMargin = 2.8
 		cliffProx = float64(ng.FootCliffProx[idx])
+	case data.LocomotionWheels:
+		cliffProx = float64(ng.WheelCliffProx[idx])
 	}
 	if cliffProx < cliffMargin {
 		f := (cliffMargin - cliffProx) / cliffMargin
 		cost += 2.6 * f * f
-	}
-
-	// Shallow wading penalty so units prefer dry land/roads when comparable, while still taking real ford shortcuts
-	if wd := float64(ng.WaterDepth[idx]); wd > 0.08 {
-		wadeFrac := vec.Clamp(wd/math.Max(0.2, ng.ClassWadeDepth[ci]), 0, 1)
-		cost += 0.35 + 1.10*wadeFrac
 	}
 
 	baseCI := NavBaseSizeIndex(ci)
@@ -1011,6 +1074,134 @@ func (ng *NavGrid) MoveCost(ci, cx, cy int) float64 {
 		}
 	}
 	return cost
+}
+
+// IsFastRoadCell reports whether cell (cx, cy) is a dry paved/gravel road, concrete apron, or
+// intact elevated bridge deck (used to align HPA* cluster portals & formation lanes onto roads).
+func (ng *NavGrid) IsFastRoadCell(cx, cy int) bool {
+	if cx < 0 || cx >= ng.Cols || cy < 0 || cy >= ng.Rows || ng.Ter == nil || ng.Ter.GameData == nil {
+		return false
+	}
+	idx := cy*ng.Cols + cx
+	if ng.BridgeDeck[idx] {
+		return true
+	}
+	if ng.WaterDepth[idx] > 0.08 {
+		return false
+	}
+	s := ng.cellEffectiveSurface(idx)
+	return s.Speed.Tracks >= 0.84 || s.Name == "road" || s.Name == "gravel_road" || s.Name == "concrete"
+}
+
+// IsInteriorFastRoadCell reports whether cell (cx, cy) and all 4 orthogonal neighbors are fast road cells
+// (i.e. inside the road carriageway rather than on the outermost grass-blended curb pixel).
+func (ng *NavGrid) IsInteriorFastRoadCell(cx, cy int) bool {
+	if !ng.IsFastRoadCell(cx, cy) {
+		return false
+	}
+	if (cx > 0 && !ng.IsFastRoadCell(cx-1, cy)) ||
+		(cx+1 < ng.Cols && !ng.IsFastRoadCell(cx+1, cy)) ||
+		(cy > 0 && !ng.IsFastRoadCell(cx, cy-1)) ||
+		(cy+1 < ng.Rows && !ng.IsFastRoadCell(cx, cy+1)) {
+		return false
+	}
+	return true
+}
+
+// IsAllFastRoadSegment reports whether every sampled point along a -> b already lies on a fast road.
+func (ng *NavGrid) IsAllFastRoadSegment(a, b vec.Vec2) bool {
+	dist := a.Dist(b)
+	steps := int(math.Ceil(dist / 1.0))
+	if steps < 1 {
+		steps = 1
+	}
+	for i := 0; i <= steps; i++ {
+		p := a.Lerp(b, float64(i)/float64(steps))
+		cx, cy := ng.WorldToCell(p)
+		if !ng.IsFastRoadCell(cx, cy) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsAllInteriorFastRoadSegment reports whether every sampled point along a -> b stays inside the
+// interior carriageway of a road (at least one cell clear of off-road grass shoulders).
+func (ng *NavGrid) IsAllInteriorFastRoadSegment(a, b vec.Vec2) bool {
+	dist := a.Dist(b)
+	steps := int(math.Ceil(dist / 1.0))
+	if steps < 1 {
+		steps = 1
+	}
+	for i := 0; i <= steps; i++ {
+		p := a.Lerp(b, float64(i)/float64(steps))
+		cx, cy := ng.WorldToCell(p)
+		if !ng.IsInteriorFastRoadCell(cx, cy) {
+			return false
+		}
+	}
+	return true
+}
+
+// SegmentOffRoadDistance estimates the world-unit distance along straight segment a -> b spent
+// outside fast road cells, preventing string-pulling from replacing a short merge + road cruise
+// with a long diagonal off-road shortcut across grass corners.
+func (ng *NavGrid) SegmentOffRoadDistance(a, b vec.Vec2) float64 {
+	dist := a.Dist(b)
+	if dist < 1e-6 {
+		return 0
+	}
+	steps := int(math.Ceil(dist / 1.0))
+	if steps < 1 {
+		steps = 1
+	}
+	off := 0
+	for i := 0; i < steps; i++ {
+		t := (float64(i) + 0.5) / float64(steps)
+		p := a.Lerp(b, t)
+		cx, cy := ng.WorldToCell(p)
+		if !ng.IsFastRoadCell(cx, cy) {
+			off++
+		}
+	}
+	return dist * (float64(off) / float64(steps))
+}
+
+// SegmentTravelCost integrates MoveCost along straight world segment a -> b in 2-unit cell-step
+// units, allowing path smoothing and live waypoint trimming to straighten grid staircases along
+// uniform terrain without yanking road paths off onto slower grass, mud, or marsh.
+func (ng *NavGrid) SegmentTravelCost(ci int, a, b vec.Vec2) float64 {
+	dist := a.Dist(b)
+	if dist < 1e-6 {
+		return 0
+	}
+	steps := int(math.Ceil(dist / 1.0))
+	if steps < 1 {
+		steps = 1
+	}
+	acx, acy := ng.WorldToCell(a)
+	startHasIdle := acx >= 0 && acx < ng.Cols && acy >= 0 && acy < ng.Rows && ng.IdleUnitCost[acy*ng.Cols+acx] > 0
+	ownHalo := math.Max(3.5, ng.ClassRadii[ci]+2.6)
+	baseCI := NavBaseSizeIndex(ci)
+	sum := 0.0
+	for i := 0; i < steps; i++ {
+		t := (float64(i) + 0.5) / float64(steps)
+		p := a.Lerp(b, t)
+		cx, cy := ng.WorldToCell(p)
+		mc := ng.MoveCost(ci, cx, cy)
+		if startHasIdle && p.Dist(a) <= ownHalo && cx >= 0 && cx < ng.Cols && cy >= 0 && cy < ng.Rows {
+			if ic := ng.IdleUnitCost[cy*ng.Cols+cx]; ic > 0 {
+				if baseCI <= NavM {
+					mc -= float64(ic) * 0.14
+				} else {
+					mc -= float64(ic) * 0.10
+				}
+			}
+		}
+		sum += mc
+	}
+	avgCost := sum / float64(steps)
+	return (dist / float64(NavCellSize)) * avgCost
 }
 
 // ComponentAt returns the connected component ID at (cx, cy) for class ci (0 if impassable).
@@ -1115,7 +1306,7 @@ func (ng *NavGrid) CanSqueezeBetween(ci int, a, b vec.Vec2) bool {
 		p := a.Lerp(b, t)
 		cx, cy := ng.WorldToCell(p)
 		idx := cy*ng.Cols + cx
-		if bb[idx] || ng.ObstacleMask[ci][idx] > 0 || ng.WaterDepth[idx] > wadeMax {
+		if bb[idx] || ng.cellSurfaceBlocked(ci, idx) || ng.ObstacleMask[ci][idx] > 0 || ng.WaterDepth[idx] > wadeMax {
 			return false
 		}
 		if ng.Clearance[ci][idx] < minPhysClr {
@@ -1158,13 +1349,18 @@ func (ng *NavGrid) HasLineOfSight(ci int, a, b vec.Vec2) bool {
 		wantClr = math.Max(ng.ClassRadii[ci]-0.05, endMinClr-0.15)
 	}
 	endMaxSlope := math.Max(float64(ng.CellSlope[startIdx]), float64(ng.CellSlope[endIdx]))
+	loc := NavLocomotion(ci)
+	locMaxSlope := ng.Ter.GameData.Physics.MaxSlopeFor(loc)
 	steepCutoff := ng.Ter.GameData.Physics.GentleMaxSlope + 0.18
-	hardSlopeCutoff := ng.Ter.GameData.Physics.MaxSlope * 0.80
-	if ci == ClassIndex(data.SizeXS) {
-		robotMax := ng.Ter.GameData.Physics.EffectiveRobotMaxSlope()
-		steepCutoff = robotMax * 0.72
-		hardSlopeCutoff = robotMax * 0.88
+	hardSlopeCutoff := locMaxSlope * 0.80
+	if loc == data.LocomotionFoot {
+		steepCutoff = locMaxSlope * 0.72
+		hardSlopeCutoff = locMaxSlope * 0.88
+	} else if loc == data.LocomotionWheels {
+		steepCutoff = math.Min(steepCutoff, locMaxSlope*0.72)
 	}
+	endOnHazard := (!ng.BridgeDeck[startIdx] && ng.cellEffectiveSurface(startIdx).DPS > 0) ||
+		(!ng.BridgeDeck[endIdx] && ng.cellEffectiveSurface(endIdx).DPS > 0)
 
 	for i := 1; i <= steps; i++ {
 		t := float64(i) / float64(steps)
@@ -1188,10 +1384,16 @@ func (ng *NavGrid) HasLineOfSight(ci int, a, b vec.Vec2) bool {
 			if endMaxSlope < hardSlopeCutoff && float64(ng.CellSlope[idx]) > hardSlopeCutoff {
 				return false
 			}
-			// Don't string-pull straight through parked idle units when bypassing them
-			if ng.IdleUnitCost[idx] >= 80 && p.Dist(a) > 3.5 && p.Dist(b) > 3.5 {
+			// Don't string-pull straight through other parked idle units when bypassing them
+			// (ignoring the departing unit's own idle halo around endpoint a or b).
+			ownHalo := math.Max(3.5, ng.ClassRadii[ci]+2.6)
+			if ng.IdleUnitCost[idx] >= 80 && p.Dist(a) > ownHalo && p.Dist(b) > ownHalo {
 				return false
 			}
+		}
+		// Never string-pull safe paths across damaging surfaces (lava) when endpoints are safe
+		if !endOnHazard && !ng.BridgeDeck[idx] && ng.cellEffectiveSurface(idx).DPS > 0 {
+			return false
 		}
 		// Never string-pull non-crushing classes (XS/S/M and all wheeled units) across a blocking wreck/boulder
 		if !CanCrushWrecks(ci) && ng.WreckCost[idx] >= 60 {

@@ -101,7 +101,7 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 				} else if u.InCover {
 					info.Line1 += "  •  COVER"
 				}
-			} else if uDef.Wheeled {
+			} else if uDef.IsWheeled() {
 				info.Line1 += "  •  Wheeled"
 			}
 		} else {
@@ -741,7 +741,7 @@ func formatCornerTerrainReadoutLine(
 	} else if zVal < waterLevel {
 		inWater = true
 		waterDepth = waterLevel - zVal
-	} else if surf.Name == "water" {
+	} else if surf.IsDeepWater() {
 		// Edge 2u water cell whose 1u interpolated height sits right at WaterLevel.
 		inWater = true
 		waterDepth = 0.0
@@ -772,9 +772,9 @@ func formatCornerTerrainReadoutLine(
 
 	spdLbl := "Impassable"
 	if onIntactBridge {
-		mod := surf.Speed.M
+		mod := surf.SpeedFor(data.LocomotionTracks)
 		if mod <= 0 {
-			mod = 1.30
+			mod = data.MaxSurfaceSpeedCap
 		}
 		spdLbl = fmt.Sprintf("%d%% spd", int(math.Round(mod*100)))
 	} else if inWater {
@@ -785,12 +785,17 @@ func formatCornerTerrainReadoutLine(
 				spdLbl = "Heavy Wade"
 			}
 		}
-	} else if surf.Passable && effSlope != terrain.SlopeCliff {
-		mod := surf.Speed.M
+	} else if surf.AnyPassable() && effSlope != terrain.SlopeCliff {
+		mod := surf.SpeedFor(data.LocomotionTracks)
 		if mod <= 0 {
-			mod = 1.0
+			mod = surf.SpeedFor(data.LocomotionFoot)
 		}
 		spdLbl = fmt.Sprintf("%d%% spd", int(math.Round(mod*100)))
+		if surf.DPS > 0 {
+			spdLbl += fmt.Sprintf(" (%.0f DPS)", surf.DPS)
+		} else if !surf.PassableFor(data.LocomotionWheels) {
+			spdLbl += " (no wheels)"
+		}
 	}
 
 	relZ := zVal - waterLevel
