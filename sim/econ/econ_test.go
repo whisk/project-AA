@@ -78,10 +78,16 @@ func TestProductionRosterEscalationAndGrants(t *testing.T) {
 	if ok, _, _ := CanProduceUnit(gd.Units, "medium_tank", 60, 0, rules); !ok {
 		t.Fatalf("expected medium_tank unlocked at 60s")
 	}
-	// MaxPerPlayer check (super_heavy_tank maxPerPlayer=2)
-	shRules := RosterRules{DefaultOrder: []string{"super_heavy_tank"}, EnableEscalation: false}
-	if ok, _, _ := CanProduceUnit(gd.Units, "super_heavy_tank", 0, 2, shRules); ok {
-		t.Fatalf("expected super_heavy_tank rejected at cap=2")
+	// MaxPerPlayer check (synthetic cap on heavy_tank)
+	cappedDef := gd.Units.Units["heavy_tank"]
+	cappedDef.MaxPerPlayer = 2
+	cappedDefs := data.UnitsConfig{
+		SizeClasses: gd.Units.SizeClasses,
+		Units:       map[string]data.UnitDef{"heavy_tank": cappedDef},
+	}
+	capRules := RosterRules{DefaultOrder: []string{"heavy_tank"}, EnableEscalation: false}
+	if ok, _, _ := CanProduceUnit(cappedDefs, "heavy_tank", 0, 2, capRules); ok {
+		t.Fatalf("expected capped unit rejected at cap=2")
 	}
 
 	// Multi-factory least-busy tie-break

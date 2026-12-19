@@ -68,17 +68,6 @@
       "blastRadius": 2.6,
       "blastImpulse": 105
     },
-    "super_heavy_twin": {
-      "kind": "ballistic",
-      "range": 108,
-      "damage": 150,
-      "salvo": 2,
-      "reloadSec": 3.0,
-      "shellSpeed": 130,
-      "spreadRad": 0.052,
-      "blastRadius": 4.5,
-      "blastImpulse": 280
-    },
     "turret_gun": {
       "kind": "ballistic",
       "range": 88,
@@ -88,16 +77,6 @@
       "spreadRad": 0.042,
       "blastRadius": 1.8,
       "blastImpulse": 45
-    },
-    "static_heavy_cannon": {
-      "kind": "ballistic",
-      "range": 118,
-      "damage": 120,
-      "reloadSec": 3.5,
-      "shellSpeed": 145,
-      "spreadRad": 0.040,
-      "blastRadius": 3.5,
-      "blastImpulse": 200
     }
   }
 }

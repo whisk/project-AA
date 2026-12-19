@@ -12,7 +12,7 @@ What the game is:
 - Z-like gameplay overall: territory control, factories in sectors, fast and aggressive.
 - Larger maps (128x128 to 2048x2048 world units, ~1 m per unit; small 128–256 maps are kept for tests and sandbox scenes, while playable matches target 1024–2048) and much richer terrain than Z: a detailed heightmap with plateaus, hills and cliffs, roads, rough ground, snow, sand, lava, destructible bridges, trees, rocks, boulders, ruins, walls and tank traps.
 - Maps from a coarse sketch: hand-drawn, procedurally generated, or converted from existing RTS maps, refined into detailed terrain.
-- Diverse units that vary greatly in size, from a buggy up to a super-heavy tank.
+- Diverse units that vary greatly in size, from a buggy up to a heavy tank.
 - Defensive structures.
 - Land units only in the demo. Air units and tactical rockets come later.
 - A very, very basic economy, plus building (defences only) and repairs.
@@ -194,9 +194,7 @@ Write up the results in `DESIGN-NOTES.md`, recommend one, and wait for the user'
 | Medium tank | M | 150 | 12 | 320 | 38 | 2.0 | 6 | 76 | 90 | 35 / 1.5 s | 0:00 | main unit |
 | Artillery | M | 240 | 16 | 160 | 42 | 2.2 | 4 | 165 (min 35) | 55 | 70 / 4 s | 5:00 | blast radius 4, high arc, fires only when stopped, needs others to spot |
 | Heavy tank | L | 320 | 22 | 900 | 95 | 3.0 | 4 | 92 | 102 | 2 x 48 (0.45 s stagger) / 3 s | 3:00 | staggered twin cannons, big impulse, shoves M and S units |
-| Super-heavy tank | XL | 1200 | 60 | 4000 | 380 | 5.5 | 2.5 | 108 | 118 | 2 x 150 (parallel) / 3 s | 8:00 | huge blasts, overruns small units, max 2 per player, too wide for narrow routes |
 | Gun turret | M | 200 | 15 | 700 | static | 2.0 | - | 88 | 100 | 30 / 1.2 s | 0:00 | defence, only in sectors you own |
-| Heavy cannon | L | 500 | 30 | 2000 | static | 3.0 | - | 118 | 128 | 120 / 3.5 s | 4:00 | defence, only in sectors you own |
 | HQ | - | - | - | 3000 | static | 6.0 | - | - | 90 | - | - | also works as a factory |
  
 **Escalation.** There's no research. Instead, each unit type unlocks at a fixed match time (the Unlock column, in `units.json`). Rounds start fast and light and get heavier as they go. Locked units show in the factory panel with a countdown.
@@ -250,7 +248,7 @@ It also **avoids overkill:** the sim tracks damage already in flight toward each
 - Every tick: `available = stored + income`, `demand = sum of draws`, `ratio = min(1, available / demand)`. Each consumer progresses by its draw x ratio. Grant in ID order and clamp the last grant, so the sum never exceeds `available`. Then subtract what was spent and cap storage.
 - Top bar shows: stored / cap, +income, -demand, efficiency % (red below 100).
 **Engineers.**
-- **Build defences:** a gun turret or a heavy cannon, only in sectors you own (outside the flag no-build radius), max 3 friendly defences per sector. A defence under construction starts at 10% of max HP, gains HP proportionally as flow is invested, and only fires once complete.
+- **Build defences:** defensive turrets, only in sectors you own (outside the flag no-build radius), max 3 friendly defences per sector. A defence under construction starts at 10% of max HP, gains HP proportionally as flow is invested, and only fires once complete.
 - **Repair:** right-click a damaged friendly unit or building. 25 HP/s, and a full repair from 0 HP costs 40% of the target's price, drawn as flow.
 - **Rebuild bridges:** right-click a destroyed bridge segment.
 - There's no other repair: no auto-repair, and factories don't repair.
@@ -441,7 +439,7 @@ The goal is an AI that beats a decent human through decisions, not cheating. It 
 - **Chokepoints and high-ground spots,** precomputed from the terrain at load.
 ### Layers
 1. **Strategy (every 5 s).** Picks a posture: expand, defend, attack, harass or regroup. It also sets:
-   - **Production mix**, from a counter table against the enemy's composition. For example: heavies and super-heavies are countered by artillery, heavy cannons and flanking mediums; light swarms by mediums and heavies; artillery by buggy and light-tank raiders; defence lines by artillery and super-heavies. It also decides when to commit to a super-heavy.
+   - **Production mix**, from a counter table against the enemy's composition. For example: heavies are countered by artillery and flanking mediums; light swarms by mediums and heavies; artillery by buggy and light-tank raiders; defence lines by artillery and heavies.
    - **Sector priorities.**
    - **Timing attacks**, launched when its army-value advantage passes a threshold.
    - **Flow management:** keeps efficiency near 100% and only adds factories or turrets when income allows.
@@ -505,7 +503,7 @@ The smallest version that still feels like this game: territory, flow economy an
 - **Surfaces:** roads, gravel roads, scree, forest floor, marsh, swamp, mud (legacy sketches), sand, snow (low friction), rubble, lava, biomes.
 - **Obstacles:** 6-species trees (blocking, cover, crushing, falling, vision), bushes (temperate & arid), 3D waterside reeds, ruins and buildings, walls and fences, tank traps *(destructible rocks, rolling boulders, and glacis boulder sweeping already shipped)*.
 - **Destructible bridges:** 3D segmented concrete highway viaducts & steel-truss country bridges with continuous water underneath, strict no-underpass sealing, force-fire destruction, collapse physics, and dynamic `NavGrid`/HPA\* updates *(core shipped as WIP; bridge placement/approach/visual polish next; engineer rebuilding comes in Phase 3)*.
-- **New units and defences:** super-heavy tank (XL, overrun), heavy cannon *(Scout buggy with anti-soft MG bullets, compact Battle/Assault tank rebalance, Artillery, and Gun turret already shipped)*.
+- **New units and defences:** *(Scout buggy with anti-soft MG bullets, compact Battle/Assault tank rebalance, Artillery, and Gun turret already shipped)*.
 - **Combat rules:** escalation unlocks *(50/50 hull+turret directional armor with configurable arcs, per-map abandoned vehicles, and escalation gating hooks already shipped)*.
 - **Smart units:** group speed matching, chokepoint queueing, size-aware split routing *(target scoring with overkill avoidance, Fire/Move stances & leashes, Patrol, defensive front-facing & 360° combat maneuvering, and lateral/high-ground LOF repositioning already shipped; friendly-fire hold intentionally omitted)*.
 - **Domination win** *(rule logic already shipped in `sim/rules.go`; HUD domination countdown banner remains)*.

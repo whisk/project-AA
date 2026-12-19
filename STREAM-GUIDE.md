@@ -22,7 +22,7 @@ Before editing code, identify which workstream your task belongs to, stay within
 - **Off-Limits:** `sim/*`, `data/*`, `client/app.go`, `client/render/terrain.go`
 - **How It Works:**
   - Create or edit a self-contained Go file in `client/render/models/<key>.go` that calls `models.Register(models.Spec{...})` from `init()`.
-  - Models include vehicles, turrets (`gun_turret`, `heavy_cannon`), structures (`hq` with `Radar` + `BayDoor`, `factory` with `BayDoor` + `BayExitOffset`), `sector_flag`, obstacles (`rock`, `building`, future `tree`, `bridge`, `wall`, `fence`, `tank_trap`), and `scrap_debris`.
+  - Models include vehicles, turrets (`gun_turret`, `howitzer_turret`), structures (`hq` with `Radar` + `BayDoor`, `factory` with `BayDoor` + `BayExitOffset`), `sector_flag`, obstacles (`rock`, `building`, future `tree`, `bridge`, `wall`, `fence`, `tank_trap`), and `scrap_debris`.
   - Include an `Icon: models.Icon2DSpec{...}` so the 2D HUD automatically renders the matching unit card icon with zero `client/ui` edits.
   - Collision radius/height remain authoritative in `data/files/units.json` & `obstacles.json` so model changes are 100% visual and never alter `sim.StateHash()`.
 - **Verification Gate:**

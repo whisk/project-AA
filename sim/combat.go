@@ -52,8 +52,6 @@ func (w *World) unitMuzzleDims(u *Unit) (tipDist, muzzleH float64) {
 		return 1.55, 1.38
 	case "heavy_tank":
 		return 5.46, 2.12
-	case "super_heavy_tank":
-		return 7.60, 2.85
 	case "artillery":
 		return 2.60, 3.68 // rear-mounted 36 deg elevated howitzer muzzle brake tip
 	case "long_range_artillery":
@@ -106,9 +104,7 @@ func (w *World) entityHitHeight(u *Unit) float64 {
 		return 1.95
 	case "rocket_robot":
 		return 2.15
-	case "super_heavy_tank":
-		return 3.4
-	case "heavy_tank", "heavy_cannon", "long_range_artillery", "missile_launcher", "howitzer_turret":
+	case "heavy_tank", "long_range_artillery", "missile_launcher", "howitzer_turret":
 		return 2.4
 	case "medium_tank", "artillery", "gun_turret":
 		return 1.85
@@ -889,9 +885,7 @@ func (w *World) stepCombat(dt float64) {
 				salvo = 1
 			}
 			barrelSpacing := 0.54 // matches ±0.27u twin-barrel spacing in client/render/models/heavy_tank.go
-			if u.TypeKey == "super_heavy_tank" {
-				barrelSpacing = 1.20
-			} else if u.TypeKey == "missile_launcher" {
+			if u.TypeKey == "missile_launcher" {
 				barrelSpacing = 0.56 // 4-tube rocket pod lateral spacing
 			}
 			perp := vec.FromAngle(u.TurretAngle).Perp()

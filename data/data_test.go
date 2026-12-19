@@ -35,7 +35,7 @@ func TestLoadEmbedded(t *testing.T) {
 	if sketches := ListEmbeddedSketches(); len(sketches) < 3 {
 		t.Fatalf("expected auto-discovered built-in sketches, got %v", sketches)
 	}
-	if frozen, err := LoadFrozenFixture(); err != nil || len(frozen.Units.Units) < 10 {
+	if frozen, err := LoadFrozenFixture(); err != nil || len(frozen.Units.Units) < 8 {
 		t.Fatalf("LoadFrozenFixture failed: %v", err)
 	}
 }

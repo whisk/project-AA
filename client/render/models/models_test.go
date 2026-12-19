@@ -23,8 +23,8 @@ func TestAllDataUnitsAndCorePropsHaveRegisteredModels(t *testing.T) {
 			t.Errorf("core prop %q missing from client/render/models registry", prop)
 		}
 	}
-	if all := models.All(); len(all) < 27 {
-		t.Fatalf("expected >=27 registered models, got %d", len(all))
+	if all := models.All(); len(all) < 25 {
+		t.Fatalf("expected >=25 registered models, got %d", len(all))
 	}
 }
 

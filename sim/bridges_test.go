@@ -135,8 +135,8 @@ func TestBridge3DXLCrossingAndCollapsePhysics(t *testing.T) {
 		t.Fatalf("expected lateral no-underpass flank barrier at (128, 139.2)")
 	}
 
-	// 3. Drive an XL super_heavy_tank from West bank (70, 128) cleanly across the 3D bridge to East bank (186, 128)!
-	xlID := w.SpawnUnit("super_heavy_tank", 0, vec.V2(70, 128), 0, false)
+	// 3. Drive a heavy_tank from West bank (70, 128) cleanly across the 3D bridge to East bank (186, 128)!
+	xlID := w.SpawnUnit("heavy_tank", 0, vec.V2(70, 128), 0, false)
 	w.Enqueue(sim.Command{
 		Kind:    sim.CmdMove,
 		Player:  0,
@@ -149,7 +149,7 @@ func TestBridge3DXLCrossingAndCollapsePhysics(t *testing.T) {
 		for _, u := range w.Units() {
 			if u.ID == xlID {
 				if u.Sinking || u.Wreck {
-					t.Fatalf("XL tank sank/wrecked while crossing intact bridge at pos=(%.1f,%.1f) z=%.2f", u.Pos.X, u.Pos.Y, u.Z)
+					t.Fatalf("heavy tank sank/wrecked while crossing intact bridge at pos=(%.1f,%.1f) z=%.2f", u.Pos.X, u.Pos.Y, u.Z)
 				}
 				if u.Pos.X >= 174 {
 					reachedEast = true
@@ -163,7 +163,7 @@ func TestBridge3DXLCrossingAndCollapsePhysics(t *testing.T) {
 	if !reachedEast {
 		for _, u := range w.Units() {
 			if u.ID == xlID {
-				t.Fatalf("XL tank failed to cross intact bridge to East bank (ended at x=%.1f, y=%.1f, z=%.2f)", u.Pos.X, u.Pos.Y, u.Z)
+				t.Fatalf("heavy tank failed to cross intact bridge to East bank (ended at x=%.1f, y=%.1f, z=%.2f)", u.Pos.X, u.Pos.Y, u.Z)
 			}
 		}
 	}

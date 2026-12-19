@@ -127,27 +127,6 @@
       "wadeDepth": 1.45,
       "suspension": { "stiffness": 1.65, "damping": 0.36, "travel": 0.72 }
     },
-    "super_heavy_tank": {
-      "name": "Super-heavy tank",
-      "class": "XL",
-      "movement": "ground",
-      "locomotion": "tracks",
-      "cost": 1200,
-      "buildSec": 60,
-      "hp": 4000,
-      "mass": 380,
-      "radius": 5.5,
-      "speed": 2.5,
-      "accel": 1.5,
-      "brake": 7.0,
-      "turnRate": 1.2,
-      "sight": 118,
-      "weapon": "super_heavy_twin",
-      "unlockSec": 480,
-      "maxPerPlayer": 2,
-      "wadeDepth": 2.15,
-      "suspension": { "stiffness": 2.30, "damping": 0.44, "travel": 0.45 }
-    },
     "gun_turret": {
       "name": "Gun turret",
       "class": "M",
@@ -162,21 +141,6 @@
       "sight": 100,
       "weapon": "turret_gun",
       "unlockSec": 0
-    },
-    "heavy_cannon": {
-      "name": "Heavy cannon",
-      "class": "L",
-      "movement": "ground",
-      "locomotion": "static",
-      "static": true,
-      "isDefence": true,
-      "cost": 500,
-      "buildSec": 30,
-      "hp": 2000,
-      "radius": 3.0,
-      "sight": 128,
-      "weapon": "static_heavy_cannon",
-      "unlockSec": 240
     },
     "hq": {
       "name": "HQ",
