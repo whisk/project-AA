@@ -2,10 +2,13 @@ package data
 
 import "fmt"
 
-// LocomotionPhysicsDef holds terrain slope and default wading limits for one locomotion type.
+// LocomotionPhysicsDef holds terrain slope, default wading limits, and baseline
+// off-road mobility characteristics for one locomotion type.
 type LocomotionPhysicsDef struct {
-	MaxSlope  float64 `json:"maxSlope"`
-	WadeDepth float64 `json:"wadeDepth"`
+	MaxSlope      float64 `json:"maxSlope"`
+	WadeDepth     float64 `json:"wadeDepth"`
+	GroundContact float64 `json:"groundContact,omitempty"` // [0, 1] baseline ground-contact / flotation rating
+	BumpHandling  float64 `json:"bumpHandling,omitempty"`  // [0, 1] baseline ability to absorb bumpy terrain
 }
 
 // LocomotionPhysicsMap holds per-locomotion slope and default wade depth profiles.
@@ -88,6 +91,52 @@ func (p PhysicsConfig) DefaultWadeDepthFor(loc LocomotionType) float64 {
 	}
 }
 
+// DefaultGroundContactFor returns the baseline ground-contact rating [0, 1] for locomotion type loc.
+func (p PhysicsConfig) DefaultGroundContactFor(loc LocomotionType) float64 {
+	switch loc {
+	case LocomotionFoot:
+		if p.Locomotion.Foot.GroundContact > 0 {
+			return p.Locomotion.Foot.GroundContact
+		}
+		return 0.92
+	case LocomotionWheels:
+		if p.Locomotion.Wheels.GroundContact > 0 {
+			return p.Locomotion.Wheels.GroundContact
+		}
+		return 0.08
+	case LocomotionTracks:
+		if p.Locomotion.Tracks.GroundContact > 0 {
+			return p.Locomotion.Tracks.GroundContact
+		}
+		return 0.56
+	default:
+		return 0.56
+	}
+}
+
+// DefaultBumpHandlingFor returns the baseline bump-handling rating [0, 1] for locomotion type loc.
+func (p PhysicsConfig) DefaultBumpHandlingFor(loc LocomotionType) float64 {
+	switch loc {
+	case LocomotionFoot:
+		if p.Locomotion.Foot.BumpHandling > 0 {
+			return p.Locomotion.Foot.BumpHandling
+		}
+		return 0.85
+	case LocomotionWheels:
+		if p.Locomotion.Wheels.BumpHandling > 0 {
+			return p.Locomotion.Wheels.BumpHandling
+		}
+		return 0.25
+	case LocomotionTracks:
+		if p.Locomotion.Tracks.BumpHandling > 0 {
+			return p.Locomotion.Tracks.BumpHandling
+		}
+		return 0.60
+	default:
+		return 0.60
+	}
+}
+
 // EffectiveRobotMaxSlope returns the maximum walkable terrain slope for bipedal foot units.
 func (p PhysicsConfig) EffectiveRobotMaxSlope() float64 {
 	return p.MaxSlopeFor(LocomotionFoot)
@@ -157,6 +206,36 @@ func (gd *GameData) validatePhysics() error {
 	}
 	if gd.Physics.Locomotion.Wheels.WadeDepth <= 0 {
 		gd.Physics.Locomotion.Wheels.WadeDepth = 0.55
+	}
+	if gd.Physics.Locomotion.Foot.GroundContact <= 0 {
+		gd.Physics.Locomotion.Foot.GroundContact = 0.92
+	}
+	if gd.Physics.Locomotion.Foot.BumpHandling <= 0 {
+		gd.Physics.Locomotion.Foot.BumpHandling = 0.85
+	}
+	if gd.Physics.Locomotion.Tracks.GroundContact <= 0 {
+		gd.Physics.Locomotion.Tracks.GroundContact = 0.56
+	}
+	if gd.Physics.Locomotion.Tracks.BumpHandling <= 0 {
+		gd.Physics.Locomotion.Tracks.BumpHandling = 0.60
+	}
+	if gd.Physics.Locomotion.Wheels.GroundContact <= 0 {
+		gd.Physics.Locomotion.Wheels.GroundContact = 0.08
+	}
+	if gd.Physics.Locomotion.Wheels.BumpHandling <= 0 {
+		gd.Physics.Locomotion.Wheels.BumpHandling = 0.25
+	}
+	for _, entry := range []struct {
+		name string
+		def  LocomotionPhysicsDef
+	}{
+		{"foot", gd.Physics.Locomotion.Foot},
+		{"tracks", gd.Physics.Locomotion.Tracks},
+		{"wheels", gd.Physics.Locomotion.Wheels},
+	} {
+		if entry.def.GroundContact > 1.0 || entry.def.BumpHandling > 1.0 {
+			return fmt.Errorf("physics: locomotion %q groundContact/bumpHandling must be <= 1.0", entry.name)
+		}
 	}
 	return nil
 }

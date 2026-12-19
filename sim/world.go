@@ -644,6 +644,8 @@ func (w *World) SpawnUnit(typeKey string, team int, pos vec.Vec2, angle float64,
 		Foot:            (uDef.IsFoot() || uDef.Robot) && !wreck,
 		MaxSlope:        bodyMaxSlope,
 		WadeDepth:       wadeDepth,
+		GroundContact:   uDef.EffectiveGroundContact(w.gd.Physics),
+		BumpHandling:    uDef.EffectiveBumpHandling(w.gd.Physics),
 	})
 	st, _ := w.phys.Body(bodyID)
 

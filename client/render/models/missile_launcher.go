@@ -11,7 +11,7 @@ func init() {
 		Key:           "missile_launcher",
 		Title:         "MLRS Missile Launcher",
 		Category:      CategoryVehicle,
-		DefaultRadius: 2.30,
+		DefaultRadius: 1.75,
 		Icon: Icon2DSpec{
 			HullW:   0.48,
 			HullH:   0.66,
@@ -27,10 +27,11 @@ func init() {
 
 func buildMissileLauncherMeshes() ModelMeshes {
 	const (
+		scale     = 1.75 / 2.30 // scaled to Battle tank footprint
 		hullLen   = 4.90
 		hullW     = 2.45
 		hullH     = 1.05
-		wheelW    = 0.44
+		wheelW    = 0.40
 		podLen    = 2.95
 		podRecoil = 0.18
 	)
@@ -50,12 +51,12 @@ func buildMissileLauncherMeshes() ModelMeshes {
 	podTrimCol := TeamPrimaryColor(220)
 
 	var m ModelMeshes
-	m.HullLen = hullLen
-	m.HullW = hullW
-	m.TrackW = wheelW
-	m.TrackOffZ = 1.28 // left/right 4-wheel bogies tucked cleanly beneath 2.45-wide fender arches
-	m.BarrelLen = podLen
-	m.RecoilStroke = podRecoil
+	m.HullLen = hullLen * scale
+	m.HullW = hullW * scale
+	m.TrackW = wheelW * scale
+	m.TrackOffZ = 1.28 * scale // left/right 4-wheel bogies tucked cleanly beneath fender arches
+	m.BarrelLen = podLen * scale
+	m.RecoilStroke = podRecoil * scale
 
 	// 1. Running Gear: 8x8 wheeled bogie pod (4 dark rubberized wheels + metallic hubs + axle rail per side)
 	wheelXs := [4]float64{1.72, 0.62, -0.58, -1.68}
@@ -66,6 +67,7 @@ func buildMissileLauncherMeshes() ModelMeshes {
 		trb.AddCylinderZ(wx, wheelR, -wheelW*0.54, wheelW*0.54, wheelR*0.48, wheelR*0.48, 8, hubCol)
 	}
 	trb.AddBox(0.02, wheelR+0.12, 0, hullLen*0.82, 0.14, wheelW*0.55, steelDark)
+	trb.Scale(scale)
 	m.Track = trb.Upload()
 
 	// 2. Armored 8x8 Truck Hull: recessed inner frame, wheel-arch fenders, armored forward cab, rear outriggers
@@ -105,6 +107,7 @@ func buildMissileLauncherMeshes() ModelMeshes {
 		hb.AddBox(-hullLen*0.46, 1.12, sz, 0.36, 0.12, 0.30, hazardCol)
 		hb.AddBox(-hullLen*0.46, 0.14, sz+side*0.04, 0.46, 0.12, 0.42, steelMid)
 	}
+	hb.Scale(scale)
 	m.HullIntact = hb.Upload()
 
 	// 2b. Wreck Hull
@@ -113,11 +116,12 @@ func buildMissileLauncherMeshes() ModelMeshes {
 	wb.AddBox(0, 0.98, 0, hullLen*0.98, 0.16, hullW, deckCol)
 	wb.AddBox(1.58, 1.36, 0, 1.50, 0.66, hullW*0.90, hullCol)
 	wb.AddBox(-0.70, 1.14, 0, 1.48, 0.22, 1.48, charredCol)
+	wb.Scale(scale)
 	m.HullWreck = wb.Upload()
 
 	// 3. Rotating Rear Armored Turret Pedestal & Elevation Trunnion Cradle
-	m.TurretOffX = -0.70
-	m.TurretOffY = 1.08
+	m.TurretOffX = -0.70 * scale
+	m.TurretOffY = 1.08 * scale
 	var tub MeshBuilder
 	tub.AddCylinder(0, 0.0, 0.32, 0, 0.88, 0.82, 8, podTrimCol)
 	tub.AddBox(0, 0.44, 0, 1.34, 0.28, 1.56, turretCol)
@@ -128,12 +132,13 @@ func buildMissileLauncherMeshes() ModelMeshes {
 	}
 	// Central hydraulic elevation ram housing
 	tub.AddBox(0.28, 0.72, 0, 0.36, 0.48, 0.46, steelDark)
+	tub.Scale(scale)
 	m.Turret = tub.Upload()
 
 	// 4. Elevated 36 deg 4-Tube Boxed Rocket Launcher Pod (2x2 bank with visible red/orange warhead nose cones)
 	m.GunPitch = 36.0 * math.Pi / 180.0
-	m.GunOffX = -0.45
-	m.GunOffY = 0.66
+	m.GunOffX = -0.45 * scale
+	m.GunOffY = 0.66 * scale
 	var gb MeshBuilder
 	halfL := podLen * 0.5 // 1.475; local X in [-1.475, +1.475]
 	// Main armored boxed launcher housing
@@ -160,29 +165,34 @@ func buildMissileLauncherMeshes() ModelMeshes {
 			gb.AddCylinderX(-halfL-0.04, -halfL+0.10, ty, tz, 0.19, 0.19, 8, boreDark)
 		}
 	}
+	gb.Scale(scale)
 	m.Gun = gb.Upload()
 
 	// 5. Distinct Tier-2 Breakup Chunks (every slot distinctly uploaded)
 	var hf MeshBuilder
 	hf.AddBox(0, 0.56, 0, 1.95, 0.92, hullW*0.86, hullCol)
 	hf.AddBox(0.45, 0.96, 0, 0.72, 0.32, hullW*0.72, visorCol)
+	hf.Scale(scale)
 	m.HullFront = hf.Upload()
 
 	var hr MeshBuilder
 	hr.AddBox(0, 0.44, 0, 2.20, 0.68, hullW*0.88, deckCol)
 	hr.AddBox(-0.35, 0.80, 0, 1.15, 0.18, hullW*0.64, charredCol)
+	hr.Scale(scale)
 	m.HullRear = hr.Upload()
 
 	var tc MeshBuilder
 	tc.AddBox(0, 0.48, 0, 1.85, 0.88, 1.24, turretCol)
 	tc.AddBox(0.75, 0.48, -0.32, 0.45, 0.30, 0.30, charredCol)
 	tc.AddBox(0.75, 0.48, +0.32, 0.45, 0.30, 0.30, charredCol)
+	tc.Scale(scale)
 	m.TurretChunk = tc.Upload()
 
 	var ts MeshBuilder
 	ts.AddCylinderZ(-0.52, wheelR, -wheelW*0.5, wheelW*0.5, wheelR, wheelR, 8, tireCol)
 	ts.AddCylinderZ(+0.52, wheelR, -wheelW*0.5, wheelW*0.5, wheelR, wheelR, 8, tireCol)
 	ts.AddBox(0, wheelR, 0, 1.20, 0.16, wheelW*0.55, charredCol)
+	ts.Scale(scale)
 	m.TrackSegment = ts.Upload()
 
 	return m

@@ -4,63 +4,64 @@
       "id": 0,
       "name": "ground",
       "friction": 1.0,
-      "roughness": 0.42,
-      "dps": 0,
-      "speed": { "foot": 0.88, "wheels": 0.72, "tracks": 0.76 }
+      "roughness": 0.28,
+      "softness": 0.22,
+      "dps": 0
     },
     {
       "id": 1,
       "name": "road",
       "friction": 1.0,
-      "roughness": 0.08,
-      "dps": 0,
-      "speed": { "foot": 0.95, "wheels": 0.95, "tracks": 0.95 }
+      "roughness": 0.04,
+      "softness": 0.0,
+      "dps": 0
     },
     {
       "id": 2,
       "name": "mud",
-      "friction": 0.9,
-      "roughness": 0.65,
-      "dps": 0,
-      "speed": { "foot": 0.78, "wheels": 0.34, "tracks": 0.45 }
+      "friction": 0.90,
+      "roughness": 0.0,
+      "softness": 0.71,
+      "dps": 0
     },
     {
       "id": 3,
       "name": "sand",
       "friction": 0.85,
-      "roughness": 0.48,
-      "dps": 0,
-      "speed": { "foot": 0.78, "wheels": 0.45, "tracks": 0.58 }
+      "roughness": 0.0,
+      "softness": 0.67,
+      "dps": 0
     },
     {
       "id": 4,
       "name": "snow",
-      "friction": 0.5,
-      "roughness": 0.32,
-      "dps": 0,
-      "speed": { "foot": 0.78, "wheels": 0.52, "tracks": 0.60 }
+      "friction": 0.50,
+      "roughness": 0.05,
+      "softness": 0.45,
+      "dps": 0
     },
     {
       "id": 5,
       "name": "rock",
       "friction": 1.0,
       "roughness": 0.85,
-      "dps": 0,
-      "speed": { "foot": 0.84, "wheels": 0.62, "tracks": 0.68 }
+      "softness": 0.0,
+      "dps": 0
     },
     {
       "id": 6,
       "name": "rubble",
       "friction": 1.0,
       "roughness": 1.0,
-      "dps": 0,
-      "speed": { "foot": 0.80, "wheels": 0.40, "tracks": 0.54 }
+      "softness": 0.05,
+      "dps": 0
     },
     {
       "id": 7,
       "name": "deep_water",
       "friction": 0.3,
-      "roughness": 0.2,
+      "roughness": 0.0,
+      "softness": 1.0,
       "dps": 0,
       "speed": { "foot": 0.0, "wheels": 0.0, "tracks": 0.0 }
     },
@@ -69,6 +70,7 @@
       "name": "lava",
       "friction": 0.5,
       "roughness": 0.2,
+      "softness": 0.6,
       "dps": 300,
       "speed": { "foot": 0.35, "wheels": 0.22, "tracks": 0.35 }
     },
@@ -76,57 +78,57 @@
       "id": 9,
       "name": "gravel_road",
       "friction": 0.95,
-      "roughness": 0.24,
-      "dps": 0,
-      "speed": { "foot": 0.92, "wheels": 0.85, "tracks": 0.88 }
+      "roughness": 0.18,
+      "softness": 0.18,
+      "dps": 0
     },
     {
       "id": 10,
       "name": "marsh",
       "friction": 0.78,
-      "roughness": 0.75,
-      "dps": 0,
-      "speed": { "foot": 0.74, "wheels": 0.25, "tracks": 0.36 }
+      "roughness": 0.0,
+      "softness": 0.75,
+      "dps": 0
     },
     {
       "id": 11,
       "name": "concrete",
       "friction": 1.05,
-      "roughness": 0.06,
-      "dps": 0,
-      "speed": { "foot": 0.95, "wheels": 0.95, "tracks": 0.95 }
+      "roughness": 0.03,
+      "softness": 0.0,
+      "dps": 0
     },
     {
       "id": 12,
       "name": "scorched",
       "friction": 0.95,
-      "roughness": 0.72,
-      "dps": 0,
-      "speed": { "foot": 0.84, "wheels": 0.58, "tracks": 0.65 }
+      "roughness": 0.48,
+      "softness": 0.12,
+      "dps": 0
     },
     {
       "id": 13,
       "name": "swamp",
       "friction": 0.72,
-      "roughness": 0.82,
-      "dps": 0,
-      "speed": { "foot": 0.68, "wheels": 0.0, "tracks": 0.28 }
+      "roughness": 0.0,
+      "softness": 0.92,
+      "dps": 0
     },
     {
       "id": 14,
       "name": "scree",
       "friction": 0.90,
-      "roughness": 0.72,
-      "dps": 0,
-      "speed": { "foot": 0.80, "wheels": 0.55, "tracks": 0.66 }
+      "roughness": 0.55,
+      "softness": 0.08,
+      "dps": 0
     },
     {
       "id": 15,
       "name": "forest_floor",
       "friction": 0.96,
-      "roughness": 0.50,
-      "dps": 0,
-      "speed": { "foot": 0.86, "wheels": 0.60, "tracks": 0.72 }
+      "roughness": 0.42,
+      "softness": 0.28,
+      "dps": 0
     }
   ],
   "biomes": {

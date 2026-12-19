@@ -518,8 +518,8 @@ func (w *World) steerTowardPoint(u *Unit, ci int, wp vec.Vec2, dist, stopR float
 		spd = u.cohortSpeedCap
 	}
 	cruiseSpd := spd
-	if surf := w.ter.SurfaceAt(u.Pos.X, u.Pos.Y); surf.SpeedFor(uDef.EffectiveLocomotion()) > 0 {
-		cruiseSpd *= surf.SpeedFor(uDef.EffectiveLocomotion())
+	if surf := w.ter.SurfaceAt(u.Pos.X, u.Pos.Y); uDef.EffectiveSurfaceSpeed(surf, w.gd.Physics) > 0 {
+		cruiseSpd *= uDef.EffectiveSurfaceSpeed(surf, w.gd.Physics)
 		if depth := w.ter.WaterLevel - w.ter.HeightAt(u.Pos.X, u.Pos.Y); depth > 0 {
 			wd := uDef.WadeDepth
 			if wd <= 0 {

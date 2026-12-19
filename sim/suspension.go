@@ -98,26 +98,25 @@ func (w *World) stepUnitSuspension(u *Unit, prevVel vec.Vec2, dt float64) {
 			uDef := w.gd.Units.Units[u.TypeKey]
 			surf := w.ter.SurfaceAt(u.Pos.X, u.Pos.Y)
 			rough := surf.Roughness
-			if rough <= 0 {
-				rough = 0.4
+			if rough > 0 {
+				speedFrac := vec.Clamp(speed/math.Max(2.0, uDef.Speed), 0, 1.35)
+				halfL := u.Radius * 0.90
+				halfW := u.Radius * 0.72
+
+				bFL := terrainRipple(u.Pos.Add(fwd.Scale(halfL)).Sub(right.Scale(halfW)))
+				bFR := terrainRipple(u.Pos.Add(fwd.Scale(halfL)).Add(right.Scale(halfW)))
+				bBL := terrainRipple(u.Pos.Sub(fwd.Scale(halfL)).Sub(right.Scale(halfW)))
+				bBR := terrainRipple(u.Pos.Sub(fwd.Scale(halfL)).Add(right.Scale(halfW)))
+
+				bAvg := 0.25 * (bFL + bFR + bBL + bBR)
+				bPitch := 0.5 * ((bFL + bFR) - (bBL + bBR))
+				bRoll := 0.5 * ((bFL + bBL) - (bFR + bBR))
+
+				amp := rough * speedFrac * comp
+				u.SuspVZ += bAvg * amp * 30.0 * dt
+				u.SuspPitchVel += bPitch * amp * 19.0 * dt
+				u.SuspRollVel += bRoll * amp * 21.0 * dt
 			}
-			speedFrac := vec.Clamp(speed/math.Max(2.0, uDef.Speed), 0, 1.35)
-			halfL := u.Radius * 0.90
-			halfW := u.Radius * 0.72
-
-			bFL := terrainRipple(u.Pos.Add(fwd.Scale(halfL)).Sub(right.Scale(halfW)))
-			bFR := terrainRipple(u.Pos.Add(fwd.Scale(halfL)).Add(right.Scale(halfW)))
-			bBL := terrainRipple(u.Pos.Sub(fwd.Scale(halfL)).Sub(right.Scale(halfW)))
-			bBR := terrainRipple(u.Pos.Sub(fwd.Scale(halfL)).Add(right.Scale(halfW)))
-
-			bAvg := 0.25 * (bFL + bFR + bBL + bBR)
-			bPitch := 0.5 * ((bFL + bFR) - (bBL + bBR))
-			bRoll := 0.5 * ((bFL + bBL) - (bFR + bBR))
-
-			amp := rough * speedFrac * comp
-			u.SuspVZ += bAvg * amp * 30.0 * dt
-			u.SuspPitchVel += bPitch * amp * 19.0 * dt
-			u.SuspRollVel += bRoll * amp * 21.0 * dt
 		}
 
 		// (c) Macro heightmap slope/crest transitions (hills, dells, and ramp entries/exits)

@@ -56,6 +56,8 @@ type BodySpec struct {
 	Rolling         bool    // roundish boulders & stone chunks use lower isotropic rolling resistance
 	NonBlocking     bool    // tiny Tier-3 scrap shards do not collide with living vehicles
 	WadeDepth       float64 // max water depth (world units) before engine floods; 0 = non-living (sinks to bed, never drowns)
+	GroundContact   float64 // [0, 1] ground-contact rating for softness & low-friction speed (0 = locomotion default)
+	BumpHandling    float64 // [0, 1] bump-handling rating for roughness speed (0 = locomotion default)
 }
 
 // EffectiveLocomotion returns the mobile locomotion category for this physics body.
@@ -653,7 +655,7 @@ func (w *World) stepSub(dt float64) {
 					b.Sinking = false
 					b.SinkTimer = math.Max(0, b.SinkTimer-dt*1.5)
 					wadeFrac := vec.Clamp(waterDepth/wadeDepth, 0, 1)
-					bedSpeed := surfaceSpeedMult(surf, b.Spec)
+					bedSpeed := surfaceSpeedMult(surf, b.Spec, w.gd.Physics)
 					driveScale = bedSpeed * data.ShallowWaterSpeedScale(waterDepth, wadeDepth)
 					allowDrive = b.HasDrive
 					if allowDrive {
@@ -842,7 +844,7 @@ func (w *World) stepSub(dt float64) {
 
 		// Stage 1: Drive force & steering torque (grounded non-sinking units only)
 		if b.HasDrive && slope <= bodyMaxSlope*1.05 {
-			speedMult := surfaceSpeedMult(surf, b.Spec)
+			speedMult := surfaceSpeedMult(surf, b.Spec, w.gd.Physics)
 			targetSpeed := b.DriveSpeed * speedMult
 			fwd := vec.FromAngle(b.Angle)
 			if b.Spec.Foot {
@@ -1272,8 +1274,17 @@ func rampCmdSpeed(cur, target, maxAcc, maxBrake, dt float64) float64 {
 	return cur
 }
 
-func surfaceSpeedMult(s data.SurfaceDef, spec BodySpec) float64 {
-	return s.SpeedFor(spec.EffectiveLocomotion())
+func surfaceSpeedMult(s data.SurfaceDef, spec BodySpec, physCfg data.PhysicsConfig) float64 {
+	loc := spec.EffectiveLocomotion()
+	contact := spec.GroundContact
+	if contact <= 0 {
+		contact = physCfg.DefaultGroundContactFor(loc)
+	}
+	bump := spec.BumpHandling
+	if bump <= 0 {
+		bump = physCfg.DefaultBumpHandlingFor(loc)
+	}
+	return s.EffectiveSpeedFor(loc, contact, bump)
 }
 
 func wrapAngle(a float64) float64 {

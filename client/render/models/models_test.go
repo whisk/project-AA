@@ -36,8 +36,8 @@ func TestNewArtilleryAndObstacleSpecsRegistered(t *testing.T) {
 		needHeight    bool
 		expectWheeled bool
 	}{
-		{key: "long_range_artillery", category: models.CategoryVehicle, minRadius: 2.0},
-		{key: "missile_launcher", category: models.CategoryVehicle, minRadius: 2.0, expectWheeled: true},
+		{key: "long_range_artillery", category: models.CategoryVehicle, minRadius: 1.7},
+		{key: "missile_launcher", category: models.CategoryVehicle, minRadius: 1.7, expectWheeled: true},
 		{key: "howitzer_turret", category: models.CategoryDefence, minRadius: 2.0},
 		{key: "tree", category: models.CategoryObstacle, minRadius: 0.5, needHeight: true},
 		{key: "ruin", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},

@@ -1,6 +1,9 @@
 package data
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // RGB is an 8-bit colour triple stored in JSON.
 type RGB [3]uint8
@@ -32,16 +35,98 @@ func (sp SurfaceSpeed) For(loc LocomotionType) float64 {
 
 // SurfaceDef describes a terrain surface type.
 // All surfaces are structurally unified: a surface is passable to a locomotion type iff Speed.For(loc) > 0.
+// When "speed" is omitted in JSON, Speed is derived automatically from (Roughness, Softness, Friction)
+// using each locomotion type's baseline GroundContact and BumpHandling from physics.json.
 type SurfaceDef struct {
 	ID        uint8        `json:"id"`
 	Name      string       `json:"name"`
 	Friction  float64      `json:"friction"`
-	Roughness float64      `json:"roughness"` // 0.0 (glass-smooth) .. 1.0 (heavy rubble)
+	Roughness float64      `json:"roughness"` // 0.0 (glass-smooth) .. 1.0 (heavy rubble bumpiness)
+	Softness  float64      `json:"softness"`  // 0.0 (solid rock/road) .. 1.0 (deep swamp sinkage)
 	DPS       float64      `json:"dps"`
 	Speed     SurfaceSpeed `json:"speed"`
+
+	explicitSpeed bool
+	derivedSpeed  bool
 }
 
-// SpeedFor returns the terrain speed multiplier for locomotion type loc.
+// UnmarshalJSON tracks whether "speed" was explicitly authored in JSON (e.g. deep_water, lava,
+// or frozen baseline fixtures) vs omitted so validateSurfaces derives speeds physically.
+func (s *SurfaceDef) UnmarshalJSON(b []byte) error {
+	type surfaceJSON struct {
+		ID        uint8         `json:"id"`
+		Name      string        `json:"name"`
+		Friction  float64       `json:"friction"`
+		Roughness float64       `json:"roughness"`
+		Softness  float64       `json:"softness"`
+		DPS       float64       `json:"dps"`
+		Speed     *SurfaceSpeed `json:"speed"`
+	}
+	var raw surfaceJSON
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	s.ID = raw.ID
+	s.Name = raw.Name
+	s.Friction = raw.Friction
+	s.Roughness = raw.Roughness
+	s.Softness = raw.Softness
+	s.DPS = raw.DPS
+	if raw.Speed != nil {
+		s.Speed = *raw.Speed
+		s.explicitSpeed = true
+	} else {
+		s.Speed = SurfaceSpeed{}
+		s.explicitSpeed = false
+	}
+	s.derivedSpeed = false
+	return nil
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// DerivedSpeed computes the physical terrain speed multiplier [0, MaxSurfaceSpeedCap] from this
+// surface's (Roughness, Softness, Friction) and a vehicle's (groundContact, bumpHandling) in [0, 1].
+func (s SurfaceDef) DerivedSpeed(groundContact, bumpHandling float64) float64 {
+	contact := clamp01(groundContact)
+	bump := clamp01(bumpHandling)
+
+	effRough := 0.0
+	if s.Roughness > 0.06 {
+		effRough = clamp01((s.Roughness - 0.06) / 0.94)
+	}
+	slip := clamp01(1.0 - s.Friction)
+
+	softFactor := clamp01(1.0 - s.Softness*(1.35-contact))
+	bumpFactor := 1.0 / (1.0 + effRough*2.0*(1.0-bump))
+	gripFactor := 1.0 - slip*(0.90-0.65*contact)
+	if gripFactor < 0.20 {
+		gripFactor = 0.20
+	} else if gripFactor > 1.0 {
+		gripFactor = 1.0
+	}
+	return MaxSurfaceSpeedCap * softFactor * bumpFactor * gripFactor
+}
+
+// EffectiveSpeedFor returns the terrain speed multiplier for a specific unit with locomotion loc,
+// ground-contact rating groundContact, and bump-handling rating bumpHandling.
+// Surfaces with explicit speed tables (deep_water, lava, frozen fixtures) return Speed.For(loc) directly.
+func (s SurfaceDef) EffectiveSpeedFor(loc LocomotionType, groundContact, bumpHandling float64) float64 {
+	if s.derivedSpeed {
+		return s.DerivedSpeed(groundContact, bumpHandling)
+	}
+	return s.Speed.For(loc)
+}
+
+// SpeedFor returns the baseline terrain speed multiplier for locomotion type loc.
 func (s SurfaceDef) SpeedFor(loc LocomotionType) float64 {
 	return s.Speed.For(loc)
 }
@@ -111,6 +196,17 @@ func (gd *GameData) validateSurfaces() error {
 		s := &gd.Surfaces.Surfaces[i]
 		if s.Name == "" {
 			return fmt.Errorf("surfaces: surface %d has empty name", s.ID)
+		}
+		if s.Softness < 0 || s.Softness > 1.0 {
+			return fmt.Errorf("surfaces: surface %q softness %.3f out of [0, 1]", s.Name, s.Softness)
+		}
+		if !s.explicitSpeed {
+			s.derivedSpeed = true
+			s.Speed = SurfaceSpeed{
+				Foot:   s.DerivedSpeed(gd.Physics.DefaultGroundContactFor(LocomotionFoot), gd.Physics.DefaultBumpHandlingFor(LocomotionFoot)),
+				Wheels: s.DerivedSpeed(gd.Physics.DefaultGroundContactFor(LocomotionWheels), gd.Physics.DefaultBumpHandlingFor(LocomotionWheels)),
+				Tracks: s.DerivedSpeed(gd.Physics.DefaultGroundContactFor(LocomotionTracks), gd.Physics.DefaultBumpHandlingFor(LocomotionTracks)),
+			}
 		}
 		for _, loc := range AllMobileLocomotions {
 			v := s.Speed.For(loc)

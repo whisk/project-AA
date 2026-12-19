@@ -370,6 +370,13 @@ func TestPhase2GroupSpeedMatchingAndAltFullSpeed(t *testing.T) {
 	runTrial := func(fullSpeed bool) (buggyX, heavyX float64) {
 		w := loadFlatTestWorld(t, gd, false)
 		defer w.Destroy()
+		// Paved road contrasts wheeled buggy highway speed (~14.7 u/s) against Assault tank (~9.5 u/s),
+		// whereas off-road grass converges them by design.
+		if roadID, ok := gd.Surfaces.SurfaceID("road"); ok {
+			for i := range w.Terrain().Surfaces {
+				w.Terrain().Surfaces[i] = roadID
+			}
+		}
 		buggy := w.SpawnUnit("scout_buggy", 0, vec.V2(40, 90), 0, false)
 		heavy := w.SpawnUnit("heavy_tank", 0, vec.V2(40, 102), 0, false)
 		w.Enqueue(sim.Command{

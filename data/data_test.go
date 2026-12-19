@@ -161,3 +161,103 @@ func TestDataSchemaInvariants(t *testing.T) {
 		}
 	}
 }
+
+func TestDerivedSurfaceSpeedsAndUnitMobilityProfiles(t *testing.T) {
+	gd, err := LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded failed: %v", err)
+	}
+
+	effSpd := func(unitKey, surfName string) float64 {
+		u := gd.Units.Units[unitKey]
+		s := gd.Surfaces.ByName[surfName]
+		return u.Speed * u.EffectiveSurfaceSpeed(s, gd.Physics)
+	}
+
+	// 1. Physical surface properties: soft wetlands/sand are smooth (0 roughness); rocky surfaces are hard & bumpy.
+	for _, smoothSoft := range []string{"sand", "mud", "marsh", "swamp"} {
+		s := gd.Surfaces.ByName[smoothSoft]
+		if s.Roughness != 0 {
+			t.Errorf("surface %q expected 0 roughness, got %.2f", smoothSoft, s.Roughness)
+		}
+	}
+	if !(gd.Surfaces.ByName["sand"].Softness < gd.Surfaces.ByName["mud"].Softness &&
+		gd.Surfaces.ByName["mud"].Softness < gd.Surfaces.ByName["marsh"].Softness &&
+		gd.Surfaces.ByName["marsh"].Softness < gd.Surfaces.ByName["swamp"].Softness) {
+		t.Errorf("expected progressive softness sand < mud < marsh < swamp")
+	}
+	if !(gd.Surfaces.ByName["scree"].Roughness < gd.Surfaces.ByName["rock"].Roughness &&
+		gd.Surfaces.ByName["rock"].Roughness < gd.Surfaces.ByName["rubble"].Roughness) {
+		t.Errorf("expected progressive bumpiness scree < rock < rubble")
+	}
+
+	// 2. Highway: buggy is fastest (~90 kph -> ~14.7 u/s); tanks & artillery cluster around 55-65 kph (~8.7-10.5 u/s).
+	if buggyRoad, tankRoad := effSpd("scout_buggy", "road"), effSpd("light_tank", "road"); buggyRoad < tankRoad*1.35 {
+		t.Errorf("expected buggy road speed (%.2f) >> light tank road speed (%.2f)", buggyRoad, tankRoad)
+	}
+	for _, key := range []string{"light_tank", "medium_tank", "heavy_tank", "artillery", "missile_launcher"} {
+		if r := effSpd(key, "road"); r < 9.0 || r > 11.0 {
+			t.Errorf("%s road speed %.2f outside expected ~55-65 kph band [9.0, 11.0]", key, r)
+		}
+	}
+
+	// 3. Grass & gravel: buggy drops sharply to roughly match tracked tanks.
+	if diff := effSpd("scout_buggy", "ground") - effSpd("medium_tank", "ground"); diff > 1.5 || diff < -1.5 {
+		t.Errorf("expected buggy and battle tank to have similar speed on grass, got buggy=%.2f battle=%.2f",
+			effSpd("scout_buggy", "ground"), effSpd("medium_tank", "ground"))
+	}
+
+	// 4. Sand & snow: buggy crawls on sand (~10-12 kph) while tanks pull well ahead; tracks beat wheels on snow.
+	if buggySand := effSpd("scout_buggy", "sand"); buggySand <= 0.5 || buggySand > 2.4 {
+		t.Errorf("expected buggy on sand ~10-12 kph (0.5..2.4 u/s), got %.2f", buggySand)
+	}
+	if effSpd("medium_tank", "sand") < effSpd("scout_buggy", "sand")*2.0 {
+		t.Errorf("expected battle tank on sand (%.2f) >= 2x buggy (%.2f)",
+			effSpd("medium_tank", "sand"), effSpd("scout_buggy", "sand"))
+	}
+	if effSpd("medium_tank", "snow") <= effSpd("scout_buggy", "snow") {
+		t.Errorf("expected tracked battle tank (%.2f) to beat wheeled buggy (%.2f) on snow",
+			effSpd("medium_tank", "snow"), effSpd("scout_buggy", "snow"))
+	}
+
+	// 5. Off-road hierarchy: Assault tank beats Battle & Light tanks off-road despite heavier mass;
+	// Artillery/LRA/MLRS are slower off-road than Battle/Light tanks.
+	for _, surf := range []string{"ground", "sand", "mud", "snow", "rock", "swamp"} {
+		assault := effSpd("heavy_tank", surf)
+		battle := effSpd("medium_tank", surf)
+		light := effSpd("light_tank", surf)
+		arty := effSpd("artillery", surf)
+		if assault <= battle || assault <= light {
+			t.Errorf("surface %q: expected Assault tank (%.2f) faster off-road than Battle (%.2f) and Light (%.2f)",
+				surf, assault, battle, light)
+		}
+		if arty >= battle || arty >= light {
+			t.Errorf("surface %q: expected Artillery (%.2f) clumsier off-road than Battle (%.2f) and Light (%.2f)",
+				surf, arty, battle, light)
+		}
+	}
+
+	// 6. Assault tank formidable agility & faster reverse gear vs Battle tank.
+	assault := gd.Units.Units["heavy_tank"]
+	battle := gd.Units.Units["medium_tank"]
+	if assault.EffectiveReverseSpeed() <= battle.EffectiveReverseSpeed()*1.5 {
+		t.Errorf("expected Assault tank reverseSpeed (%.2f) >> Battle tank (%.2f)",
+			assault.EffectiveReverseSpeed(), battle.EffectiveReverseSpeed())
+	}
+	if assault.Accel <= battle.Accel || assault.TurnRate <= battle.TurnRate {
+		t.Errorf("expected Assault tank accel/turnRate (%.1f/%.1f) > Battle tank (%.1f/%.1f)",
+			assault.Accel, assault.TurnRate, battle.Accel, battle.TurnRate)
+	}
+
+	// 7. Artillery & MLRS sizing matches Light / Battle tanks.
+	if gd.Units.Units["artillery"].Radius != gd.Units.Units["light_tank"].Radius || gd.Units.Units["artillery"].Class != SizeS {
+		t.Errorf("expected artillery sized like light_tank (r=%.2f, S), got r=%.2f %s",
+			gd.Units.Units["light_tank"].Radius, gd.Units.Units["artillery"].Radius, gd.Units.Units["artillery"].Class)
+	}
+	for _, k := range []string{"long_range_artillery", "missile_launcher"} {
+		if gd.Units.Units[k].Radius != battle.Radius || gd.Units.Units[k].Class != SizeM {
+			t.Errorf("expected %s sized like medium_tank (r=%.2f, M), got r=%.2f %s",
+				k, battle.Radius, gd.Units.Units[k].Radius, gd.Units.Units[k].Class)
+		}
+	}
+}

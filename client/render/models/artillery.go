@@ -11,7 +11,7 @@ func init() {
 		Key:           "artillery",
 		Title:         "Artillery SPG",
 		Category:      CategoryVehicle,
-		DefaultRadius: 2.2,
+		DefaultRadius: 1.5,
 		Icon: Icon2DSpec{
 			HullW:   0.46,
 			HullH:   0.62,
@@ -25,13 +25,13 @@ func init() {
 
 func buildArtilleryMeshes() ModelMeshes {
 	const (
-		hullLen   = 4.35
-		hullW     = 2.35
-		hullH     = 0.96
-		trackW    = 0.50
-		turR      = 0.92
-		barrelLen = 3.65
-		barrelW   = 0.31
+		hullLen   = 2.95
+		hullW     = 1.75
+		hullH     = 0.74
+		trackW    = 0.34
+		turR      = 0.64
+		barrelLen = 2.55
+		barrelW   = 0.22
 	)
 	m := BuildStandardTankMeshes(TankSpecParams{
 		HullLen:      hullLen,
@@ -41,7 +41,7 @@ func buildArtilleryMeshes() ModelMeshes {
 		TurretR:      turR,
 		BarrelLen:    barrelLen,
 		BarrelW:      barrelW,
-		RecoilStroke: 1.15,
+		RecoilStroke: 0.80,
 	})
 
 	trackCol := rl.NewColor(44, 47, 52, 0)
@@ -60,31 +60,31 @@ func buildArtilleryMeshes() ModelMeshes {
 	var hb MeshBuilder
 	hb.AddBox(0, (hullBot+hullTop)*0.5, 0, hullLen, hullTop-hullBot, hullW, hullCol)
 	hb.AddBox(hullLen*0.24, hullTop+deckH*0.95, 0, hullLen*0.38, deckH*1.9, hullW*0.86, deckCol)
-	hb.AddBox(-hullLen*0.54, hullBot+hullH*0.28, 0, 0.34, hullH*0.52, hullW*0.94, trackCol)
+	hb.AddBox(-hullLen*0.54, hullBot+hullH*0.28, 0, 0.24, hullH*0.52, hullW*0.94, trackCol)
 	m.HullIntact = hb.Upload()
 
 	// Rear-mounted open-top artillery casemate/shield + dark breech block
 	UnloadMeshSafe(&m.Turret)
-	m.TurretOffX = -0.65
+	m.TurretOffX = -0.45
 	m.TurretOffY = hullTop + deckH*0.4
 	turH := hullH * 0.78
 	turLen := turR * 1.72
 	turW := turR * 1.54
 	var tub MeshBuilder
 	tub.AddBox(0, turH*0.20, 0, turLen*0.92, turH*0.40, turW*1.02, turretCol)
-	tub.AddBox(0.05, turH*0.62, -turW*0.44, turLen*0.78, turH*0.62, 0.22, turretCol)
-	tub.AddBox(0.05, turH*0.62, +turW*0.44, turLen*0.78, turH*0.62, 0.22, turretCol)
-	tub.AddBox(turLen*0.26, turH*0.55, 0, 0.56, turH*0.58, turW*0.58, charredCol)
+	tub.AddBox(0.04, turH*0.62, -turW*0.44, turLen*0.78, turH*0.62, 0.16, turretCol)
+	tub.AddBox(0.04, turH*0.62, +turW*0.44, turLen*0.78, turH*0.62, 0.16, turretCol)
+	tub.AddBox(turLen*0.26, turH*0.55, 0, 0.38, turH*0.58, turW*0.58, charredCol)
 	m.Turret = tub.Upload()
 
 	// Elevated 36 deg heavy howitzer barrel with breech cylinder, recuperator sleeve, and muzzle brake
 	UnloadMeshSafe(&m.Gun)
 	m.GunPitch = 36.0 * math.Pi / 180.0
-	m.GunOffX = 0.30
+	m.GunOffX = 0.20
 	m.GunOffY = turH * 0.62
 	var gb MeshBuilder
 	gb.AddBox(-barrelLen*0.30, 0, 0, barrelLen*0.36, barrelW*1.45, barrelW*1.45, charredCol)
-	gb.AddBox(0.10, 0, 0, barrelLen*0.92, barrelW, barrelW, barrelCol)
+	gb.AddBox(0.07, 0, 0, barrelLen*0.92, barrelW, barrelW, barrelCol)
 	gb.AddBox(barrelLen*0.45, 0, 0, barrelLen*0.15, barrelW*1.62, barrelW*1.62, charredCol)
 	m.Gun = gb.Upload()
 

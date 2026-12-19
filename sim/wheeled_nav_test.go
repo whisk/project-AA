@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"math"
 	"testing"
 
 	"github.com/whisk/project-aa/data"
@@ -441,5 +442,98 @@ func TestTrackedTankPhysicallyFollowsCurvedRoadBesideGrass(t *testing.T) {
 	if buggyMidTicks == 0 || float64(buggyOnRoadTicks)/float64(buggyMidTicks) < 0.80 {
 		t.Fatalf("expected wheeled scout_buggy in mixed group to stay on paved road >=80%% of mid-transit, got %d/%d",
 			buggyOnRoadTicks, buggyMidTicks)
+	}
+}
+
+// TestVehiclePhysicalTerrainSpeedAndAssaultAgility verifies live Box2D vehicle speeds across
+// road vs sand, per-unit off-road differentiation (Assault > Battle/Light > Artillery > Buggy on sand),
+// faster Assault tank reverse speed vs Battle tank, and smooth zero-roughness suspension on sand.
+func TestVehiclePhysicalTerrainSpeedAndAssaultAgility(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+	makeFlatSurfWorld := func(surfName string) *World {
+		const W, H = 256, 128
+		sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize
+		pkg := &mapfmt.MapPackage{
+			Meta:     mapfmt.MapMeta{Name: "surf_" + surfName, Width: W, Height: H, Biome: "temperate", WaterLevel: 2.0},
+			Heights:  make([]float32, W*H),
+			Surfaces: make([]uint8, sw*sh),
+		}
+		for i := range pkg.Heights {
+			pkg.Heights[i] = 4.0
+		}
+		sid, ok := gd.Surfaces.SurfaceID(surfName)
+		if !ok {
+			t.Fatalf("unknown surface %q", surfName)
+		}
+		for i := range pkg.Surfaces {
+			pkg.Surfaces[i] = sid
+		}
+		ter := terrain.New(pkg, gd)
+		return NewWorld(ter, gd, WorldConfig{Seed: 910, PhysFactory: box2d.New, DisableCombat: true})
+	}
+
+	// 1. Highway race: buggy strongly outruns tanks.
+	wRoad := makeFlatSurfWorld("road")
+	defer wRoad.Destroy()
+	buggyR := wRoad.SpawnUnit("scout_buggy", 0, vec.V2(24, 32), 0, false)
+	assaultR := wRoad.SpawnUnit("heavy_tank", 0, vec.V2(24, 64), 0, false)
+	battleR := wRoad.SpawnUnit("medium_tank", 0, vec.V2(24, 96), 0, false)
+	for _, id := range []uint32{buggyR, assaultR, battleR} {
+		wRoad.Enqueue(Command{Tick: 0, Player: 0, Kind: CmdMove, UnitIDs: []uint32{id}, Target: vec.V2(230, wRoad.units[id].Pos.Y)})
+	}
+	for tick := 0; tick < 180; tick++ { // 6s
+		wRoad.Step()
+	}
+	if wRoad.units[buggyR].Pos.X < wRoad.units[assaultR].Pos.X+22.0 {
+		t.Fatalf("expected buggy on road (x=%.1f) to strongly outpace Assault tank (x=%.1f)",
+			wRoad.units[buggyR].Pos.X, wRoad.units[assaultR].Pos.X)
+	}
+
+	// 2. Sand race: Assault tank > Battle tank > Artillery > Buggy, and zero suspension chatter on smooth sand.
+	wSand := makeFlatSurfWorld("sand")
+	defer wSand.Destroy()
+	assaultS := wSand.SpawnUnit("heavy_tank", 0, vec.V2(24, 24), 0, false)
+	battleS := wSand.SpawnUnit("medium_tank", 0, vec.V2(24, 52), 0, false)
+	artyS := wSand.SpawnUnit("artillery", 0, vec.V2(24, 80), 0, false)
+	buggyS := wSand.SpawnUnit("scout_buggy", 0, vec.V2(24, 108), 0, false)
+	for _, id := range []uint32{assaultS, battleS, artyS, buggyS} {
+		wSand.Enqueue(Command{Tick: 0, Player: 0, Kind: CmdMove, UnitIDs: []uint32{id}, Target: vec.V2(230, wSand.units[id].Pos.Y)})
+	}
+	maxSteadySuspZ := 0.0
+	for tick := 0; tick < 240; tick++ { // 8s
+		wSand.Step()
+		if tick >= 120 { // steady cruise well after initial accel squat
+			if z := math.Abs(wSand.units[assaultS].SuspZ); z > maxSteadySuspZ {
+				maxSteadySuspZ = z
+			}
+		}
+	}
+	ax, bx, arx, bux := wSand.units[assaultS].Pos.X, wSand.units[battleS].Pos.X, wSand.units[artyS].Pos.X, wSand.units[buggyS].Pos.X
+	if !(ax > bx+3.0 && bx > arx+4.0 && arx > bux+4.0) {
+		t.Fatalf("expected sand speed order Assault > Battle > Artillery > Buggy, got Assault=%.1f Battle=%.1f Artillery=%.1f Buggy=%.1f",
+			ax, bx, arx, bux)
+	}
+	if maxSteadySuspZ > 0.01 {
+		t.Fatalf("expected smooth zero-roughness sand to produce ~0 steady suspension chatter, got max |SuspZ|=%.4f", maxSteadySuspZ)
+	}
+
+	// 3. Reverse drive comparison on grass: Assault tank reverses much faster than Battle tank.
+	wRev := makeFlatSurfWorld("ground")
+	defer wRev.Destroy()
+	assaultRev := wRev.SpawnUnit("heavy_tank", 0, vec.V2(180, 44), 0, false)
+	battleRev := wRev.SpawnUnit("medium_tank", 0, vec.V2(180, 84), 0, false)
+	for tick := 0; tick < 120; tick++ { // 4s pure reverse drive
+		wRev.phys.SetDrive(wRev.units[assaultRev].BodyID, -10.0, 0)
+		wRev.phys.SetDrive(wRev.units[battleRev].BodyID, -10.0, 0)
+		wRev.Step()
+	}
+	assaultBacked := 180.0 - wRev.units[assaultRev].Pos.X
+	battleBacked := 180.0 - wRev.units[battleRev].Pos.X
+	if assaultBacked < battleBacked*1.6 {
+		t.Fatalf("expected Assault tank to reverse much farther than Battle tank, got Assault=%.1fu Battle=%.1fu",
+			assaultBacked, battleBacked)
 	}
 }

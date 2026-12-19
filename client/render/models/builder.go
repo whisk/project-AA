@@ -234,6 +234,14 @@ func (mb *MeshBuilder) AddCylinderZ(cx, cy, z0, z1, r0, r1 float64, segs int, co
 	}
 }
 
+// Scale uniformly scales all accumulated vertex positions by s around the local origin.
+func (mb *MeshBuilder) Scale(s float64) {
+	sf := float32(s)
+	for i := range mb.verts {
+		mb.verts[i] *= sf
+	}
+}
+
 // Upload uploads all accumulated triangles to GPU VBOs and returns a cgo-safe rl.Mesh.
 func (mb *MeshBuilder) Upload() rl.Mesh {
 	vCount := len(mb.verts) / 3

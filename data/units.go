@@ -76,9 +76,14 @@ type UnitDef struct {
 	Weapon           string         `json:"weapon"`
 	UnlockSec        float64        `json:"unlockSec"`
 	MaxPerPlayer     int            `json:"maxPerPlayer"`
-	WadeDepth        float64        `json:"wadeDepth"` // max water depth (world units) before engine floods
+	WadeDepth        float64        `json:"wadeDepth"`              // max water depth (world units) before engine floods
+	ContactCoeff     float64        `json:"contactCoeff,omitempty"` // optional multiplier on locomotion base groundContact (default 1.0; e.g. 1.25 wide assault tracks)
+	BumpHandling     float64        `json:"bumpHandling,omitempty"` // optional [0, 1] bump-handling override (0 = locomotion default)
 	ModelKey         string         `json:"modelKey,omitempty"`
 	Suspension       SuspensionDef  `json:"suspension"`
+
+	// Resolved effective terrain mobility ratings populated during validateUnits (safe defaults if zero).
+	GroundContact float64 `json:"-"`
 }
 
 // EffectiveLocomotion returns u.Locomotion if set, otherwise infers from Static/Robot flags.
@@ -128,6 +133,37 @@ func (u UnitDef) EffectiveReverseSpeed() float64 {
 		return u.Speed
 	}
 	return u.Speed * 0.45
+}
+
+// EffectiveContactCoeff returns ContactCoeff if configured (> 0), otherwise 1.0.
+func (u UnitDef) EffectiveContactCoeff() float64 {
+	if u.ContactCoeff > 0 {
+		return u.ContactCoeff
+	}
+	return 1.0
+}
+
+// EffectiveGroundContact returns the unit's [0, 1] ground-contact rating, combining locomotion
+// baseline from p with any per-unit ContactCoeff override.
+func (u UnitDef) EffectiveGroundContact(p PhysicsConfig) float64 {
+	if u.GroundContact > 0 {
+		return clamp01(u.GroundContact)
+	}
+	return clamp01(p.DefaultGroundContactFor(u.EffectiveLocomotion()) * u.EffectiveContactCoeff())
+}
+
+// EffectiveBumpHandling returns the unit's [0, 1] bump-handling rating, falling back to
+// locomotion baseline from p when unset.
+func (u UnitDef) EffectiveBumpHandling(p PhysicsConfig) float64 {
+	if u.BumpHandling > 0 {
+		return clamp01(u.BumpHandling)
+	}
+	return clamp01(p.DefaultBumpHandlingFor(u.EffectiveLocomotion()))
+}
+
+// EffectiveSurfaceSpeed returns the terrain speed multiplier for unit u on surface s.
+func (u UnitDef) EffectiveSurfaceSpeed(s SurfaceDef, p PhysicsConfig) float64 {
+	return s.EffectiveSpeedFor(u.EffectiveLocomotion(), u.EffectiveGroundContact(p), u.EffectiveBumpHandling(p))
 }
 
 // IsSoftArmor reports whether u is unarmored / soft-skinned (e.g. buggies, infantry/robots),
@@ -186,6 +222,18 @@ func (gd *GameData) validateUnits() error {
 		}
 		if !u.Static && u.WadeDepth <= 0 {
 			u.WadeDepth = gd.Physics.DefaultWadeDepthFor(u.Locomotion)
+		}
+		if u.ContactCoeff < 0 {
+			return fmt.Errorf("unit %q: contactCoeff must be non-negative, got %.3f", uKey, u.ContactCoeff)
+		}
+		if u.BumpHandling < 0 || u.BumpHandling > 1.0 {
+			return fmt.Errorf("unit %q: bumpHandling must be in [0, 1], got %.3f", uKey, u.BumpHandling)
+		}
+		if !u.Static {
+			u.GroundContact = clamp01(gd.Physics.DefaultGroundContactFor(u.Locomotion) * u.EffectiveContactCoeff())
+			if u.BumpHandling <= 0 {
+				u.BumpHandling = gd.Physics.DefaultBumpHandlingFor(u.Locomotion)
+			}
 		}
 		if u.Weapon != "" {
 			if _, ok := gd.Weapons.Weapons[u.Weapon]; !ok {

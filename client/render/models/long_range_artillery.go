@@ -12,7 +12,7 @@ func init() {
 		Key:           "long_range_artillery",
 		Title:         "Long-Range Artillery",
 		Category:      CategoryVehicle,
-		DefaultRadius: 2.35,
+		DefaultRadius: 1.75,
 		Icon: Icon2DSpec{
 			HullW:   0.50,
 			HullH:   0.68,
@@ -26,23 +26,24 @@ func init() {
 
 func buildLongRangeArtilleryMeshes() ModelMeshes {
 	const (
+		scale     = 1.75 / 2.35 // scaled to Battle tank footprint
 		hullLen   = 5.05
 		hullW     = 2.70
 		hullH     = 1.10
-		trackW    = 0.58
+		trackW    = 0.50 // slightly narrower tracks relative to hull
 		turR      = 1.04
 		barrelLen = 4.90
 		barrelW   = 0.36
 	)
 	m := BuildStandardTankMeshes(TankSpecParams{
-		HullLen:      hullLen,
-		HullW:        hullW,
-		HullH:        hullH,
-		TrackW:       trackW,
-		TurretR:      turR,
-		BarrelLen:    barrelLen,
-		BarrelW:      barrelW,
-		RecoilStroke: 1.45,
+		HullLen:      hullLen * scale,
+		HullW:        hullW * scale,
+		HullH:        hullH * scale,
+		TrackW:       trackW * scale,
+		TurretR:      turR * scale,
+		BarrelLen:    barrelLen * scale,
+		BarrelW:      barrelW * scale,
+		RecoilStroke: 1.45 * scale,
 	})
 
 	trackCol := rl.NewColor(42, 45, 50, 0)
@@ -71,6 +72,7 @@ func buildLongRangeArtilleryMeshes() ModelMeshes {
 	trb.AddBox(0, trackH+0.07, 0, hullLen*0.98, 0.14, trackW*0.92, treadCol)
 	trb.AddBox(hullLen*0.48, trackH*0.56, 0, 0.44, 0.44, trackW*1.06, steelDark)
 	trb.AddBox(-hullLen*0.48, trackH*0.56, 0, 0.44, 0.44, trackW*1.06, steelDark)
+	trb.Scale(scale)
 	m.Track = trb.Upload()
 
 	// Heavy elongated siege hull: sloped glacis, forward armored cab, side ammo stowage, twin rear recoil spades
@@ -106,6 +108,7 @@ func buildLongRangeArtilleryMeshes() ModelMeshes {
 		hb.AddBox(-hullLen*0.50-0.52, hullBot+0.12, sz, 0.22, 0.56, 0.76, trackCol)
 		hb.AddBox(-hullLen*0.50-0.60, hullBot-0.06, sz, 0.16, 0.22, 0.80, treadCol)
 	}
+	hb.Scale(scale)
 	m.HullIntact = hb.Upload()
 
 	// Matching scorched siege wreck hull with rear spades and blackened turret pit
@@ -118,12 +121,13 @@ func buildLongRangeArtilleryMeshes() ModelMeshes {
 		sz := side * (hullW * 0.32)
 		wb.AddBox(-hullLen*0.50-0.44, hullBot+0.12, sz, 0.22, 0.52, 0.74, charredCol)
 	}
+	wb.Scale(scale)
 	m.HullWreck = wb.Upload()
 
 	// Rear heavy armored siege turret / casemate with bustle overhang and recoil cradle
 	UnloadMeshSafe(&m.Turret)
-	m.TurretOffX = -0.78
-	m.TurretOffY = hullTop + deckH*0.35
+	m.TurretOffX = -0.78 * scale
+	m.TurretOffY = (hullTop + deckH*0.35) * scale
 	turH := hullH * 0.90
 	turLen := turR * 2.05
 	turW := turR * 1.82
@@ -145,13 +149,14 @@ func buildLongRangeArtilleryMeshes() ModelMeshes {
 	tub.AddBox(turLen*0.44, turH*0.54, 0, 0.52, turH*0.68, turW*0.56, mantletCol)
 	tub.AddBox(turLen*0.56, turH*0.54, -0.34, 0.44, turH*0.56, 0.18, charredCol)
 	tub.AddBox(turLen*0.56, turH*0.54, +0.34, 0.44, turH*0.56, 0.18, charredCol)
+	tub.Scale(scale)
 	m.Turret = tub.Upload()
 
 	// Extra-long elevated 38 deg siege cannon barrel with recoil sleeve, fume extractor, and slotted muzzle brake
 	UnloadMeshSafe(&m.Gun)
 	m.GunPitch = 38.0 * math.Pi / 180.0
-	m.GunOffX = 0.55
-	m.GunOffY = turH * 0.58
+	m.GunOffX = 0.55 * scale
+	m.GunOffY = turH * 0.58 * scale
 	var gb MeshBuilder
 	halfL := barrelLen * 0.5 // 2.45; local X = -halfL sits at gunPivot, +halfL sits at BarrelTip
 	// Heavy breech & recuperator recoil sleigh sleeve
@@ -168,6 +173,7 @@ func buildLongRangeArtilleryMeshes() ModelMeshes {
 	gb.AddBox(halfL-0.08, 0, 0, 0.16, barrelW*1.75, barrelW*1.85, charredCol)
 	gb.AddBox(halfL-0.18, barrelW*0.78, 0, 0.38, barrelW*0.24, barrelW*1.55, steelDark)
 	gb.AddBox(halfL-0.18, -barrelW*0.78, 0, 0.38, barrelW*0.24, barrelW*1.55, steelDark)
+	gb.Scale(scale)
 	m.Gun = gb.Upload()
 
 	return m

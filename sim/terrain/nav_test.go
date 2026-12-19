@@ -108,10 +108,10 @@ func TestNavGridWheeledAndAllUnitMobilityProfiles(t *testing.T) {
 		"sniper_robot":         terrain.NavXS,
 		"light_tank":           terrain.NavS,
 		"medium_tank":          terrain.NavM,
-		"artillery":            terrain.NavM,
+		"artillery":            terrain.NavS,
 		"heavy_tank":           terrain.NavL,
-		"long_range_artillery": terrain.NavL,
-		"missile_launcher":     terrain.NavL,
+		"long_range_artillery": terrain.NavM,
+		"missile_launcher":     terrain.NavM,
 		"scout_buggy":          terrain.NavSWheeled,
 	}
 	for key, wantCI := range expectNav {

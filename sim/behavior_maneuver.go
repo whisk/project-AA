@@ -223,11 +223,29 @@ func (w *World) shouldBackOffToOutrange(u, enemy *Unit, dist, myEffRange float64
 		return false
 	}
 
-	// 2. Don't try to reverse-kite an enemy significantly faster than us (it will just run us down)
+	// 2. Don't try to reverse-kite an enemy significantly faster than us on current terrain (it will just run us down)
 	uDef := w.gd.Units.Units[u.TypeKey]
 	eDef := w.gd.Units.Units[enemy.TypeKey]
-	if !eDef.Static && eDef.Speed > uDef.Speed*1.25 {
-		return false
+	if !eDef.Static {
+		myEffSpd := uDef.Speed
+		enemyEffSpd := eDef.Speed
+		if w.ter != nil {
+			if m := uDef.EffectiveSurfaceSpeed(w.ter.SurfaceAt(u.Pos.X, u.Pos.Y), w.gd.Physics); m > 0 {
+				myEffSpd *= m
+			}
+			if m := eDef.EffectiveSurfaceSpeed(w.ter.SurfaceAt(enemy.Pos.X, enemy.Pos.Y), w.gd.Physics); m > 0 {
+				enemyEffSpd *= m
+			}
+		}
+		// Fast-reversing vehicles (e.g. Assault tank at 80% reverse) can comfortably reverse-kite
+		// proportionally faster pursuers than sluggish-reversing vehicles.
+		kiteCap := myEffSpd * 1.25
+		if rev := uDef.EffectiveReverseSpeed(); uDef.Speed > 0 && rev > uDef.Speed*0.55 {
+			kiteCap = math.Max(kiteCap, myEffSpd*(rev/uDef.Speed)*1.80)
+		}
+		if enemyEffSpd > kiteCap {
+			return false
+		}
 	}
 
 	// 3. Don't back off from a relatively very weak enemy or one nearly dead (finish it off!)

@@ -722,7 +722,7 @@ func TestBehavior_AttackMoveEngagesEvenStrongerAndResumes(t *testing.T) {
 	wB.Enqueue(sim.Command{Kind: sim.CmdAttackMove, Player: 0, UnitIDs: []uint32{blueB}, Target: dest})
 
 	reachedB := false
-	for tick := 0; tick < 540; tick++ {
+	for tick := 0; tick < 720; tick++ {
 		wB.Step()
 		if countShotsFromTick(wB, blueB, 0) > 0 {
 			t.Fatalf("AttackMove+HoldFire unit must not fire autonomously")

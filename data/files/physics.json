@@ -5,9 +5,9 @@
   "gentleMaxSlope": 0.30,
   "maxSlope": 0.65,
   "locomotion": {
-    "foot": { "maxSlope": 0.88, "wadeDepth": 0.85 },
-    "tracks": { "maxSlope": 0.70, "wadeDepth": 1.15 },
-    "wheels": { "maxSlope": 0.55, "wadeDepth": 0.55 }
+    "foot": { "maxSlope": 0.88, "wadeDepth": 0.85, "groundContact": 0.92, "bumpHandling": 0.85 },
+    "tracks": { "maxSlope": 0.70, "wadeDepth": 1.15, "groundContact": 0.56, "bumpHandling": 0.60 },
+    "wheels": { "maxSlope": 0.55, "wadeDepth": 0.55, "groundContact": 0.08, "bumpHandling": 0.25 }
   },
   "stepHeight": 1.2,
   "heightLevelUnits": 6.0,
