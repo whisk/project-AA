@@ -163,12 +163,16 @@ func gmPlaceSectorFacility(
 		return vec.Vec2{}, false
 	}
 
-	// Module 0: anchored directly on anchorPos if primary, else placed on a nearby cleared yard pad.
+	// Module 0: anchored directly on anchorPos if primary, else placed on a nearby cleared yard pad
+	// (falling back to a wider sector-hub search on tight alpine terraces so paired power/support never drops).
 	basePos := anchorPos
 	if isPrimary {
 		commitModule(recipe[0], anchorPos)
 	} else {
-		pt, ok := findYardSpot(anchorPos, recipe[0], 68.0)
+		pt, ok := findYardSpot(anchorPos, recipe[0], 88.0)
+		if !ok {
+			pt, ok = findYardSpot(z.HubPos, recipe[0], 104.0)
+		}
 		if !ok {
 			return spec
 		}

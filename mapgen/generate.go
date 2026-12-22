@@ -422,19 +422,6 @@ type fullCandidateResult struct {
 	score          float64
 }
 
-type realFairnessReport struct {
-	Score              float64
-	FactoryParity      float64
-	ReachParity        float64
-	FlagParity         float64
-	BlueFactories      int
-	RedFactories       int
-	ContestedFactories int
-	HalfMismatch       int
-	KindMismatch       int
-	MaxFacRelDiff      float64
-}
-
 // GenerateMap runs the continuous Graph-First procedural pipeline with deterministic parallel
 // candidate tournament selection and returns a validated full-resolution MapPackage.
 func GenerateMap(rawParams GenerateParams, cfg RefineConfig) (*mapfmt.MapPackage, []ValidationIssue, error) {
@@ -676,7 +663,7 @@ func synthesizeCandidate(mc *macroCandidate, p GenerateParams, cfg RefineConfig,
 			fordMask[i] = m == 2
 		}
 	}
-	exposeShallowRiverbedSurfaces(tf.Heights, tf.Surfaces, p.Width, p.Height, cfg.WaterLevel, p.Biome, fordMask)
+	exposeShallowRiverbedSurfaces(tf.Heights, tf.Surfaces, p.Width, p.Height, cfg.WaterLevel, p.Biome, fordMask, cfg.ResolvedGameData())
 
 	pkg := &mapfmt.MapPackage{
 		Meta: mapfmt.MapMeta{
@@ -706,129 +693,11 @@ func synthesizeCandidate(mc *macroCandidate, p GenerateParams, cfg RefineConfig,
 	return pkg, issues, bf.HiddenEnclaves
 }
 
-// evaluateRealTerrainFairness runs fast 4u multi-class data-driven Dijkstra (tracked, wheeled, robot
-// loaded from data/files/surfaces.json + physics.json) from HQ0 and HQ1 over the actual synthesized
-// heightmap, water, cliffs, hillslopes, roads, and intact 3D bridges, auditing factory half-count/type
-// parity and competitive travel-time expansion symmetry.
+// evaluateRealTerrainFairness delegates to EvaluateFairness, using live GameData unit speeds,
+// surface multipliers, wading/slope limits, obstacle clearances, power stations, factories,
+// support facilities, and claimable vehicles.
 func evaluateRealTerrainFairness(pkg *mapfmt.MapPackage, cfg RefineConfig) realFairnessReport {
-	if len(pkg.Meta.HQs) < 2 {
-		return realFairnessReport{Score: 1.0, FactoryParity: 1.0, ReachParity: 1.0, FlagParity: 1.0}
-	}
-	var hq0, hq1 vec.Vec2
-	for _, hq := range pkg.Meta.HQs {
-		if hq.Player == 0 {
-			hq0 = hq.Pos
-		} else if hq.Player == 1 {
-			hq1 = hq.Pos
-		}
-	}
-
-	gf := computeMultiClassGeodesicField(
-		pkg.Heights,
-		pkg.Surfaces,
-		pkg.Meta.Bridges,
-		pkg.Meta.Width,
-		pkg.Meta.Height,
-		pkg.Meta.WaterLevel,
-		hq0,
-		hq1,
-		cfg,
-	)
-
-	const tau = 420.0
-	var reach0, reach1 float64
-	var fac0, fac1 []float64
-	var flg0, flg1 []float64
-	var rep realFairnessReport
-	blueVeh, redVeh, blueRob, redRob := 0, 0, 0, 0
-	neutralFlags := 0
-
-	for _, sec := range pkg.Meta.Sectors {
-		if !sec.HasFlag {
-			continue
-		}
-		neutralFlags++
-		t0, t1, ok := gf.SamplePair(sec.FlagPos)
-		if !ok {
-			return realFairnessReport{Score: 0.0, HalfMismatch: 1}
-		}
-		val := 1.0
-		if sec.HasFactory {
-			val = 2.8
-			ft0, ft1, fok := gf.SamplePair(sec.FactoryPos)
-			if !fok {
-				ft0, ft1 = t0, t1
-			}
-			fac0 = append(fac0, ft0)
-			fac1 = append(fac1, ft1)
-			if ft0 < ft1*0.92 {
-				rep.BlueFactories++
-				if sec.FactoryKind == "robot" {
-					blueRob++
-				} else {
-					blueVeh++
-				}
-			} else if ft1 < ft0*0.92 {
-				rep.RedFactories++
-				if sec.FactoryKind == "robot" {
-					redRob++
-				} else {
-					redVeh++
-				}
-			} else {
-				rep.ContestedFactories++
-			}
-		}
-		flg0 = append(flg0, t0)
-		flg1 = append(flg1, t1)
-		reach0 += val * math.Exp(-t0/tau)
-		reach1 += val * math.Exp(-t1/tau)
-	}
-
-	// Zero-factory guard: a playable map with neutral zones should never score 1.0 by omitting factories.
-	if neutralFlags >= 2 && len(fac0) == 0 {
-		return realFairnessReport{Score: 0.0, HalfMismatch: 1}
-	}
-
-	rep.HalfMismatch = absInt(rep.BlueFactories - rep.RedFactories)
-	rep.KindMismatch = absInt(blueVeh-redVeh) + absInt(blueRob-redRob)
-
-	reachParity := vec.Clamp(1.0-math.Abs(reach0-reach1)/math.Max(1e-6, reach0+reach1)*2.4, 0, 1)
-	rep.ReachParity = reachParity
-	sort.Float64s(fac0)
-	sort.Float64s(fac1)
-	facParity := 1.0
-	if len(fac0) > 0 && len(fac1) > 0 {
-		var sd, sb float64
-		for i := 0; i < len(fac0); i++ {
-			diff := math.Abs(fac0[i] - fac1[i])
-			base := 0.5*(fac0[i]+fac1[i]) + 80.0
-			sd += diff
-			sb += base
-			if r := diff / base; r > rep.MaxFacRelDiff {
-				rep.MaxFacRelDiff = r
-			}
-		}
-		facParity = 1.0 - (sd/sb)*2.8 - math.Max(0, rep.MaxFacRelDiff-0.14)*1.6
-	}
-	rep.FactoryParity = vec.Clamp(facParity, 0, 1)
-
-	sort.Float64s(flg0)
-	sort.Float64s(flg1)
-	flgParity := 1.0
-	if len(flg0) > 0 {
-		k := minInt(3, len(flg0))
-		var sd, sb float64
-		for i := 0; i < k; i++ {
-			sd += math.Abs(flg0[i] - flg1[i])
-			sb += 0.5*(flg0[i]+flg1[i]) + 80.0
-		}
-		flgParity = vec.Clamp(1.0-(sd/sb)*2.4, 0, 1)
-	}
-	rep.FlagParity = flgParity
-
-	rep.Score = vec.Clamp(0.32*rep.ReachParity+0.50*rep.FactoryParity+0.18*rep.FlagParity, 0, 1)
-	return rep
+	return EvaluateFairness(pkg, cfg)
 }
 
 func dijkstraRealGrid(costGrid []float64, rw, rh, step int, start vec.Vec2) []float64 {

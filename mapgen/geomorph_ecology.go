@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/vec"
 )
@@ -158,13 +159,7 @@ func buildGeomorphEcology(
 		return gmCellMaxSlope1u(gt.Heights, W, H, int(pos.X), int(pos.Y), 2) <= maxSl
 	}
 
-	// --- 1. Paired Claimable Neutral AbandonedVehicles (from ResolvePowerupSplit) ---
-	targetVeh, _ := ResolvePowerupSplit(p)
-	if targetVeh > 0 {
-		eco.placeAbandonedVehicles(zl, gt, rn, st, targetVeh, cfg, solidHash, inProtected, isDryGentle, rng)
-	}
-
-	// --- 2. Calibrated Battlegrounds, Rusted BattleWrecks & Derelict Checkpoints ---
+	// --- 1. Calibrated Battlegrounds, Rusted BattleWrecks & Derelict Checkpoints ---
 	//   WreckAmount <= 0.02 -> 0 wrecks, 0 barricades
 	//   WreckAmount == 0.50 -> ~50% of zones (every second zone, balanced across halves!)
 	//   WreckAmount >= 0.95 -> 100% of zones + derelict border checkpoints!
@@ -172,14 +167,33 @@ func buildGeomorphEcology(
 		nextObsID = eco.placeBattlegrounds(gh, zl, gt, rn, st, p, cfg, nextObsID, solidHash, inProtected, isOnRoadOrBridge, isDryGentle, rng)
 	}
 
-	// --- 3. Geomorphic Rocks & Multi-Polygon Boulders (RockAmount nonlinear around 0.50 = normal!) ---
+	// --- 2. Geomorphic Rocks & Multi-Polygon Boulders (RockAmount nonlinear around 0.50 = normal!) ---
 	if p.RockAmount > 0.02 {
 		nextObsID = eco.placeRocks(gh, gt, rn, p, cfg, nextObsID, solidHash, inProtected, isOnRoadOrBridge, rng)
 	}
 
-	// --- 4. Habitat-Matched 6-Species Trees + SurfForestFloor Woodland Carpets ---
+	// --- 3. Habitat-Matched 6-Species Trees + SurfForestFloor Woodland Carpets ---
+	var treeHash *gmSpatialHash
 	if p.Vegetation > 0.02 {
-		nextTreeID = eco.placeTreesAndForestFloor(gh, gt, rn, st, p, cfg, nextTreeID, solidHash, inProtected, isOnRoadOrBridge, rng)
+		nextTreeID, treeHash = eco.placeTreesAndForestFloor(gh, gt, rn, st, p, cfg, nextTreeID, solidHash, inProtected, isOnRoadOrBridge, rng)
+	}
+
+	// --- 4. Paired Claimable Neutral AbandonedVehicles (jointly co-optimized AFTER rocks, trees & SurfForestFloor!) ---
+	targetVeh, _ := ResolvePowerupSplit(p)
+	if targetVeh > 0 {
+		vehGF := st.GeodesicField
+		if W*H < 2048*1536 && len(st.HQs) >= 2 {
+			var hq0, hq1 vec.Vec2
+			for _, hq := range st.HQs {
+				if hq.Player == 0 {
+					hq0 = hq.Pos
+				} else if hq.Player == 1 {
+					hq1 = hq.Pos
+				}
+			}
+			vehGF = computeGeodesicFieldFull(gt.Heights, gt.Surfaces, rn.Bridges, eco.Obstacles, eco.Trees, nil, W, H, wl, hq0, hq1, cfg)
+		}
+		eco.placeAbandonedVehicles(zl, gt, rn, st, vehGF, targetVeh, cfg, solidHash, treeHash, inProtected, isDryGentle, rng)
 	}
 
 	// --- 5. 3D Waterside Reeds (marsh/swamp/oxbow/shallow river margins, clear of sandy/rocky beaches) ---
@@ -195,68 +209,152 @@ func buildGeomorphEcology(
 	return eco
 }
 
-// placeAbandonedVehicles places evenly paired intact claimable vehicles using the exact
-// post-road multi-class geodesic field (st.GeodesicField), prioritizing balanced hidden
-// enclaves first and optimally pairing remaining neutral zones by true travel time!
+// placeAbandonedVehicles places evenly paired intact claimable vehicles using the final post-forest/post-rock
+// multi-class geodesic field (vehGF), jointly co-optimizing each (Blue, Red) vehicle pair so both
+// expected logistic claim probabilities and arrival times match tightly!
 func (eco *gmEcology) placeAbandonedVehicles(
 	zl *gmZoneLayout,
 	gt *gmTerrain,
 	rn *gmRoadNetwork,
 	st *gmSettlements,
+	gf *gmGeodesicField,
 	targetVeh int,
 	cfg RefineConfig,
-	solidHash *gmSpatialHash,
+	solidHash, treeHash *gmSpatialHash,
 	inProtected func(vec.Vec2, float64) bool,
 	isDryGentle func(vec.Vec2, float64) bool,
 	rng *splitMixRNG,
 ) {
-	roster := []string{"scout_buggy", "light_tank", "medium_tank", "artillery", "heavy_tank"}
-	gf := st.GeodesicField
+	// Derive claimable vehicle roster sorted ascending by Cost directly from GameData.Units!
+	roster := claimableVehicleRosterFromGameData(cfg.ResolvedGameData())
+	spd := 9.0
+	tBase := 18.0
+	sideRatio := cfg.ResolvedFairnessConfig().SideOwnershipRatio
+	if gf != nil {
+		if gf.MeanSpeedUS > 0 {
+			spd = gf.MeanSpeedUS
+		}
+		if gf.TBaseSec > 0 {
+			tBase = gf.TBaseSec
+		}
+		if gf.SideRatio > 0 && gf.SideRatio < 1.0 {
+			sideRatio = gf.SideRatio
+		}
+	}
 
-	// Picks the valid dry reachable vehicle spot near center whose geodesic arrival time
-	// best matches targetT (side 0=Blue, 1=Red, 2=Contested center).
-	tryPlaceNearTarget := func(center vec.Vec2, minR, maxR float64, vType string, side int, targetT float64) bool {
-		var bestPt vec.Vec2
-		bestScore := math.Inf(1)
-		found := false
-		for tries := 0; tries < 48; tries++ {
-			r := rng.Range(minR, maxR)
-			ang := rng.Range(0, 2*math.Pi)
+	pickTierVehicle := func(minFrac, maxFrac float64) string {
+		if len(roster) == 0 {
+			return "light_tank"
+		}
+		lo := clampInt(int(math.Floor(minFrac*float64(len(roster)))), 0, len(roster)-1)
+		hi := clampInt(int(math.Ceil(maxFrac*float64(len(roster))))-1, lo, len(roster)-1)
+		return roster[lo+rng.Intn(hi-lo+1)]
+	}
+
+	type vehCand struct {
+		pt     vec.Vec2
+		r      float64
+		t0, t1 float64
+	}
+	gatherVehCands := func(center vec.Vec2, minR, maxR float64) []vehCand {
+		var out []vehCand
+		for tries := 0; tries < 72; tries++ {
+			var r, ang float64
+			if tries < 48 {
+				ring := tries / 12
+				slot := tries % 12
+				r = vec.Lerp(minR, maxR, (float64(ring)+0.5)/4.0)
+				ang = float64(slot)*(2.0*math.Pi/12.0) + rng.Range(-0.12, 0.12)
+			} else {
+				r = rng.Range(minR, maxR)
+				ang = rng.Range(0, 2*math.Pi)
+			}
 			pt := center.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
 			if !isDryGentle(pt, cfg.GentleMaxSlope*1.15) || inProtected(pt, 5.0) || solidHash.collides(pt, 3.8, 3.5) {
 				continue
 			}
-			sc := r * 0.1
+			if treeHash != nil && treeHash.collides(pt, 3.2, 2.0) {
+				continue
+			}
+			t0, t1 := pt.Dist(zl.Zones[zl.HQ0].HubPos)/spd, pt.Dist(zl.Zones[zl.HQ1].HubPos)/spd
 			if gf != nil {
-				t0, t1, ok := gf.SamplePair(pt)
+				var ok bool
+				t0, t1, ok = gf.SamplePairEarlySec(pt)
 				if !ok {
 					continue
 				}
-				switch side {
-				case 0:
-					sc = math.Abs(t0-targetT) + 0.12*r
-				case 1:
-					sc = math.Abs(t1-targetT) + 0.12*r
-				default:
-					sc = math.Abs(t0-t1) + 0.12*r
-				}
 			}
-			if !found || sc < bestScore {
-				bestScore = sc
-				bestPt = pt
-				found = true
-			}
+			out = append(out, vehCand{pt: pt, r: r, t0: t0, t1: t1})
 		}
-		if !found {
-			return false
-		}
+		return out
+	}
+
+	commitVeh := func(pt vec.Vec2, vType string) {
 		eco.AbandonedVehicles = append(eco.AbandonedVehicles, mapfmt.VehicleSpec{
 			Type:  vType,
-			Pos:   bestPt,
+			Pos:   pt,
 			Angle: rng.Range(0, 2*math.Pi),
 		})
-		solidHash.add(bestPt, 5.0)
-		st.Protected = append(st.Protected, gmBox2D{Center: bestPt, HalfW: 5.5, HalfH: 5.5})
+		solidHash.add(pt, 5.0)
+		st.Protected = append(st.Protected, gmBox2D{Center: pt, HalfW: 5.5, HalfH: 5.5})
+	}
+
+	// Jointly picks (ptB, ptR) across matched Blue & Red regions so both own arrival times (t0(B) == t1(R))
+	// and contest leads ((t1(B)-t0(B)) == (t0(R)-t1(R))) match tightly!
+	tryPlaceJointPair := func(centerB, centerR vec.Vec2, minR, maxR float64, vType string) bool {
+		candsB := gatherVehCands(centerB, minR, maxR)
+		candsR := gatherVehCands(centerR, minR, maxR)
+		if len(candsB) == 0 || len(candsR) == 0 {
+			return false
+		}
+		bestCost := math.Inf(1)
+		bestB, bestR := -1, -1
+		for bi, cb := range candsB {
+			leadB := cb.t1 - cb.t0
+			for ri, cr := range candsR {
+				if cb.pt.DistSq(cr.pt) < 36.0*36.0 {
+					continue
+				}
+				leadR := cr.t0 - cr.t1
+				cost := 4.4*math.Abs(cb.t0-cr.t1)*spd +
+					2.4*math.Abs(leadB-leadR)*spd +
+					0.04*(cb.r+cr.r)
+				if cb.t0 >= cb.t1*sideRatio {
+					cost += 120.0
+				}
+				if cr.t1 >= cr.t0*sideRatio {
+					cost += 120.0
+				}
+				if cost < bestCost {
+					bestCost = cost
+					bestB = bi
+					bestR = ri
+				}
+			}
+		}
+		if bestB < 0 || bestR < 0 {
+			return false
+		}
+		commitVeh(candsB[bestB].pt, vType)
+		commitVeh(candsR[bestR].pt, vType)
+		return true
+	}
+
+	tryPlaceMidline := func(center vec.Vec2, minR, maxR float64, vType string) bool {
+		cands := gatherVehCands(center, minR, maxR)
+		if len(cands) == 0 {
+			return false
+		}
+		bestI := 0
+		bestCost := math.Inf(1)
+		for i, c := range cands {
+			cost := 4.8*math.Abs(c.t0-c.t1)*spd + 0.05*c.r
+			if cost < bestCost {
+				bestCost = cost
+				bestI = i
+			}
+		}
+		commitVeh(cands[bestI].pt, vType)
 		return true
 	}
 
@@ -270,13 +368,13 @@ func (eco *gmEcology) placeAbandonedVehicles(
 		if gf == nil {
 			continue
 		}
-		t0, t1, ok := gf.SamplePair(enc.Center)
+		t0, t1, ok := gf.SamplePairEarlySec(enc.Center)
 		if !ok {
 			continue
 		}
-		if t0 < t1*0.92 {
+		if t0 < t1*sideRatio {
 			blueEnc = append(blueEnc, encInfo{enc: enc, t0: t0, t1: t1})
-		} else if t1 < t0*0.92 {
+		} else if t1 < t0*sideRatio {
 			redEnc = append(redEnc, encInfo{enc: enc, t0: t0, t1: t1})
 		}
 	}
@@ -286,12 +384,12 @@ func (eco *gmEcology) placeAbandonedVehicles(
 			break
 		}
 		bestRI := -1
-		bestRel := 0.24 // only pair enclaves if arrival times are within 24%
+		bestRel := 0.24
 		for ri, re := range redEnc {
 			if usedRE[ri] {
 				continue
 			}
-			rel := math.Abs(be.t0-re.t1) / (0.5*(be.t0+re.t1) + 80.0)
+			rel := math.Abs(be.t0-re.t1) / (0.5*(be.t0+re.t1) + tBase)
 			if rel < bestRel {
 				bestRel = rel
 				bestRI = ri
@@ -301,18 +399,13 @@ func (eco *gmEcology) placeAbandonedVehicles(
 			continue
 		}
 		re := redEnc[bestRI]
-		sharedT := 0.5 * (be.t0 + re.t1)
-		vType := roster[1+rng.Intn(3)] // light_tank, medium_tank, artillery
-		if tryPlaceNearTarget(be.enc.Center, 12.0, 34.0, vType, 0, sharedT) {
-			if tryPlaceNearTarget(re.enc.Center, 12.0, 34.0, vType, 1, sharedT) {
-				usedRE[bestRI] = true
-			} else {
-				eco.AbandonedVehicles = eco.AbandonedVehicles[:len(eco.AbandonedVehicles)-1]
-			}
+		vType := pickTierVehicle(0.20, 0.85)
+		if tryPlaceJointPair(be.enc.Center, re.enc.Center, 12.0, 42.0, vType) {
+			usedRE[bestRI] = true
 		}
 	}
 
-	// 2. Partition reachable non-HQ zones by true geodesic side and pair optimally by travel time!
+	// 2. Partition reachable non-HQ zones by true geodesic side and jointly pair optimally by travel time!
 	n := len(zl.Zones)
 	zT0 := make([]float64, n)
 	zT1 := make([]float64, n)
@@ -322,24 +415,24 @@ func (eco *gmEcology) placeAbandonedVehicles(
 			continue
 		}
 		if gf != nil {
-			t0, t1, ok := gf.SamplePair(z.HubPos)
+			t0, t1, ok := gf.SamplePairEarlySec(z.HubPos)
 			if !ok {
 				continue
 			}
 			zT0[i], zT1[i] = t0, t1
-			if t0 < t1*0.92 {
+			if t0 < t1*sideRatio {
 				blueZones = append(blueZones, i)
-			} else if t1 < t0*0.92 {
+			} else if t1 < t0*sideRatio {
 				redZones = append(redZones, i)
 			} else {
 				centerZones = append(centerZones, i)
 			}
 		} else {
-			zT0[i] = z.HubPos.Dist(zl.Zones[zl.HQ0].HubPos)
-			zT1[i] = z.HubPos.Dist(zl.Zones[zl.HQ1].HubPos)
-			if zT0[i] < zT1[i]*0.92 {
+			zT0[i] = z.HubPos.Dist(zl.Zones[zl.HQ0].HubPos) / spd
+			zT1[i] = z.HubPos.Dist(zl.Zones[zl.HQ1].HubPos) / spd
+			if zT0[i] < zT1[i]*sideRatio {
 				blueZones = append(blueZones, i)
-			} else if zT1[i] < zT0[i]*0.92 {
+			} else if zT1[i] < zT0[i]*sideRatio {
 				redZones = append(redZones, i)
 			} else {
 				centerZones = append(centerZones, i)
@@ -348,22 +441,17 @@ func (eco *gmEcology) placeAbandonedVehicles(
 	}
 
 	remPairs := (targetVeh - len(eco.AbandonedVehicles)) / 2
-	matched := matchBalancedZonePairs(blueZones, redZones, zT0, zT1, nil, minInt(remPairs, minInt(len(blueZones), len(redZones))))
+	matched := matchBalancedZonePairs(blueZones, redZones, zT0, zT1, nil, minInt(remPairs, minInt(len(blueZones), len(redZones))), tBase)
 	for i, pr := range matched {
 		if len(eco.AbandonedVehicles)+2 > targetVeh {
 			break
 		}
-		vType := roster[rng.Intn(4)]
+		vType := pickTierVehicle(0.0, 0.80)
 		if i == 0 {
-			vType = roster[rng.Intn(2)] // early scout_buggy or light_tank
+			vType = pickTierVehicle(0.0, 0.45)
 		}
 		bi, ri := pr[0], pr[1]
-		sharedT := 0.5 * (zT0[bi] + zT1[ri])
-		if tryPlaceNearTarget(zl.Zones[bi].HubPos, 18.0, 62.0, vType, 0, sharedT) {
-			if !tryPlaceNearTarget(zl.Zones[ri].HubPos, 18.0, 62.0, vType, 1, sharedT) {
-				eco.AbandonedVehicles = eco.AbandonedVehicles[:len(eco.AbandonedVehicles)-1]
-			}
-		}
+		tryPlaceJointPair(zl.Zones[bi].HubPos, zl.Zones[ri].HubPos, 18.0, 74.0, vType)
 	}
 	// If odd target or remaining quota and contested central zones exist, place heavy armor centrally on t0==t1.
 	sort.Slice(centerZones, func(i, j int) bool {
@@ -373,9 +461,48 @@ func (eco *gmEcology) placeAbandonedVehicles(
 		if len(eco.AbandonedVehicles) >= targetVeh {
 			break
 		}
-		vType := roster[2+rng.Intn(3)]
-		tryPlaceNearTarget(zl.Zones[ci].HubPos, 18.0, 58.0, vType, 2, 0)
+		vType := pickTierVehicle(0.45, 1.0)
+		tryPlaceMidline(zl.Zones[ci].HubPos, 16.0, 68.0, vType)
 	}
+}
+
+func claimableVehicleRosterFromGameData(gd *data.GameData) []string {
+	if gd == nil || len(gd.Units.Units) == 0 {
+		return []string{"scout_buggy", "light_tank", "medium_tank", "artillery", "heavy_tank"}
+	}
+	type item struct {
+		key  string
+		cost float64
+	}
+	var vehs []item
+	for k, u := range gd.Units.Units {
+		if u.Static || u.Robot || u.IsEngineer || u.Weapon == "" {
+			continue
+		}
+		// Prefer standard battlefield vehicles up to Heavy Tank tier (exclude ultra-long-range siege unless no others exist).
+		if u.Cost > 1350 {
+			continue
+		}
+		vehs = append(vehs, item{key: k, cost: u.Cost})
+	}
+	if len(vehs) == 0 {
+		for k, u := range gd.Units.Units {
+			if !u.Static && !u.IsEngineer {
+				vehs = append(vehs, item{key: k, cost: u.Cost})
+			}
+		}
+	}
+	sort.Slice(vehs, func(i, j int) bool {
+		if math.Abs(vehs[i].cost-vehs[j].cost) > 1e-6 {
+			return vehs[i].cost < vehs[j].cost
+		}
+		return vehs[i].key < vehs[j].key
+	})
+	out := make([]string, len(vehs))
+	for i, v := range vehs {
+		out[i] = v.key
+	}
+	return out
 }
 
 // placeBattlegrounds places calibrated rusted BattleWrecks and defensive barricades/tank-traps
@@ -399,7 +526,7 @@ func (eco *gmEcology) placeBattlegrounds(
 	isDryGentle func(vec.Vec2, float64) bool,
 	rng *splitMixRNG,
 ) int {
-	wreckRoster := []string{"scout_buggy", "light_tank", "medium_tank", "artillery", "heavy_tank"}
+	wreckRoster := claimableVehicleRosterFromGameData(cfg.ResolvedGameData())
 	hq0 := zl.Zones[zl.HQ0].HubPos
 	hq1 := zl.Zones[zl.HQ1].HubPos
 	mapMid := hq0.Lerp(hq1, 0.5)
@@ -773,7 +900,7 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 	inProtected func(vec.Vec2, float64) bool,
 	isOnRoadOrBridge func(vec.Vec2, int) bool,
 	rng *splitMixRNG,
-) int {
+) (int, *gmSpatialHash) {
 	W, H := gt.W, gt.H
 	sw, sh := gt.SW, gt.SH
 	wl := gt.WaterLevel
@@ -1051,7 +1178,7 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 		eco.paintGeomorphForestFloorFromCanopy(gt, rn, seedForest)
 	}
 
-	return nextTreeID
+	return nextTreeID, treeHash
 }
 
 // paintGeomorphForestFloorFromCanopy accumulates a smooth 2u living-canopy cover field over all

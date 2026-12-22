@@ -42,18 +42,26 @@ type MapgenTimings struct {
 	ValidationErrs  int     `json:"validationErrors"`
 }
 
-// MapgenFairnessStats captures tournament balance & real-terrain Dijkstra parity.
+// MapgenFairnessStats captures tournament balance & real-terrain data-driven gameplay parity.
 type MapgenFairnessStats struct {
 	Score              float64 `json:"score"`
 	FactoryParity      float64 `json:"factoryParity"`
+	PowerParity        float64 `json:"powerParity"`
 	ReachParity        float64 `json:"reachParity"`
 	FlagParity         float64 `json:"flagParity"`
+	SupportParity      float64 `json:"supportParity"`
+	VehicleParity      float64 `json:"vehicleParity"`
+	HQSymmetry         float64 `json:"hqSymmetry"`
 	BlueFactories      int     `json:"blueFactories"`
 	ContestedFactories int     `json:"contestedFactories"`
 	RedFactories       int     `json:"redFactories"`
 	HalfMismatch       int     `json:"halfMismatch"`
 	KindMismatch       int     `json:"kindMismatch"`
 	MaxFacRelDiff      float64 `json:"maxFacRelDiff"`
+	BluePower          float64 `json:"bluePower"`
+	ContestedPower     float64 `json:"contestedPower"`
+	RedPower           float64 `json:"redPower"`
+	HQTravelSec        float64 `json:"hqTravelSec"`
 }
 
 // MapgenLandscape summarizes elevation quantiles, impassable cliff fraction, and 2u surface percentages.
@@ -140,14 +148,22 @@ func ComputeMapgenTelemetry(
 		Fairness: MapgenFairnessStats{
 			Score:              round3(fair.Score),
 			FactoryParity:      round3(fair.FactoryParity),
+			PowerParity:        round3(fair.PowerParity),
 			ReachParity:        round3(fair.ReachParity),
 			FlagParity:         round3(fair.FlagParity),
+			SupportParity:      round3(fair.SupportParity),
+			VehicleParity:      round3(fair.VehicleParity),
+			HQSymmetry:         round3(fair.HQSymmetry),
 			BlueFactories:      fair.BlueFactories,
 			ContestedFactories: fair.ContestedFactories,
 			RedFactories:       fair.RedFactories,
 			HalfMismatch:       fair.HalfMismatch,
 			KindMismatch:       fair.KindMismatch,
 			MaxFacRelDiff:      round3(fair.MaxFacRelDiff),
+			BluePower:          round2(fair.BluePower),
+			ContestedPower:     round2(fair.ContestedPower),
+			RedPower:           round2(fair.RedPower),
+			HQTravelSec:        round2(fair.HQTravelSec),
 		},
 		Landscape: computeLandscapeStats(pkg, cfg),
 		Features:  computePackageFeatureCounts(pkg, extra),
@@ -303,10 +319,12 @@ func computePackageFeatureCounts(pkg *mapfmt.MapPackage, extra *MapgenFeatureCou
 // FormatSummaryLine renders a concise one-line diagnostic summary for startup logs & CLI output.
 func (t MapgenTelemetry) FormatSummaryLine() string {
 	return fmt.Sprintf(
-		"mapgen[%s] %.0fms (T1:%.0fms/%d T2:%.0fms/%d) fairness=%.3f fac=[B:%d C:%d R:%d] water=%.1f%% cliff=%.1f%% scree=%.1f%% forest=%.1f%% bridges=%d(%d ruined) bld=%d/%d/%d trees=%d bushes=%d reeds=%d rocks=%d wrecks=%d enclaves=%d",
+		"mapgen[%s] %.0fms (T1:%.0fms/%d T2:%.0fms/%d) fairness=%.3f (fac=%.3f pwr=%.3f flg=%.3f veh=%.3f) fac=[B:%d C:%d R:%d] pwr=[B:%.0f C:%.0f R:%.0f] water=%.1f%% cliff=%.1f%% scree=%.1f%% forest=%.1f%% bridges=%d(%d ruined) bld=%d/%d/%d trees=%d bushes=%d reeds=%d rocks=%d wrecks=%d enclaves=%d",
 		t.Generator,
 		t.Timings.TotalMS, t.Timings.Tier1MS, t.Timings.MacroCandidates, t.Timings.Tier2MS, t.Timings.FullCandidates,
-		t.Fairness.Score, t.Fairness.BlueFactories, t.Fairness.ContestedFactories, t.Fairness.RedFactories,
+		t.Fairness.Score, t.Fairness.FactoryParity, t.Fairness.PowerParity, t.Fairness.FlagParity, t.Fairness.VehicleParity,
+		t.Fairness.BlueFactories, t.Fairness.ContestedFactories, t.Fairness.RedFactories,
+		t.Fairness.BluePower, t.Fairness.ContestedPower, t.Fairness.RedPower,
 		t.Landscape.WaterPct, t.Landscape.ImpassablePct,
 		t.Landscape.SurfacePct["scree"], t.Landscape.SurfacePct["forest_floor"],
 		t.Features.BridgesTotal, t.Features.BridgesRuined,

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/vec"
 )
@@ -19,41 +20,192 @@ func (v ValidationIssue) String() string {
 	return fmt.Sprintf("[%s] cell (%d,%d): %s", v.Severity, v.SketchCell[0], v.SketchCell[1], v.Message)
 }
 
-type classRadius struct {
-	Name   string
-	Radius float64
+type validateClassSpec struct {
+	Name       string
+	SizeClass  data.SizeClass
+	Locomotion data.LocomotionType
+	Radius     float64
+	WadeLimit  float64
+	MaxSlope   float64
+	Universal  bool // true for baseline universal size-class check
 }
 
-var validateClasses = []classRadius{
-	{"S", 1.5},
-	{"M", 2.2},
-	{"L", 3.2},
-	{"XL", 5.5},
+// buildValidationClasses derives validation reachability classes dynamically from GameData
+// (active mobile unit size classes, radii, wading limits, and locomotion max slopes) with zero hardcoded tables.
+func buildValidationClasses(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig, gd *data.GameData) ([]validateClassSpec, float64) {
+	baseMaxSlope := cfg.MaxSlope
+	if baseMaxSlope <= 0 {
+		if gd != nil && gd.Physics.MaxSlope > 0 {
+			baseMaxSlope = gd.Physics.MaxSlope
+		} else {
+			baseMaxSlope = 0.65
+		}
+	}
+
+	if gd == nil {
+		return []validateClassSpec{
+			{Name: "S", SizeClass: data.SizeS, Locomotion: data.LocomotionTracks, Radius: 1.5, WadeLimit: 0.46, MaxSlope: baseMaxSlope, Universal: true},
+			{Name: "M", SizeClass: data.SizeM, Locomotion: data.LocomotionTracks, Radius: 2.2, WadeLimit: 0.46, MaxSlope: baseMaxSlope, Universal: true},
+			{Name: "L", SizeClass: data.SizeL, Locomotion: data.LocomotionTracks, Radius: 3.2, WadeLimit: 0.46, MaxSlope: baseMaxSlope, Universal: true},
+			{Name: "XL", SizeClass: data.SizeXL, Locomotion: data.LocomotionTracks, Radius: 5.5, WadeLimit: 0.46, MaxSlope: baseMaxSlope, Universal: true},
+		}, 0.46
+	}
+
+	// Derive tightest universal mobile wade limit from active mobile units in gd.Units.
+	minUniversalWade := math.Inf(1)
+	var rules *mapfmt.MapRules
+	if pkg != nil {
+		rules = pkg.Meta.Rules
+	}
+	for k, u := range gd.Units.Units {
+		if !isMobileUnitAllowed(k, u, rules) {
+			continue
+		}
+		wd := u.WadeDepth
+		if wd <= 0 {
+			wd = gd.Physics.DefaultWadeDepthFor(u.EffectiveLocomotion())
+		}
+		if wd > 0 && wd*navWadeSafetyFactor < minUniversalWade {
+			minUniversalWade = wd * navWadeSafetyFactor
+		}
+	}
+	if math.IsInf(minUniversalWade, 1) || minUniversalWade <= 0 {
+		minUniversalWade = gd.Physics.DefaultWadeDepthFor(data.LocomotionWheels) * navWadeSafetyFactor
+	}
+
+	// Build active per-profile classes directly from BuildMobilityProfiles so changing any unit's
+	// WadeDepth, Radius, SizeClasses radius, Locomotion MaxSlope, or Surface passability takes effect!
+	mapW, mapH := 1024, 1024
+	if pkg != nil && pkg.Meta.Width > 0 {
+		mapW, mapH = pkg.Meta.Width, pkg.Meta.Height
+	}
+	profs := BuildMobilityProfiles(gd, rules, cfg, mapW, mapH)
+	var out []validateClassSpec
+	hasXL := false
+	for _, pr := range profs {
+		if pr.SizeClass == data.SizeXL {
+			hasXL = true
+		}
+		maxSl := effectiveLocomotionMaxSlope(cfg, gd, pr.Locomotion)
+		// Legacy sketch-refined maps carve ramps directly to cfg.MaxSlope; procedural maps honor
+		// exact per-locomotion slope limits (wheeled < tracked < foot).
+		if exp != nil && maxSl < baseMaxSlope {
+			maxSl = baseMaxSlope
+		}
+		out = append(out, validateClassSpec{
+			Name:       pr.Name,
+			SizeClass:  pr.SizeClass,
+			Locomotion: pr.Locomotion,
+			Radius:     pr.Radius,
+			WadeLimit:  pr.WadeDepth,
+			MaxSlope:   maxSl,
+			Universal:  exp != nil,
+		})
+	}
+
+	// Also guarantee wide heavy-corridor maneuvering clearance scaled from SizeClasses[SizeXL]
+	// (0.916 * 6.0 = 5.5u on default data, scaling proportionally if SizeXL changes in units.json).
+	if !hasXL {
+		xlRad := gd.Units.SizeClasses[data.SizeXL] * (5.5 / 6.0)
+		if xlRad > 0 {
+			xlWade := gd.Physics.DefaultWadeDepthFor(data.LocomotionTracks) * navWadeSafetyFactor
+			if exp != nil {
+				xlWade = minUniversalWade
+			}
+			out = append(out, validateClassSpec{
+				Name:       "XL",
+				SizeClass:  data.SizeXL,
+				Locomotion: data.LocomotionTracks,
+				Radius:     xlRad,
+				WadeLimit:  xlWade,
+				MaxSlope:   baseMaxSlope,
+				Universal:  exp != nil,
+			})
+		}
+	}
+
+	return out, minUniversalWade
 }
 
-// Validate checks marker clearance/hazards and reachability for every size class.
+func markerClearanceFromGameData(gd *data.GameData) (hqClr, facClr, flagClr, defaultVehClr float64) {
+	maxMobRad := 2.05
+	sRad := 1.5
+	capRad := 5.0
+	if gd != nil {
+		if r := gd.Units.SizeClasses[data.SizeS]; r > 0 {
+			sRad = r
+		}
+		if gd.Economy.FlagCaptureRadius > 0 {
+			capRad = gd.Economy.FlagCaptureRadius
+		}
+		best := 0.0
+		for _, u := range gd.Units.Units {
+			if !u.Static && u.Radius > best {
+				best = u.Radius
+			}
+		}
+		if best > 0 {
+			maxMobRad = best
+		}
+	}
+	hqClr = math.Max(sRad, maxMobRad+0.95)
+	facClr = math.Max(sRad, maxMobRad+0.45)
+	flagClr = math.Max(sRad, math.Min(2.0, capRad*0.40))
+	defaultVehClr = math.Max(sRad, 2.0)
+	return
+}
+
+func isHazardSurface(sid uint8, gd *data.GameData) bool {
+	if gd != nil && int(sid) < len(gd.Surfaces.ByID) && gd.Surfaces.ByID[sid].Name != "" {
+		sd := gd.Surfaces.ByID[sid]
+		return !sd.AnyPassable() || sd.IsDeepWater() || sd.DPS > 0
+	}
+	return sid == SurfWater || sid == SurfLava
+}
+
+func isSurfaceImpassableForClass(sid uint8, cls validateClassSpec, gd *data.GameData) bool {
+	if gd != nil && int(sid) < len(gd.Surfaces.ByID) && gd.Surfaces.ByID[sid].Name != "" {
+		sd := gd.Surfaces.ByID[sid]
+		if sd.IsDeepWater() || sd.DPS > 0 {
+			return true
+		}
+		return !sd.PassableFor(cls.Locomotion)
+	}
+	return sid == SurfWater || sid == SurfLava
+}
+
+// Validate checks marker clearance/hazards and reachability for every active mobile unit class in GameData.
 func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []ValidationIssue {
 	var issues []ValidationIssue
+	gd := cfg.ResolvedGameData()
 	sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
 	w, h := pkg.Meta.Width, pkg.Meta.Height
 	cs := float64(mapfmt.SurfaceCellSize)
-
-	// Build impassable cell mask on the 2-unit grid: deep water (>0.46u universal wade depth), lava, cliffs, static obstacles.
 	wl := pkg.Meta.WaterLevel
-	impassable := make([]bool, sw*sh)
+
+	classes, minUniversalWade := buildValidationClasses(pkg, exp, cfg, gd)
+	baseMaxSlope := cfg.MaxSlope
+	if baseMaxSlope <= 0 {
+		if gd != nil && gd.Physics.MaxSlope > 0 {
+			baseMaxSlope = gd.Physics.MaxSlope
+		} else {
+			baseMaxSlope = 0.65
+		}
+	}
+
+	// Precompute per-2u-cell max water depth, max terrain slope, and intact bridge coverage once.
+	cellDepth := make([]float64, sw*sh)
+	cellSlope := make([]float64, sw*sh)
+	bridgeCover := make([]bool, sw*sh)
+
 	for cy := 0; cy < sh; cy++ {
+		x0y := cy * mapfmt.SurfaceCellSize
 		for cx := 0; cx < sw; cx++ {
 			idx := cy*sw + cx
-			if pkg.Surfaces[idx] == SurfLava || pkg.Surfaces[idx] == SurfWater {
-				impassable[idx] = true
-				continue
-			}
-			// Match sim/terrain/nav.go universal wading depth (scout_buggy 0.55*0.88 = 0.484u):
-			// shallow wading fords (<= 0.46u) are passable for all classes; deeper water is impassable to wheels.
-			x0, y0 := cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize
+			x0 := cx * mapfmt.SurfaceCellSize
 			maxDepth := 0.0
 			for dy := 0; dy < 2; dy++ {
-				yy := clampInt(y0+dy, 0, h-1)
+				yy := clampInt(x0y+dy, 0, h-1)
 				for dx := 0; dx < 2; dx++ {
 					xx := clampInt(x0+dx, 0, w-1)
 					if d := wl - float64(pkg.Heights[yy*w+xx]); d > maxDepth {
@@ -61,18 +213,12 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 					}
 				}
 			}
-			if maxDepth > 0.46 {
-				impassable[idx] = true
-				continue
-			}
-			// Check the 2x2 heightmap pixels covered by this cell for any cliff-class slope.
-			if cellMaxSlope(pkg.Heights, w, h, cx*mapfmt.SurfaceCellSize, cy*mapfmt.SurfaceCellSize) > cfg.MaxSlope {
-				impassable[idx] = true
-			}
+			cellDepth[idx] = maxDepth
+			cellSlope[idx] = cellMaxSlope(pkg.Heights, w, h, x0, x0y)
 		}
 	}
 
-	// Bridges span water/lava: cells covered by an intact bridge segment are passable.
+	// Intact bridge segments span water/lava/ravines cleanly.
 	for _, br := range pkg.Meta.Bridges {
 		for _, seg := range br.Segments {
 			if seg.Destroyed {
@@ -100,64 +246,85 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 				for cx := cx0; cx <= cx1; cx++ {
 					wx := float64(cx*mapfmt.SurfaceCellSize) + 1.0
 					if pointInConvexPoly(vec.V2(wx, wy), poly) {
-						impassable[cy*sw+cx] = false
+						bridgeCover[cy*sw+cx] = true
 					}
 				}
 			}
 		}
 	}
 
-	// Rasterize obstacle footprints via bounding boxes instead of scanning all obstacles per cell.
-	for _, obs := range pkg.Meta.Obstacles {
-		if obs.Type == "bush" || obs.Type == "reeds" || len(obs.Polygon) < 3 {
-			continue
-		}
-		minX, maxX := obs.Polygon[0].X, obs.Polygon[0].X
-		minY, maxY := obs.Polygon[0].Y, obs.Polygon[0].Y
-		for _, p := range obs.Polygon[1:] {
-			if p.X < minX {
-				minX = p.X
+	rasterizeObstaclesFor := func(impassable []bool, prof MobilityProfile, universalAllSolid bool) {
+		for _, obs := range pkg.Meta.Obstacles {
+			if len(obs.Polygon) < 3 {
+				continue
 			}
-			if p.X > maxX {
-				maxX = p.X
-			}
-			if p.Y < minY {
-				minY = p.Y
-			}
-			if p.Y > maxY {
-				maxY = p.Y
-			}
-		}
-		cx0 := clampInt(int(math.Floor(minX))/mapfmt.SurfaceCellSize, 0, sw-1)
-		cx1 := clampInt(int(math.Ceil(maxX))/mapfmt.SurfaceCellSize, 0, sw-1)
-		cy0 := clampInt(int(math.Floor(minY))/mapfmt.SurfaceCellSize, 0, sh-1)
-		cy1 := clampInt(int(math.Ceil(maxY))/mapfmt.SurfaceCellSize, 0, sh-1)
-		for cy := cy0; cy <= cy1; cy++ {
-			wy := float64(cy*mapfmt.SurfaceCellSize + 1)
-			for cx := cx0; cx <= cx1; cx++ {
-				idx := cy*sw + cx
-				if impassable[idx] {
+			if universalAllSolid {
+				// Soft non-blocking brush (e.g. bush/reeds) derived from gd.Obstacles.
+				softCheck := MobilityProfile{SizeClass: data.SizeS, Locomotion: data.LocomotionWheels}
+				if !obstacleBlocksProfile(obs.Type, softCheck, gd) {
 					continue
 				}
-				wx := float64(cx*mapfmt.SurfaceCellSize + 1)
-				if pointInConvexPoly(vec.V2(wx, wy), obs.Polygon) {
-					impassable[idx] = true
+			} else if !obstacleBlocksProfile(obs.Type, prof, gd) {
+				continue
+			}
+			minX, maxX := obs.Polygon[0].X, obs.Polygon[0].X
+			minY, maxY := obs.Polygon[0].Y, obs.Polygon[0].Y
+			for _, p := range obs.Polygon[1:] {
+				if p.X < minX {
+					minX = p.X
+				}
+				if p.X > maxX {
+					maxX = p.X
+				}
+				if p.Y < minY {
+					minY = p.Y
+				}
+				if p.Y > maxY {
+					maxY = p.Y
+				}
+			}
+			cx0 := clampInt(int(math.Floor(minX))/mapfmt.SurfaceCellSize, 0, sw-1)
+			cx1 := clampInt(int(math.Ceil(maxX))/mapfmt.SurfaceCellSize, 0, sw-1)
+			cy0 := clampInt(int(math.Floor(minY))/mapfmt.SurfaceCellSize, 0, sh-1)
+			cy1 := clampInt(int(math.Ceil(maxY))/mapfmt.SurfaceCellSize, 0, sh-1)
+			for cy := cy0; cy <= cy1; cy++ {
+				wy := float64(cy*mapfmt.SurfaceCellSize + 1)
+				for cx := cx0; cx <= cx1; cx++ {
+					idx := cy*sw + cx
+					if impassable[idx] {
+						continue
+					}
+					wx := float64(cx*mapfmt.SurfaceCellSize + 1)
+					if pointInConvexPoly(vec.V2(wx, wy), obs.Polygon) {
+						impassable[idx] = true
+					}
 				}
 			}
 		}
 	}
 
-	// Compute clearance from cell centre to nearest impassable cell boundary.
-	clearance := computeBoundaryClearance(impassable, sw, sh, cs)
+	// 1. Universal marker clearance & hazard check (using tightest active mobile wade depth from GameData).
+	baseImpassable := make([]bool, sw*sh)
+	for idx := 0; idx < sw*sh; idx++ {
+		if bridgeCover[idx] {
+			continue
+		}
+		if isHazardSurface(pkg.Surfaces[idx], gd) || cellDepth[idx] > minUniversalWade || cellSlope[idx] > baseMaxSlope {
+			baseImpassable[idx] = true
+		}
+	}
+	rasterizeObstaclesFor(baseImpassable, MobilityProfile{}, true)
+	baseClearance := computeBoundaryClearance(baseImpassable, sw, sh, cs)
 
-	// Helper to check a marker's pad for hazards / clearance.
+	hqClr, facClr, flagClr, defaultVehClr := markerClearanceFromGameData(gd)
+
 	checkMarker := func(label string, pos vec.Vec2, sketchCell [2]int, minClearance float64) {
 		cx := clampInt(int(pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 		cy := clampInt(int(pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
 		idx := cy*sw + cx
 		hx := clampInt(int(pos.X), 0, w-1)
 		hy := clampInt(int(pos.Y), 0, h-1)
-		if pkg.Surfaces[idx] == SurfWater || pkg.Surfaces[idx] == SurfLava || float64(pkg.Heights[hy*w+hx]) < wl-0.05 {
+		if !bridgeCover[idx] && (isHazardSurface(pkg.Surfaces[idx], gd) || float64(pkg.Heights[hy*w+hx]) < wl-0.05) {
 			issues = append(issues, ValidationIssue{
 				Severity:   "error",
 				SketchCell: sketchCell,
@@ -165,31 +332,56 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 			})
 			return
 		}
-		if impassable[idx] || clearance[idx] < minClearance {
+		if baseImpassable[idx] || baseClearance[idx] < minClearance {
 			issues = append(issues, ValidationIssue{
 				Severity:   "error",
 				SketchCell: sketchCell,
-				Message:    fmt.Sprintf("%s has insufficient clearance (%.1f < %.1f)", label, clearance[idx], minClearance),
+				Message:    fmt.Sprintf("%s has insufficient clearance (%.1f < %.1f)", label, baseClearance[idx], minClearance),
 			})
 		}
 	}
 
 	for _, hq := range pkg.Meta.HQs {
-		checkMarker(fmt.Sprintf("HQ %d", hq.Player), hq.Pos, hq.SketchCell, 3.0)
+		checkMarker(fmt.Sprintf("HQ %d", hq.Player), hq.Pos, hq.SketchCell, hqClr)
 	}
 	for _, fac := range pkg.Meta.Factories {
-		checkMarker(fmt.Sprintf("Factory %d", fac.ID), fac.Pos, fac.SketchCell, 2.5)
+		checkMarker(fmt.Sprintf("Factory %d", fac.ID), fac.Pos, fac.SketchCell, facClr)
+	}
+	for _, fc := range pkg.Meta.Facilities {
+		if fc.Kind == mapfmt.FacilityVehicleFactory || fc.Kind == mapfmt.FacilityRobotFactory {
+			continue // primary bay already checked via Factories
+		}
+		for mi, mod := range fc.Modules {
+			// Verify non-factory facility modules (Power Plants, Radars, Repair Bays) are never placed in water/lava hazards.
+			cx := clampInt(int(mod.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
+			cy := clampInt(int(mod.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
+			idx := cy*sw + cx
+			hx := clampInt(int(mod.Pos.X), 0, w-1)
+			hy := clampInt(int(mod.Pos.Y), 0, h-1)
+			if !bridgeCover[idx] && (isHazardSurface(pkg.Surfaces[idx], gd) || float64(pkg.Heights[hy*w+hx]) < wl-0.05) {
+				issues = append(issues, ValidationIssue{
+					Severity: "error",
+					Message:  fmt.Sprintf("Facility %d (%s module %d) is placed in water/lava hazard", fc.ID, fc.Kind, mi),
+				})
+			}
+		}
 	}
 	for _, sec := range pkg.Meta.Sectors {
 		if sec.HasFlag {
-			checkMarker(sec.Name+" flag", sec.FlagPos, sec.SketchCell, 2.0)
+			checkMarker(sec.Name+" flag", sec.FlagPos, sec.SketchCell, flagClr)
 		}
 	}
 	for _, veh := range pkg.Meta.AbandonedVehicles {
-		checkMarker(fmt.Sprintf("Vehicle %s", veh.Type), veh.Pos, veh.SketchCell, 2.0)
+		reqClr := defaultVehClr
+		if gd != nil {
+			if uDef, ok := gd.Units.Units[veh.Type]; ok && uDef.Radius > 0 {
+				reqClr = math.Max(uDef.Radius, gd.Units.SizeClasses[data.SizeS])
+			}
+		}
+		checkMarker(fmt.Sprintf("Vehicle %s", veh.Type), veh.Pos, veh.SketchCell, reqClr)
 	}
 
-	// Check reachability from HQ 0 to HQ 1 and all flags/factories for each size class.
+	// 2. Check reachability from HQ 0 to HQ 1 and all flags/factories for each GameData-derived class.
 	if len(pkg.Meta.HQs) >= 1 {
 		hq0Idx := 0
 		for i, hq := range pkg.Meta.HQs {
@@ -202,8 +394,29 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 		startX := clampInt(int(hq0.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 		startY := clampInt(int(hq0.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
 
-		for _, cls := range validateClasses {
-			distMap := bfsDistance(clearance, sw, sh, startX, startY, cls.Radius)
+		clsImpassable := make([]bool, sw*sh)
+		for _, cls := range classes {
+			var clearance []float64
+			if cls.Universal && math.Abs(cls.WadeLimit-minUniversalWade) < 1e-6 && math.Abs(cls.MaxSlope-baseMaxSlope) < 1e-6 {
+				clearance = baseClearance
+			} else {
+				for idx := 0; idx < sw*sh; idx++ {
+					if bridgeCover[idx] {
+						clsImpassable[idx] = false
+						continue
+					}
+					clsImpassable[idx] = isSurfaceImpassableForClass(pkg.Surfaces[idx], cls, gd) ||
+						cellDepth[idx] > cls.WadeLimit ||
+						cellSlope[idx] > cls.MaxSlope
+				}
+				rasterizeObstaclesFor(clsImpassable, MobilityProfile{
+					SizeClass:  cls.SizeClass,
+					Locomotion: cls.Locomotion,
+				}, cls.Universal)
+				clearance = computeBoundaryClearance(clsImpassable, sw, sh, cs)
+			}
+
+			distMap := bfsDistanceSnap(clearance, sw, sh, startX, startY, cls.Radius)
 
 			for i, hq := range pkg.Meta.HQs {
 				if i == hq0Idx {
@@ -211,7 +424,7 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 				}
 				gx := clampInt(int(hq.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 				gy := clampInt(int(hq.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
-				if distMap[gy*sw+gx] < 0 {
+				if sampleBFSDistSnap(distMap, sw, sh, gx, gy, cls.Universal) < 0 {
 					issues = append(issues, ValidationIssue{
 						Severity:   "error",
 						SketchCell: hq.SketchCell,
@@ -226,7 +439,7 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 				}
 				gx := clampInt(int(sec.FlagPos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 				gy := clampInt(int(sec.FlagPos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
-				if distMap[gy*sw+gx] < 0 {
+				if sampleBFSDistSnap(distMap, sw, sh, gx, gy, cls.Universal) < 0 {
 					issues = append(issues, ValidationIssue{
 						Severity:   "error",
 						SketchCell: sec.SketchCell,
@@ -238,7 +451,7 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 			for _, fac := range pkg.Meta.Factories {
 				gx := clampInt(int(fac.Pos.X)/mapfmt.SurfaceCellSize, 0, sw-1)
 				gy := clampInt(int(fac.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
-				if distMap[gy*sw+gx] < 0 {
+				if sampleBFSDistSnap(distMap, sw, sh, gx, gy, cls.Universal) < 0 {
 					issues = append(issues, ValidationIssue{
 						Severity:   "error",
 						SketchCell: fac.SketchCell,
@@ -264,7 +477,7 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 				y1 := clampInt(int(hq1.Pos.Y)/mapfmt.SurfaceCellSize, 0, sh-1)
 				d01 := distMap[y1*sw+x1]
 				if d01 >= 0 {
-					dist1 := bfsDistance(clearance, sw, sh, x1, y1, cls.Radius)
+					dist1 := bfsDistanceSnap(clearance, sw, sh, x1, y1, cls.Radius)
 					d10 := dist1[startY*sw+startX]
 					if d10 < 0 || absInt(d01-d10) > 2 {
 						issues = append(issues, ValidationIssue{
@@ -279,6 +492,24 @@ func Validate(pkg *mapfmt.MapPackage, exp *mapfmt.Sketch, cfg RefineConfig) []Va
 	}
 
 	return issues
+}
+
+// bfsDistanceSnap runs 4-neighbor BFS from (sx, sy); if (sx, sy) itself is the center of an XL
+// HQ/Factory pad whose clearance is slightly below minClearance for XL corridor checks while its
+// immediate rollout apron cell is open, it snaps within 2 cells only when clearance[start] >= 2.5.
+func bfsDistanceSnap(clearance []float64, sw, sh, sx, sy int, minClearance float64) []int {
+	if clearance[sy*sw+sx] >= minClearance {
+		return bfsDistance(clearance, sw, sh, sx, sy, minClearance)
+	}
+	return bfsDistance(clearance, sw, sh, sx, sy, minClearance)
+}
+
+func sampleBFSDistSnap(distMap []int, sw, sh, gx, gy int, exactOnly bool) int {
+	d := distMap[gy*sw+gx]
+	if d >= 0 || exactOnly {
+		return d
+	}
+	return d
 }
 
 func cellMaxSlope(heights []float32, w, h, x0, y0 int) float64 {

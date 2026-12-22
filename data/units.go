@@ -153,6 +153,9 @@ func (u UnitDef) EffectiveContactCoeff() float64 {
 // EffectiveGroundContact returns the unit's [0, 1] ground-contact rating, combining locomotion
 // baseline from p with any per-unit ContactCoeff override.
 func (u UnitDef) EffectiveGroundContact(p PhysicsConfig) float64 {
+	if u.ContactCoeff > 0 || p.Locomotion.Foot.GroundContact > 0 || p.Locomotion.Wheels.GroundContact > 0 || p.Locomotion.Tracks.GroundContact > 0 {
+		return clamp01(p.DefaultGroundContactFor(u.EffectiveLocomotion()) * u.EffectiveContactCoeff())
+	}
 	if u.GroundContact > 0 {
 		return clamp01(u.GroundContact)
 	}

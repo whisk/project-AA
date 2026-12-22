@@ -131,6 +131,21 @@ func (s SurfaceDef) SpeedFor(loc LocomotionType) float64 {
 	return s.Speed.For(loc)
 }
 
+// SetExplicitSpeed overrides this surface with an explicit per-locomotion speed table
+// (for example, setting Wheels = 0 to make a surface impassable to wheeled vehicles).
+func (s *SurfaceDef) SetExplicitSpeed(sp SurfaceSpeed) {
+	s.Speed = sp
+	s.explicitSpeed = true
+	s.derivedSpeed = false
+}
+
+// UseDerivedSpeed clears any explicit speed override so Revalidate computes speeds
+// physically from (Roughness, Softness, Friction) and locomotion GroundContact/BumpHandling.
+func (s *SurfaceDef) UseDerivedSpeed() {
+	s.explicitSpeed = false
+	s.derivedSpeed = true
+}
+
 // PassableFor reports whether locomotion type loc has non-zero speed on surface s.
 func (s SurfaceDef) PassableFor(loc LocomotionType) bool {
 	return s.Speed.For(loc) > 0

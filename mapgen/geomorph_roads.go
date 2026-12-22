@@ -140,7 +140,7 @@ func buildGeomorphRoads(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain, p Ge
 
 	// 4. Apply exact WreckAmount bridge collapse calibration (0% at <=0.55 -> 100% at 1.0)
 	//    and carve XL-passable shallow gravel bypass wading fords beside every pre-collapsed bridge!
-	rn.applyWreckBridgeCollapseAndBypassFords(gt, p, rng)
+	rn.applyWreckBridgeCollapseAndBypassFords(zl, gt, p, rng)
 
 	// 5. Solve coupled road-graph longitudinal profiles (10-12% highway / 16-18% gravel grade caps),
 	//    apply unified single-pass road earthworks (no circular end-cap steps!), paint road surfaces
@@ -984,8 +984,8 @@ func (rn *gmRoadNetwork) connectPlayableIslands(gh *geomorphHydro, zl *gmZoneLay
 
 // applyWreckBridgeCollapseAndBypassFords collapses bridge spans according to the exact WreckAmount
 // calibration (0% at <=0.55, ramping to 100% of bridges collapsed at WreckAmount >= 0.95) and
-// automatically carves an XL-passable shallow gravel bypass wading ford beside every collapsed bridge!
-func (rn *gmRoadNetwork) applyWreckBridgeCollapseAndBypassFords(gt *gmTerrain, p GenerateParams, rng *splitMixRNG) {
+// automatically carves a balanced XL-passable shallow gravel bypass wading ford beside every collapsed bridge!
+func (rn *gmRoadNetwork) applyWreckBridgeCollapseAndBypassFords(zl *gmZoneLayout, gt *gmTerrain, p GenerateParams, rng *splitMixRNG) {
 	if len(rn.Bridges) == 0 || p.WreckAmount <= 0.55 {
 		return
 	}
@@ -996,12 +996,60 @@ func (rn *gmRoadNetwork) applyWreckBridgeCollapseAndBypassFords(gt *gmTerrain, p
 		collapseProb = (p.WreckAmount - 0.55) / 0.40
 	}
 
+	hq0 := vec.V2(0, float64(gt.H)*0.5)
+	hq1 := vec.V2(float64(gt.W), float64(gt.H)*0.5)
+	if zl != nil && zl.HQ0 >= 0 && zl.HQ0 < len(zl.Zones) && zl.HQ1 >= 0 && zl.HQ1 < len(zl.Zones) {
+		hq0 = zl.Zones[zl.HQ0].HubPos
+		hq1 = zl.Zones[zl.HQ1].HubPos
+	}
+	hqMid := hq0.Lerp(hq1, 0.5)
+	hqAxis := hq1.Sub(hq0)
+	if hqAxis.LenSq() > 1e-4 {
+		hqAxis = hqAxis.Norm()
+	} else {
+		hqAxis = vec.V2(1, 0)
+	}
+
+	// Decide which bridges collapse: at 1.0 all >=2-seg bridges collapse; at partial WreckAmount,
+	// pair bridges symmetrically across the HQ midline so neither half suffers lopsided bridge loss.
+	shouldCollapse := make([]bool, len(rn.Bridges))
+	var validIdx []int
+	for bi := range rn.Bridges {
+		if len(rn.Bridges[bi].Segments) >= 2 {
+			validIdx = append(validIdx, bi)
+		}
+	}
+	if collapseProb >= 1.0 {
+		for _, bi := range validIdx {
+			shouldCollapse[bi] = true
+		}
+	} else if len(validIdx) > 0 {
+		wantCollapse := int(math.Round(float64(len(validIdx)) * collapseProb))
+		sort.Slice(validIdx, func(i, j int) bool {
+			mi := rn.Bridges[validIdx[i]].StartPos.Lerp(rn.Bridges[validIdx[i]].EndPos, 0.5)
+			mj := rn.Bridges[validIdx[j]].StartPos.Lerp(rn.Bridges[validIdx[j]].EndPos, 0.5)
+			return mi.Sub(hqMid).Dot(hqAxis) < mj.Sub(hqMid).Dot(hqAxis)
+		})
+		lo, hi := 0, len(validIdx)-1
+		collapsed := 0
+		for lo < hi && collapsed+2 <= wantCollapse {
+			if rng.Float64() < collapseProb+0.25 {
+				shouldCollapse[validIdx[lo]] = true
+				shouldCollapse[validIdx[hi]] = true
+				collapsed += 2
+			}
+			lo++
+			hi--
+		}
+		if collapsed < wantCollapse && lo <= hi {
+			midIdx := validIdx[(lo+hi)/2]
+			shouldCollapse[midIdx] = true
+		}
+	}
+
 	for bi := range rn.Bridges {
 		br := &rn.Bridges[bi]
-		if len(br.Segments) < 2 {
-			continue
-		}
-		if collapseProb < 1.0 && rng.Float64() >= collapseProb {
+		if !shouldCollapse[bi] {
 			continue
 		}
 		// Collapse middle span(s) over the water channel while leaving bank abutment ends as ruined overhangs!
@@ -1021,18 +1069,23 @@ func (rn *gmRoadNetwork) applyWreckBridgeCollapseAndBypassFords(gt *gmTerrain, p
 		dir := chord.Scale(1.0 / spanLen)
 		perp := vec.V2(-dir.Y, dir.X)
 
-		// Pick the lateral side (left or right of bridge) with drier/less-lake approaches.
+		// Pick the lateral side (left or right of bridge) with drier/less-lake approaches; when both
+		// sides are clear, pick the side more equidistant to HQ0 and HQ1 to avoid ford detour bias!
 		side := 1.0
 		offset := 34.0
 		midPt := br.StartPos.Lerp(br.EndPos, 0.5)
 		candA := midPt.Add(perp.Scale(offset))
 		candB := midPt.Add(perp.Scale(-offset))
-		if !gmInsideMap(candA, gt.W, gt.H, 24.0) || gmNearLake2u(gt, candA) {
-			if gmInsideMap(candB, gt.W, gt.H, 24.0) && !gmNearLake2u(gt, candB) {
+		okA := gmInsideMap(candA, gt.W, gt.H, 24.0) && !gmNearLake2u(gt, candA)
+		okB := gmInsideMap(candB, gt.W, gt.H, 24.0) && !gmNearLake2u(gt, candB)
+		if !okA && okB {
+			side = -1.0
+		} else if okA && okB {
+			asymA := math.Abs((candA.Dist(hq0) - midPt.Dist(hq0)) - (candA.Dist(hq1) - midPt.Dist(hq1)))
+			asymB := math.Abs((candB.Dist(hq0) - midPt.Dist(hq0)) - (candB.Dist(hq1) - midPt.Dist(hq1)))
+			if asymB+0.5 < asymA || (math.Abs(asymA-asymB) <= 0.5 && rng.Float64() < 0.5) {
 				side = -1.0
 			}
-		} else if rng.Float64() < 0.5 && gmInsideMap(candB, gt.W, gt.H, 24.0) && !gmNearLake2u(gt, candB) {
-			side = -1.0
 		}
 
 		shift := perp.Scale(side * offset)

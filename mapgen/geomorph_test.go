@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/vec"
 )
@@ -647,30 +648,47 @@ func TestGeomorphNaturalnessAndBridgeInvariants(t *testing.T) {
 }
 
 // TestGeomorphDataDrivenMultiClassMobilityAndFairness verifies:
-//  1. Mobility profiles (tracked, wheeled, robot) load directly from data/files/surfaces.json + physics.json.
-//  2. Per-class surface impassability (e.g. wheeled speed <= 0 on marsh/swamp) blocks only that class while
-//     tracked and robot units remain able to traverse and contest the terrain.
-//  3. Geodesic-guided geomorph generation achieves strong multi-class fairness (>= 0.88) and zero
+//  1. Mobility profiles load dynamically from GameData (units.json + surfaces.json + physics.json) in real u/s.
+//  2. Per-class surface impassability (e.g. wheeled speed = 0 on marsh) blocks only that class while
+//     other locomotion classes remain able to traverse and contest the terrain.
+//  3. Geodesic-guided geomorph generation achieves strong multi-system fairness and zero
 //     factory half/kind mismatches across flat, mountainous, river, and low-road presets.
 func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
 	cfg := DefaultRefineConfig("mob_test", 1)
-	profs := loadGeomorphMobilityProfiles(cfg)
-	if profs[gmMobTracked].SurfSpeed[SurfRoad] <= profs[gmMobTracked].SurfSpeed[SurfGround] {
-		t.Fatalf("expected road speed > ground speed for tracked profile, got road=%.2f ground=%.2f",
-			profs[gmMobTracked].SurfSpeed[SurfRoad], profs[gmMobTracked].SurfSpeed[SurfGround])
-	}
-	if profs[gmMobRobot].MaxSlope <= profs[gmMobTracked].MaxSlope {
-		t.Fatalf("expected robot maxSlope > tracked maxSlope, got robot=%.2f tracked=%.2f",
-			profs[gmMobRobot].MaxSlope, profs[gmMobTracked].MaxSlope)
-	}
-	if profs[gmMobTracked].SurfSpeed[SurfWater] != 0 || profs[gmMobWheeled].SurfSpeed[SurfSwamp] != 0 {
-		t.Fatalf("expected deep_water (all) and swamp (wheeled) impassable (0 speed)")
-	}
-	if profs[gmMobTracked].SurfSpeed[SurfLava] <= 0 || profs[gmMobWheeled].SurfSpeed[SurfLava] <= 0 {
-		t.Fatalf("expected lava to have slow (>0) speed")
+	gd := cfg.ResolvedGameData()
+	profs := BuildMobilityProfiles(gd, nil, cfg, 1024, 1024)
+	if len(profs) == 0 {
+		t.Fatalf("expected active mobility profiles from GameData")
 	}
 
-	// Synthetic marsh-band mobility test: simulate wheeled=0 on SurfMarsh while tracked/robot remain passable.
+	findLocProf := func(loc data.LocomotionType) (MobilityProfile, bool) {
+		var best MobilityProfile
+		found := false
+		for _, pr := range profs {
+			if pr.Locomotion == loc && (!found || pr.BlendWeight > best.BlendWeight) {
+				best = pr
+				found = true
+			}
+		}
+		return best, found
+	}
+	trProf, okTr := findLocProf(data.LocomotionTracks)
+	whProf, okWh := findLocProf(data.LocomotionWheels)
+	ftProf, okFt := findLocProf(data.LocomotionFoot)
+	if !okTr || !okWh || !okFt {
+		t.Fatalf("expected tracked, wheeled, and foot profiles from live GameData (got %d profiles)", len(profs))
+	}
+
+	if gd.Surfaces.ByID[SurfRoad].SpeedFor(data.LocomotionTracks) > gd.Surfaces.ByID[SurfGround].SpeedFor(data.LocomotionTracks) &&
+		trProf.SurfSpeedUS[SurfRoad] <= trProf.SurfSpeedUS[SurfGround] {
+		t.Fatalf("expected road speed > ground speed for tracked profile, got road=%.2f u/s ground=%.2f u/s",
+			trProf.SurfSpeedUS[SurfRoad], trProf.SurfSpeedUS[SurfGround])
+	}
+	if trProf.SurfSpeedUS[SurfWater] != 0 {
+		t.Fatalf("expected deep_water impassable (0 u/s), got %.2f", trProf.SurfSpeedUS[SurfWater])
+	}
+
+	// Synthetic marsh-band mobility test via real GameData mutation (setting wheeled marsh speed = 0).
 	const W, H = 128, 128
 	heights := make([]float32, W*H)
 	for i := range heights {
@@ -678,75 +696,91 @@ func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
 	}
 	sw, sh := W/2, H/2
 	surfaces := make([]uint8, sw*sh)
-	// Vertical marsh barrier down the middle (x in [56..72]).
 	for cy := 0; cy < sh; cy++ {
 		for cx := 28; cx < 36; cx++ {
 			surfaces[cy*sw+cx] = SurfMarsh
 		}
 	}
-	hq0, hq1 := vec.V2(20, 64), vec.V2(108, 64)
-	gf := computeMultiClassGeodesicField(heights, surfaces, nil, W, H, 2.0, hq0, hq1, cfg)
-	// Simulate wheeled impassability across marsh by building a cost grid where wheeled marsh speed = 0.
-	marshOnlyBlocked := make([]float64, gf.RW*gf.RH)
-	for ry := 0; ry < gf.RH; ry++ {
-		for rx := 0; rx < gf.RW; rx++ {
-			if surfaces[(ry*2)*sw+(rx*2)] == SurfMarsh {
-				marshOnlyBlocked[ry*gf.RW+rx] = 1e6
-			} else {
-				marshOnlyBlocked[ry*gf.RW+rx] = 1.0
-			}
+	marshGD := gd.Clone()
+	for i := range marshGD.Surfaces.Surfaces {
+		if marshGD.Surfaces.Surfaces[i].ID == SurfMarsh {
+			sp := marshGD.Surfaces.Surfaces[i].Speed
+			sp.Wheels = 0
+			marshGD.Surfaces.Surfaces[i].SetExplicitSpeed(sp)
 		}
 	}
-	gf.D0[gmMobWheeled] = dijkstraRealGridSafe(marshOnlyBlocked, gf.RW, gf.RH, gf.Step, hq0)
-	gf.D1[gmMobWheeled] = dijkstraRealGridSafe(marshOnlyBlocked, gf.RW, gf.RH, gf.Step, hq1)
+	if err := marshGD.Revalidate(); err != nil {
+		t.Fatalf("marshGD.Revalidate: %v", err)
+	}
+	marshCfg := RefineConfigFromGameData("marsh_mob", 1, marshGD)
+	hq0, hq1 := vec.V2(20, 64), vec.V2(108, 64)
+	gf := computeMultiClassGeodesicField(heights, surfaces, nil, W, H, 2.0, hq0, hq1, marshCfg)
 
 	// Point on Blue's side of the marsh: wheeled reaches from HQ0, NOT from HQ1 -> asymmetric penalty on t1!
 	bluePt := vec.V2(40, 64)
 	t0, t1, ok := gf.SamplePair(bluePt)
 	if !ok {
-		t.Fatalf("expected bluePt to remain reachable via tracked+robot")
+		t.Fatalf("expected bluePt to remain reachable via non-wheeled classes")
 	}
-	if gf.SampleProfile(gmMobWheeled, 0, bluePt) >= 1e5 || gf.SampleProfile(gmMobWheeled, 1, bluePt) < 1e5 {
+	if gf.SampleLocomotionSec(data.LocomotionWheels, 0, bluePt) >= 1e5 || gf.SampleLocomotionSec(data.LocomotionWheels, 1, bluePt) < 1e5 {
 		t.Fatalf("expected wheeled reachable from HQ0 and blocked from HQ1 across marsh barrier")
 	}
 	if t1 <= t0*1.5 {
-		t.Fatalf("expected asymmetric wheeled-block penalty to increase t1 significantly (t0=%.1f t1=%.1f)", t0, t1)
+		t.Fatalf("expected asymmetric wheeled-block penalty to increase t1 significantly (t0=%.2fs t1=%.2fs)", t0, t1)
 	}
-	// Point inside the marsh itself: wheeled blocked from BOTH sides -> renormalized cleanly over tracked+robot!
+	// Point inside the marsh itself: wheeled blocked from BOTH sides -> renormalized cleanly over passable profiles!
 	midMarsh := vec.V2(64, 64)
 	mt0, mt1, mok := gf.SamplePair(midMarsh)
-	if !mok || math.Abs(mt0-mt1) > 12.0 {
-		t.Fatalf("expected symmetric marsh center to be reachable & balanced over tracked+robot (ok=%v t0=%.1f t1=%.1f)", mok, mt0, mt1)
+	if !mok || math.Abs(mt0-mt1) > 1.5 {
+		t.Fatalf("expected symmetric marsh center to be reachable & balanced (ok=%v t0=%.2fs t1=%.2fs)", mok, mt0, mt1)
 	}
 
-	// Synthetic intermediate-depth river test (0.70m deep): wheeled (~0.48m) is blocked while
-	// robot (~0.75m) and tracked (~0.92m) wade cleanly across!
-	riverH := make([]float32, W*H)
-	riverS := make([]uint8, sw*sh)
-	const wl = 7.0
-	for y := 0; y < H; y++ {
-		for x := 0; x < W; x++ {
-			if x >= 58 && x < 70 {
-				riverH[y*W+x] = float32(wl - 0.70)
-			} else {
-				riverH[y*W+x] = float32(wl + 0.60)
-			}
+	// Synthetic intermediate-depth river test: derive test depth dynamically between shallowest and deepest locomotion WadeDepth!
+	minLocWade := math.Min(whProf.WadeDepth, math.Min(ftProf.WadeDepth, trProf.WadeDepth))
+	nextLocWade := math.Max(whProf.WadeDepth, math.Max(ftProf.WadeDepth, trProf.WadeDepth))
+	for _, w := range []float64{whProf.WadeDepth, ftProf.WadeDepth, trProf.WadeDepth} {
+		if w > minLocWade+0.04 && w < nextLocWade {
+			nextLocWade = w
 		}
 	}
-	for cy := 0; cy < sh; cy++ {
-		for cx := 0; cx < sw; cx++ {
-			if cx >= 29 && cx < 35 {
-				riverS[cy*sw+cx] = SurfWater
+	if nextLocWade > minLocWade+0.04 {
+		testDepth := 0.5 * (minLocWade + nextLocWade)
+		riverH := make([]float32, W*H)
+		riverS := make([]uint8, sw*sh)
+		const wl = 7.0
+		for y := 0; y < H; y++ {
+			for x := 0; x < W; x++ {
+				if x >= 58 && x < 70 {
+					riverH[y*W+x] = float32(wl - testDepth)
+				} else {
+					riverH[y*W+x] = float32(wl + 0.60)
+				}
 			}
 		}
-	}
-	gfRiv := computeMultiClassGeodesicField(riverH, riverS, nil, W, H, wl, hq0, hq1, cfg)
-	if gfRiv.SampleProfile(gmMobWheeled, 0, hq1) < 1e5 {
-		t.Fatalf("expected wheeled (wade=%.2fm) to be blocked by 0.70m river", profs[gmMobWheeled].WadeDepth)
-	}
-	if gfRiv.SampleProfile(gmMobRobot, 0, hq1) >= 1e5 || gfRiv.SampleProfile(gmMobTracked, 0, hq1) >= 1e5 {
-		t.Fatalf("expected robot (%.2fm) and tracked (%.2fm) to wade 0.70m river",
-			profs[gmMobRobot].WadeDepth, profs[gmMobTracked].WadeDepth)
+		for cy := 0; cy < sh; cy++ {
+			for cx := 0; cx < sw; cx++ {
+				if cx >= 29 && cx < 35 {
+					riverS[cy*sw+cx] = SurfWater
+				}
+			}
+		}
+		gfRiv := computeMultiClassGeodesicField(riverH, riverS, nil, W, H, wl, hq0, hq1, cfg)
+		for _, entry := range []struct {
+			loc  data.LocomotionType
+			wade float64
+		}{
+			{data.LocomotionWheels, whProf.WadeDepth},
+			{data.LocomotionFoot, ftProf.WadeDepth},
+			{data.LocomotionTracks, trProf.WadeDepth},
+		} {
+			travelSec := gfRiv.SampleLocomotionSec(entry.loc, 0, hq1)
+			if entry.wade < testDepth-0.01 && travelSec < 1e5 {
+				t.Fatalf("expected %s (wade=%.2fm) to be blocked by %.2fm river (got %.2fs)", entry.loc, entry.wade, testDepth, travelSec)
+			}
+			if entry.wade > testDepth+0.01 && travelSec >= 1e5 {
+				t.Fatalf("expected %s (wade=%.2fm) to wade %.2fm river", entry.loc, entry.wade, testDepth)
+			}
+		}
 	}
 
 	// End-to-end geodesic fairness check across varied terrain regimes.
@@ -790,11 +824,11 @@ func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
 				t.Errorf("factory mismatch: half=%d kind=%d", tele.Fairness.HalfMismatch, tele.Fairness.KindMismatch)
 			}
 			if tele.Fairness.Score < 0.88 {
-				t.Errorf("expected fairness >= 0.88, got %.3f (fac=%.3f reach=%.3f flg=%.3f maxDiff=%.3f)",
-					tele.Fairness.Score, tele.Fairness.FactoryParity, tele.Fairness.ReachParity, tele.Fairness.FlagParity, tele.Fairness.MaxFacRelDiff)
+				t.Errorf("expected fairness >= 0.88, got %.3f (fac=%.3f pwr=%.3f reach=%.3f flg=%.3f veh=%.3f maxDiff=%.3f)",
+					tele.Fairness.Score, tele.Fairness.FactoryParity, tele.Fairness.PowerParity, tele.Fairness.ReachParity, tele.Fairness.FlagParity, tele.Fairness.VehicleParity, tele.Fairness.MaxFacRelDiff)
 			}
-			t.Logf("%s: fairness=%.3f fac=%.3f reach=%.3f flg=%.3f maxDiff=%.1f%%",
-				tc.name, tele.Fairness.Score, tele.Fairness.FactoryParity, tele.Fairness.ReachParity, tele.Fairness.FlagParity, tele.Fairness.MaxFacRelDiff*100)
+			t.Logf("%s: fairness=%.3f fac=%.3f pwr=%.3f reach=%.3f flg=%.3f sup=%.3f veh=%.3f hqTravel=%.1fs maxDiff=%.1f%%",
+				tc.name, tele.Fairness.Score, tele.Fairness.FactoryParity, tele.Fairness.PowerParity, tele.Fairness.ReachParity, tele.Fairness.FlagParity, tele.Fairness.SupportParity, tele.Fairness.VehicleParity, tele.Fairness.HQTravelSec, tele.Fairness.MaxFacRelDiff*100)
 		})
 	}
 }
@@ -807,10 +841,26 @@ func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
 //     SurfGround meeting water directly), and Erosion continuously widens floodplains vs. low-Erosion valleys.
 func TestGeomorphFluvialContinuumDepthAndFloodplains(t *testing.T) {
 	cfg := DefaultRefineConfig("fluvial_mob", 1)
-	profs := loadGeomorphMobilityProfiles(cfg)
-	if !(profs[gmMobWheeled].WadeDepth < profs[gmMobRobot].WadeDepth && profs[gmMobRobot].WadeDepth < profs[gmMobTracked].WadeDepth) {
-		t.Fatalf("expected data-driven WadeDepth ordering wheeled < robot < tracked, got %.2f / %.2f / %.2f",
-			profs[gmMobWheeled].WadeDepth, profs[gmMobRobot].WadeDepth, profs[gmMobTracked].WadeDepth)
+	gd := cfg.ResolvedGameData()
+	profs := BuildMobilityProfiles(gd, nil, cfg, 1024, 1024)
+	if len(profs) == 0 {
+		t.Fatalf("expected active mobility profiles from GameData")
+	}
+	minWade, maxWade := math.Inf(1), 0.0
+	for _, pr := range profs {
+		if pr.WadeDepth <= 0 {
+			t.Fatalf("expected positive WadeDepth for profile %s, got %.3f", pr.Name, pr.WadeDepth)
+		}
+		if pr.WadeDepth < minWade {
+			minWade = pr.WadeDepth
+		}
+		if pr.WadeDepth > maxWade {
+			maxWade = pr.WadeDepth
+		}
+	}
+	maxRawWade := gd.MaxWadeDepth() * navWadeSafetyFactor
+	if maxRawWade > maxWade {
+		maxWade = maxRawWade
 	}
 
 	analyzeWaterAndBanks := func(pkg *mapfmt.MapPackage, gentleMax float64) (maxD float64, fordPct, midPct, deepPct, gentleBankPct, grassEdgePct, meanBankRelH float64) {
@@ -832,9 +882,9 @@ func TestGeomorphFluvialContinuumDepthAndFloodplains(t *testing.T) {
 						maxD = d
 					}
 					switch {
-					case d <= 0.48:
+					case d <= minWade:
 						fordC++
-					case d <= 1.28:
+					case d <= maxWade:
 						midC++
 					default:
 						deepC++

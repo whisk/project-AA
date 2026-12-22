@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"image"
@@ -10,6 +11,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -33,6 +35,11 @@ func main() {
 	case "compare":
 		if err := runCompare(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "mapgen compare: %v\n", err)
+			os.Exit(1)
+		}
+	case "audit":
+		if err := runAudit(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "mapgen audit: %v\n", err)
 			os.Exit(1)
 		}
 	case "refine":
@@ -66,6 +73,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
   mapgen generate -generator geomorph|classic -preset small|medium|large|huge [-biome abandoned_earth] [-zone-count N] [-water-amount 0.50] [-water-style auto|rivers|lakes|mixed|estuary] [-mountain-amount 0.50] [-mountain-height 0.50] [-erosion 0.50] [-rock-amount 0.50] [-feature-scale 0.50] [-vegetation 0.50] [-city-amount 0.50] [-road-amount 0.50] [-humidity 0.50] [-wreck-amount 0.50] [-economy-richness 0.50] [-powerup-count -1] [-seed 42] -out data/files/maps/name/
   mapgen compare  [-preset medium] [-seed 42] [any generate flags...] -out compare.png [-out-dir dir/]
+  mapgen audit    [-map mapdir/|sketch.txt] [-generator geomorph|classic] [-preset ...] [-seeds 4] [-base-seed 1000] [-data-dir data/files] [-workers N] [-json audit.json]
   mapgen refine   sketch.txt [-seed 7] [-name map] -out data/files/maps/name/
   mapgen import   height.png --to sketch|base [-cell 16] [-water 0.12] [-biome abandoned_earth] [-source ...] [-license ...] -out ...
   mapgen coarsen  data/files/maps/name/ [-cell 0] -out sketch.txt
@@ -74,21 +82,21 @@ func usage() {
 }
 
 func loadBaseConfig(name string, seed int64) (mapgen.RefineConfig, error) {
-	gd, err := data.LoadEmbedded()
+	return loadBaseConfigWithDataDir(name, seed, "")
+}
+
+func loadBaseConfigWithDataDir(name string, seed int64, dataDir string) (mapgen.RefineConfig, error) {
+	var gd *data.GameData
+	var err error
+	if dataDir != "" {
+		gd, err = data.LoadDir(dataDir)
+	} else {
+		gd, err = data.LoadEmbedded()
+	}
 	if err != nil {
 		return mapgen.RefineConfig{}, err
 	}
-	cfg := mapgen.DefaultRefineConfig(name, seed)
-	cfg.LevelHeight = gd.Physics.HeightLevelUnits
-	cfg.WaterLevel = gd.Physics.WaterLevel
-	cfg.GentleMaxSlope = gd.Physics.GentleMaxSlope
-	cfg.MaxSlope = gd.Physics.MaxSlope
-	cfg.HomeSectorIncome = gd.Economy.HomeSectorIncome
-	cfg.SectorIncome = gd.Economy.SectorIncome
-	if rock, ok := gd.Obstacles.Obstacles["rock"]; ok {
-		cfg.RockHeight = rock.Height
-	}
-	return cfg, nil
+	return mapgen.RefineConfigFromGameData(name, seed, gd), nil
 }
 
 // extractPositional pulls the first non-flag argument out of args so positional inputs work before or after flags.
@@ -248,9 +256,17 @@ func runCompare(args []string) error {
 	fmt.Printf("%-24s-+-%-20s-+-%-20s\n", strings.Repeat("-", 24), strings.Repeat("-", 20), strings.Repeat("-", 20))
 	fmt.Printf("%-24s | %8.1f ms          | %8.1f ms\n", "Total time", teleC.Timings.TotalMS, teleG.Timings.TotalMS)
 	fmt.Printf("%-24s | %8.3f             | %8.3f\n", "Fairness score", teleC.Fairness.Score, teleG.Fairness.Score)
+	fmt.Printf("%-24s | %8.3f             | %8.3f\n", "Factory parity", teleC.Fairness.FactoryParity, teleG.Fairness.FactoryParity)
+	fmt.Printf("%-24s | %8.3f             | %8.3f\n", "Power parity", teleC.Fairness.PowerParity, teleG.Fairness.PowerParity)
+	fmt.Printf("%-24s | %8.3f             | %8.3f\n", "Flag / Reach parity", teleC.Fairness.FlagParity, teleG.Fairness.FlagParity)
+	fmt.Printf("%-24s | %8.3f             | %8.3f\n", "Vehicle parity", teleC.Fairness.VehicleParity, teleG.Fairness.VehicleParity)
+	fmt.Printf("%-24s | %7.1f s            | %7.1f s\n", "HQ-to-HQ travel", teleC.Fairness.HQTravelSec, teleG.Fairness.HQTravelSec)
 	fmt.Printf("%-24s | B:%d C:%d R:%d          | B:%d C:%d R:%d\n", "Factories (B/C/R)",
 		teleC.Fairness.BlueFactories, teleC.Fairness.ContestedFactories, teleC.Fairness.RedFactories,
 		teleG.Fairness.BlueFactories, teleG.Fairness.ContestedFactories, teleG.Fairness.RedFactories)
+	fmt.Printf("%-24s | B:%.0f C:%.0f R:%.0f       | B:%.0f C:%.0f R:%.0f\n", "Power/s (B/C/R)",
+		teleC.Fairness.BluePower, teleC.Fairness.ContestedPower, teleC.Fairness.RedPower,
+		teleG.Fairness.BluePower, teleG.Fairness.ContestedPower, teleG.Fairness.RedPower)
 	fmt.Printf("%-24s | %8d             | %8d\n", "Validation errors", teleC.Timings.ValidationErrs, teleG.Timings.ValidationErrs)
 	fmt.Printf("%-24s | %7.1f%%             | %7.1f%%\n", "Water %", teleC.Landscape.WaterPct, teleG.Landscape.WaterPct)
 	fmt.Printf("%-24s | %7.1f%%             | %7.1f%%\n", "Impassable slope %", teleC.Landscape.ImpassablePct, teleG.Landscape.ImpassablePct)
@@ -513,4 +529,111 @@ func writeSketchFile(path string, sk *mapfmt.Sketch) error {
 	}
 	defer f.Close()
 	return sk.Write(f)
+}
+
+func runAudit(args []string) error {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	mapPath := fs.String("map", "", "optional existing map package directory or sketch.txt to audit (omit to run multi-regime generator benchmark)")
+	genFlag := fs.String("generator", "geomorph", "procedural generator to benchmark: geomorph or classic")
+	presetFlag := fs.String("preset", "", "optional preset override across benchmark regimes (small|medium|large|huge)")
+	seedsFlag := fs.Int("seeds", 4, "seeds per regime for generator benchmark")
+	baseSeedFlag := fs.Int64("base-seed", 1000, "starting seed for generator benchmark")
+	budgetFlag := fs.Int("candidate-budget", 0, "optional candidate tournament budget override (0 = generator default)")
+	workersFlag := fs.Int("workers", runtime.GOMAXPROCS(0), "parallel benchmark workers")
+	dataDirFlag := fs.String("data-dir", "", "optional custom data/files directory containing units.json, surfaces.json, physics.json, economy.json, etc.")
+	jsonOutFlag := fs.String("json", "", "optional path to write JSON fairness report")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := loadBaseConfigWithDataDir("audit", *baseSeedFlag, *dataDirFlag)
+	if err != nil {
+		return fmt.Errorf("load game data: %w", err)
+	}
+
+	if *mapPath != "" {
+		info, err := os.Stat(*mapPath)
+		if err != nil {
+			return err
+		}
+		var pkg *mapfmt.MapPackage
+		var issues []mapgen.ValidationIssue
+		if info.IsDir() {
+			pkg, err = mapfmt.ReadPackage(*mapPath)
+			if err != nil {
+				return err
+			}
+			issues = mapgen.Validate(pkg, nil, cfg)
+		} else {
+			f, err := os.Open(*mapPath)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			sk, err := mapfmt.ParseSketch(f)
+			if err != nil {
+				return err
+			}
+			pkg, issues, err = mapgen.Refine(sk, cfg)
+			if err != nil {
+				return err
+			}
+		}
+		rep := mapgen.EvaluateFairness(pkg, cfg)
+		errCnt := 0
+		for _, iss := range issues {
+			if iss.Severity == "error" {
+				errCnt++
+			}
+		}
+		fmt.Printf("Map Fairness Audit: %s (%dx%d, sectors=%d, factories=%d, facilities=%d, vehicles=%d, valErrors=%d)\n",
+			pkg.Meta.Name, pkg.Meta.Width, pkg.Meta.Height, len(pkg.Meta.Sectors), len(pkg.Meta.Factories),
+			len(pkg.Meta.ResolvedFacilities()), len(pkg.Meta.AbandonedVehicles), errCnt)
+		fmt.Printf("  Composite Score:  %.3f  (HQ travel: %.1fs, horizon: %.1fs)\n", rep.Score, rep.HQTravelSec, rep.HorizonSec)
+		fmt.Printf("  Factory Parity:   %.3f  [Blue:%d Contested:%d Red:%d] halfMis=%d kindMis=%d maxRelDiff=%.1f%%\n",
+			rep.FactoryParity, rep.BlueFactories, rep.ContestedFactories, rep.RedFactories, rep.HalfMismatch, rep.KindMismatch, rep.MaxFacRelDiff*100)
+		fmt.Printf("  Power Parity:     %.3f  [Blue:%.1f/s Contested:%.1f/s Red:%.1f/s]\n",
+			rep.PowerParity, rep.BluePower, rep.ContestedPower, rep.RedPower)
+		fmt.Printf("  Reach / Flag:     reach=%.3f  flag=%.3f  support=%.3f  vehicles=%.3f  hqSym=%.3f\n",
+			rep.ReachParity, rep.FlagParity, rep.SupportParity, rep.VehicleParity, rep.HQSymmetry)
+		for _, iss := range issues {
+			fmt.Println(" ", iss)
+		}
+		if *jsonOutFlag != "" {
+			raw, err := json.MarshalIndent(rep, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(*jsonOutFlag, append(raw, '\n'), 0o644); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	summary, err := mapgen.RunFairnessBenchmark(mapgen.FairnessSuiteConfig{
+		Generator:       *genFlag,
+		PresetOverride:  *presetFlag,
+		SeedsPerRegime:  *seedsFlag,
+		BaseSeed:        *baseSeedFlag,
+		CandidateBudget: *budgetFlag,
+		Workers:         *workersFlag,
+		GameData:        cfg.GameData,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Print(summary.FormatTable())
+
+	if *jsonOutFlag != "" {
+		raw, err := json.MarshalIndent(summary, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(*jsonOutFlag, append(raw, '\n'), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }

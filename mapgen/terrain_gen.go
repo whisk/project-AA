@@ -3,6 +3,7 @@ package mapgen
 import (
 	"math"
 
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/vec"
 )
@@ -295,12 +296,15 @@ func syncWaterSurfaces(heights []float32, surfaces []uint8, W, H int, waterLevel
 // into real underlying riverbed terrain (gravel_road on ford crossings, or nearest physical shore/bed soil
 // such as sand, rock, scree, marsh, or swamp), reserving SurfWater ("deep_water") strictly for deep
 // rivers and lakes beyond max wade depth.
-func exposeShallowRiverbedSurfaces(heights []float32, surfaces []uint8, W, H int, waterLevel float64, biome string, fordMask []bool) {
+func exposeShallowRiverbedSurfaces(heights []float32, surfaces []uint8, W, H int, waterLevel float64, biome string, fordMask []bool, gd *data.GameData) {
 	if waterLevel <= 0 || len(surfaces) == 0 {
 		return
 	}
+	if gd == nil {
+		gd = defaultEmbeddedGameData()
+	}
 	maxWade := 1.45
-	if gd := loadEmbeddedGameData(); gd != nil {
+	if gd != nil {
 		maxWade = gd.MaxWadeDepth()
 	}
 	sw, sh := W/mapfmt.SurfaceCellSize, H/mapfmt.SurfaceCellSize

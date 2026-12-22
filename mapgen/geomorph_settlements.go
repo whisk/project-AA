@@ -304,42 +304,112 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 		return "ruin"
 	}
 
-	// --- 1A. Seat HQs FIRST on their dry terraces, gently biased to equalize early expansion rings ---
-	var hq0Pos, hq1Pos vec.Vec2
-	hq0Pos = zl.Zones[zl.HQ0].HubPos
-	hq1Pos = zl.Zones[zl.HQ1].HubPos
-	plans := make([]gmDistrictPlan, len(zl.Zones))
+	// --- 1A. Seat HQs FIRST on their dry terraces, with a 1-step post-field arrival bias refinement ---
+	nZones := len(zl.Zones)
+	hq0Pos := zl.Zones[zl.HQ0].HubPos
+	hq1Pos := zl.Zones[zl.HQ1].HubPos
+	plans := make([]gmDistrictPlan, nZones)
+
+	var hqIdx [2]int
+	var hqPrefDir [2]vec.Vec2
+	var hqBias [2]float64
+	var hqMinR [2]float64
 	for zi, z := range zl.Zones {
-		if z.HomePlayer < 0 {
+		if z.HomePlayer != 0 && z.HomePlayer != 1 {
 			continue
 		}
+		pl := z.HomePlayer
+		hqIdx[pl] = zi
 		hub := z.HubPos
 		plan := gmAnalyzeZoneStreets(zi, z, rn, crByZone, rbByZone, rng)
 		plan.Kind = gmDistrictHQ
-		axisAng := plan.AxisAngle
-		hasRoundabout := plan.HasRoundabout
+		plans[zi] = plan
 		dirCenter := mapCenter.Sub(hub)
 		if dirCenter.LenSq() < 1.0 {
 			dirCenter = vec.V2(1, 0)
 		} else {
 			dirCenter = dirCenter.Norm()
 		}
-		prefDir := dirCenter.Scale(-1)
-		bias := 0.0
+		hqPrefDir[pl] = dirCenter.Scale(-1)
 		if initTargets != nil {
-			if z.HomePlayer == 0 && initTargets.HQ0PrefDir.LenSq() > 1e-4 {
-				prefDir = initTargets.HQ0PrefDir
-				bias = initTargets.HQ0Bias
-			} else if z.HomePlayer == 1 && initTargets.HQ1PrefDir.LenSq() > 1e-4 {
-				prefDir = initTargets.HQ1PrefDir
-				bias = initTargets.HQ1Bias
+			if pl == 0 && initTargets.HQ0PrefDir.LenSq() > 1e-4 {
+				hqPrefDir[0] = initTargets.HQ0PrefDir
+				hqBias[0] = initTargets.HQ0Bias
+			} else if pl == 1 && initTargets.HQ1PrefDir.LenSq() > 1e-4 {
+				hqPrefDir[1] = initTargets.HQ1PrefDir
+				hqBias[1] = initTargets.HQ1Bias
 			}
 		}
-		minR := 4.0
-		if hasRoundabout {
-			minR = 30.0
+		hqMinR[pl] = 4.0
+		if plan.HasRoundabout {
+			hqMinR[pl] = 30.0
 		}
-		hqPos := gmFindHQPadNear(hub, prefDir, bias, minR, 36.0, z.Poly, gt, rn, st, cfg, 9.6, initGF)
+	}
+
+	hq0Pos = gmFindHQPadNear(zl.Zones[hqIdx[0]].HubPos, hqPrefDir[0], hqBias[0], hqMinR[0], 46.0, zl.Zones[hqIdx[0]].Poly, gt, rn, st, cfg, 9.6, initGF)
+	hq1Pos = gmFindHQPadNear(zl.Zones[hqIdx[1]].HubPos, hqPrefDir[1], hqBias[1], hqMinR[1], 46.0, zl.Zones[hqIdx[1]].Poly, gt, rn, st, cfg, 9.6, initGF)
+
+	// Compute exact geodesic field from tentative (hq0Pos, hq1Pos) and apply 1 fine-nudge iteration
+	// before stamping HQ foundations if early neutral arrival rings remain skewed by > 0.5s!
+	exactGF := computeMultiClassGeodesicField(
+		gt.Heights, gt.Surfaces, rn.Bridges, gt.W, gt.H, gt.WaterLevel, hq0Pos, hq1Pos, cfg,
+	)
+	{
+		var e0List, e1List []float64
+		for _, z := range zl.Zones {
+			if z.HomePlayer >= 0 {
+				continue
+			}
+			if d0, d1, ok := exactGF.SamplePairEarlySec(z.HubPos); ok {
+				e0List = append(e0List, d0)
+				e1List = append(e1List, d1)
+			}
+		}
+		sort.Float64s(e0List)
+		sort.Float64s(e1List)
+		kE := minInt(3, len(e0List))
+		if kE > 0 {
+			var sB, sR float64
+			for i := 0; i < kE; i++ {
+				sB += e0List[i]
+				sR += e1List[i]
+			}
+			avgDiffSec := (sB - sR) / float64(kE)
+			spd := math.Max(1.0, exactGF.MeanSpeedUS)
+			shiftUnits := avgDiffSec * spd * 0.5
+			if math.Abs(shiftUnits) > 4.5 {
+				deltaBias := shiftUnits / 28.0
+				hqBias[0] = vec.Clamp(hqBias[0]+deltaBias, -1.35, 1.35)
+				hqBias[1] = vec.Clamp(hqBias[1]-deltaBias, -1.35, 1.35)
+				newHQ0 := gmFindHQPadNear(zl.Zones[hqIdx[0]].HubPos, hqPrefDir[0], hqBias[0], hqMinR[0], 54.0, zl.Zones[hqIdx[0]].Poly, gt, rn, st, cfg, 9.6, initGF)
+				newHQ1 := gmFindHQPadNear(zl.Zones[hqIdx[1]].HubPos, hqPrefDir[1], hqBias[1], hqMinR[1], 54.0, zl.Zones[hqIdx[1]].Poly, gt, rn, st, cfg, 9.6, initGF)
+				if newHQ0.Dist(hq0Pos) > 2.0 || newHQ1.Dist(hq1Pos) > 2.0 {
+					hq0Pos, hq1Pos = newHQ0, newHQ1
+					exactGF = computeMultiClassGeodesicField(
+						gt.Heights, gt.Surfaces, rn.Bridges, gt.W, gt.H, gt.WaterLevel, hq0Pos, hq1Pos, cfg,
+					)
+				}
+			}
+		}
+	}
+
+	// Stamp finalized HQs onto their dry terraces.
+	for pl := 0; pl < 2; pl++ {
+		zi := hqIdx[pl]
+		z := zl.Zones[zi]
+		hub := z.HubPos
+		hqPos := hq0Pos
+		if pl == 1 {
+			hqPos = hq1Pos
+		}
+		plan := plans[zi]
+		axisAng := plan.AxisAngle
+		dirCenter := mapCenter.Sub(hub)
+		if dirCenter.LenSq() < 1.0 {
+			dirCenter = vec.V2(1, 0)
+		} else {
+			dirCenter = dirCenter.Norm()
+		}
 		hqBox := gmBox2D{Center: hqPos, HalfW: 9.2, HalfH: 9.2, Angle: 0}
 		apronDir := hub.Sub(hqPos)
 		if apronDir.LenSq() < 1.0 {
@@ -348,7 +418,7 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			apronDir = apronDir.Norm()
 		}
 		apronBox := gmBox2D{Center: hqPos.Add(apronDir.Scale(17.5)), HalfW: 12.5, HalfH: 12.5, Angle: axisAng}
-		if !hasRoundabout {
+		if !plan.HasRoundabout {
 			yardCenter := hqPos.Add(apronDir.Scale(8.5))
 			gmPaintOrientedYard(gt, rn, yardCenter, 26.0, 23.0, axisAng, SurfConcrete, p.Vegetation, p.WreckAmount, rng)
 		}
@@ -356,7 +426,7 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 		st.BuildingBoxes = append(st.BuildingBoxes, hqBox)
 		st.Protected = append(st.Protected, hqBox, apronBox)
 		st.HQs = append(st.HQs, mapfmt.HQSpec{
-			Player:   z.HomePlayer,
+			Player:   pl,
 			SectorID: zi,
 			Pos:      hqPos,
 		})
@@ -364,46 +434,43 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 		plan.ApronDir = apronDir
 		plan.ZoneBuildings = append(plan.ZoneBuildings, hqBox)
 		plans[zi] = plan
-		if z.HomePlayer == 0 {
-			hq0Pos = hqPos
-		} else if z.HomePlayer == 1 {
-			hq1Pos = hqPos
-		}
 	}
 
-	// Recompute exact multi-class geodesic field from the FINAL HQ positions over exact roads & 3D bridges,
-	// and re-pair neutral factories + compute exact Factory/Flag arrival-time targets!
-	exactGF := computeMultiClassGeodesicField(
-		gt.Heights, gt.Surfaces, rn.Bridges, gt.W, gt.H, gt.WaterLevel, hq0Pos, hq1Pos, cfg,
-	)
-	exactTargets := rebalancePostRoadObjectives(zl, gt, rn, exactGF, p, rng, true)
+	// Assign & pair neutral factories/power/support facilities and full-map flag pairings from finalized HQs!
+	exactTargets := rebalancePostRoadObjectives(zl, gt, rn, exactGF, p, cfg, rng, true)
 	st.GeodesicField = exactGF
 
-	// --- 1B. Place Factories, Cohesive District Street Grids, Plazas, Buildings, Flags & Urban Props ---
+	// Pre-analyze non-HQ street frames and jointly co-optimize every matched (Blue, Red) facility-pad pair!
+	for zi, z := range zl.Zones {
+		if z.HomePlayer >= 0 {
+			continue
+		}
+		plan := gmAnalyzeZoneStreets(zi, z, rn, crByZone, rbByZone, rng)
+		isStandaloneOpenRadar := len(z.Facilities) == 1 && z.Facilities[0].Kind == mapfmt.FacilityRadar && z.Facilities[0].Standalone
+		switch {
+		case isStandaloneOpenRadar:
+			plan.Kind = gmDistrictWilderness
+		case z.HasFactory || len(z.Facilities) > 0:
+			plan.Kind = gmDistrictFactory
+		case z.PlannedBuildings >= 3:
+			plan.Kind = gmDistrictTown
+		case z.PlannedBuildings >= 1:
+			plan.Kind = gmDistrictOutpost
+		default:
+			plan.Kind = gmDistrictWilderness
+		}
+		plans[zi] = plan
+	}
+
+	facAnchorPos := gmSelectAllFacilityPadsJointly(zl, plans, exactTargets, gt, rn, st, cfg, exactGF, mapCenter, rng)
+	actualFacBayPos := make([]vec.Vec2, nZones)
+	hasFacBay := make([]bool, nZones)
+
+	// --- 1B. Place Facilities, Cohesive District Street Grids, Plazas, and Buildings ---
 	for zi, z := range zl.Zones {
 		hub := z.HubPos
 		targetBuildings := z.PlannedBuildings
-
-		var plan gmDistrictPlan
-		if z.HomePlayer >= 0 {
-			plan = plans[zi]
-		} else {
-			plan = gmAnalyzeZoneStreets(zi, z, rn, crByZone, rbByZone, rng)
-			isStandaloneOpenRadar := len(z.Facilities) == 1 && z.Facilities[0].Kind == mapfmt.FacilityRadar && z.Facilities[0].Standalone
-			switch {
-			case isStandaloneOpenRadar:
-				plan.Kind = gmDistrictWilderness
-			case z.HasFactory || len(z.Facilities) > 0:
-				plan.Kind = gmDistrictFactory
-			case targetBuildings >= 3:
-				plan.Kind = gmDistrictTown
-			case targetBuildings >= 1:
-				plan.Kind = gmDistrictOutpost
-			default:
-				plan.Kind = gmDistrictWilderness
-			}
-		}
-		axisAng := plan.AxisAngle
+		plan := plans[zi]
 		hasRoundabout := plan.HasRoundabout
 		dirCenter := mapCenter.Sub(hub)
 		if dirCenter.LenSq() < 1.0 {
@@ -411,10 +478,8 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 		} else {
 			dirCenter = dirCenter.Norm()
 		}
+		_ = hasRoundabout
 
-		// Seat all planned facilities in this sector (1-building Factories, Radars, Repair Facilities,
-		// local Power Supplies, or 2-3 building Standalone Power Plants; sectors can hold combos like
-		// Factory + Power, Factory + Repair, or Factory + Power + Repair while maintaining >= 14.5u clearance).
 		var facPos vec.Vec2
 		facPlans := z.Facilities
 		if len(facPlans) == 0 && z.HasFactory {
@@ -425,17 +490,14 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			facPlans = []gmSectorFacilityPlan{{Kind: fk, Modules: 1}}
 		}
 		if z.HomePlayer < 0 && len(facPlans) > 0 {
-			minR := 10.0
-			if hasRoundabout {
-				minR = 34.0
-			}
-			if exactTargets != nil && exactTargets.HasFactoryTarget[zi] {
-				facPos = gmFindBalancedFactoryPadNear(
-					hub, minR, 56.0, z.Poly, gt, rn, st, cfg, 9.2,
-					exactGF, exactTargets.FactorySide[zi], exactTargets.FactoryTargetOwn[zi], exactTargets.FactoryTargetOpp[zi],
-				)
-			} else {
-				facPos = gmFindDryPadNear(hub, dirCenter.Scale(-1), minR, 46.0, z.Poly, gt, rn, st, cfg, 9.2, rng)
+			facPos = facAnchorPos[zi]
+			if facPos.X == 0 && facPos.Y == 0 {
+				minR := 10.0
+				if plan.HasRoundabout {
+					minR = 34.0
+				}
+				facPos = gmFindDryPadNear(hub, dirCenter.Scale(-1), minR, 48.0, z.Poly, gt, rn, st, cfg, 9.2, rng)
+				facAnchorPos[zi] = facPos
 			}
 			apronDir := hub.Sub(facPos)
 			if apronDir.LenSq() < 1.0 {
@@ -461,12 +523,15 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 					if fp.Kind == mapfmt.FacilityRobotFactory {
 						shortKind = "robot"
 					}
+					bayPos := fcSpec.Modules[0].Pos
 					st.Factories = append(st.Factories, mapfmt.FactorySpec{
 						ID:       fcSpec.ID,
 						Kind:     shortKind,
 						SectorID: zi,
-						Pos:      fcSpec.Modules[0].Pos,
+						Pos:      bayPos,
 					})
+					actualFacBayPos[zi] = bayPos
+					hasFacBay[zi] = true
 				}
 			}
 		}
@@ -511,7 +576,7 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 				obsType := pickBuildingStage()
 				bAng := sl.FaceAngle
 				if obsType == "ruin" && rng.Float64() < 0.14 {
-					bAng += rng.Range(-0.05, 0.05) // subtle structural settling on collapsed ruins only
+					bAng += rng.Range(-0.05, 0.05)
 				}
 				cand := gmBox2D{
 					Center: sl.Pos.Add(vec.V2(rng.Range(-0.9, 0.9), rng.Range(-0.9, 0.9))),
@@ -519,7 +584,6 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 					HalfH:  hh,
 					Angle:  bAng,
 				}
-				// Ensure the building stays clear of all planned virtual local street corridors too.
 				checkCand := func(box gmBox2D) bool {
 					for vi := range plan.VirtualStreets {
 						if plan.VirtualStreets[vi].overlapsBox(box, 2.0) {
@@ -530,7 +594,6 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 				}
 				if !checkCand(cand) {
 					if role == 4 {
-						// Fallback to a standard commercial/industrial building if the lot is too tight for 24-30u!
 						fp = gmPickDistrictArchetype(plan.Kind, 1, placed, rng)
 						hw = fp.hw * rng.Range(0.95, 1.04)
 						hh = fp.hh * rng.Range(0.95, 1.04)
@@ -558,7 +621,6 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 				default:
 					st.BuildingsCount++
 				}
-				// Track virtual local street usage so each used street trims cleanly past its last building!
 				if sl.VirtualIdx >= 0 && sl.VirtualIdx < len(plan.VirtualStreets) {
 					vs := &plan.VirtualStreets[sl.VirtualIdx]
 					vs.UsedCount++
@@ -581,8 +643,6 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			}
 		}
 
-		// Commit, trim, grade & paint ONLY used virtual local streets BEFORE stamping building pads
-		// so every building foundation & sidewalk matches the final graded street elevation!
 		if plan.Kind != gmDistrictWilderness {
 			gmCommitUsedLocalStreets(&plan, gt, rn, st)
 		}
@@ -603,50 +663,44 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			})
 			st.NextObsID++
 		}
+		plans[zi] = plan
+	}
 
-		// 1C. Place sector Flag for all non-HQ zones with clear capture pad & geodesic arrival-time equalization.
-		// In sectors with a Factory (or primary facility), anchor the flag close to the factory yard
-		// (~15..42u from facPos), progressively falling back to wider rings / hub so a flag NEVER
-		// lands inside a building or facility!
+	// --- 2. Terrain-Adaptive Secluded / Hidden Enclaves (including graded gravel/asphalt spur roads!) ---
+	st.placeHiddenEnclaves(gh, zl, gt, rn, p, cfg, canPlaceBox, paintBuildingPad, pickBuildingStage, rng)
+
+	// --- 3. Post-Street / Post-Building Geodesic Refresh & Joint Paired Flag Placement ---
+	// Refresh geodesic field AFTER all local town streets, concrete plazas, enclave spur roads, and
+	// buildings are stamped so joint flag & artifact placement matches Stage-10 travel times!
+	streetGF := exactGF
+	if gt.W*gt.H < 2048*1536 {
+		streetGF = computeGeodesicFieldFull(
+			gt.Heights, gt.Surfaces, rn.Bridges, st.Obstacles, nil, nil,
+			gt.W, gt.H, gt.WaterLevel, hq0Pos, hq1Pos, cfg,
+		)
+	} else {
+		streetGF = computeMultiClassGeodesicField(
+			gt.Heights, gt.Surfaces, rn.Bridges, gt.W, gt.H, gt.WaterLevel, hq0Pos, hq1Pos, cfg,
+		)
+	}
+	st.GeodesicField = streetGF
+
+	flagPositions := gmSelectAllFlagsJointly(
+		zl, plans, exactTargets, facAnchorPos, actualFacBayPos, hasFacBay,
+		gt, rn, st, cfg, streetGF, mapCenter, rng,
+	)
+
+	for zi, z := range zl.Zones {
+		plan := plans[zi]
+		axisAng := plan.AxisAngle
+		facPos := facAnchorPos[zi]
+		if hasFacBay[zi] {
+			facPos = actualFacBayPos[zi]
+		}
 		hasFlag := z.HomePlayer < 0
-		flagPos := hub
+		flagPos := z.HubPos
 		if hasFlag {
-			hasTarget := exactTargets != nil && exactTargets.HasFlagTarget[zi]
-			fSide, fTargetT := 0, 0.0
-			if hasTarget {
-				fSide = exactTargets.FlagSide[zi]
-				fTargetT = exactTargets.FlagTargetT[zi]
-			}
-			flagPlaced := false
-			if facPos.X != 0 || facPos.Y != 0 {
-				fDir := dirCenter
-				if plan.ApronDir.LenSq() > 0.1 {
-					fDir = plan.ApronDir
-				}
-				if pt, ok := gmFindBalancedFlagPadNear(facPos, fDir, 15.0, 42.0, z.Poly, gt, rn, st, cfg, 5.0, exactGF, hasTarget, fSide, fTargetT); ok {
-					flagPos = pt
-					flagPlaced = true
-				} else if pt, ok := gmFindBalancedFlagPadNear(facPos, fDir, 42.0, 74.0, z.Poly, gt, rn, st, cfg, 5.0, exactGF, hasTarget, fSide, fTargetT); ok {
-					flagPos = pt
-					flagPlaced = true
-				}
-			}
-			if !flagPlaced {
-				minR := 8.0
-				if hasRoundabout {
-					minR = 29.0
-				}
-				if pt, ok := gmFindBalancedFlagPadNear(hub, dirCenter, minR, 76.0, z.Poly, gt, rn, st, cfg, 5.0, exactGF, hasTarget, fSide, fTargetT); ok {
-					flagPos = pt
-					flagPlaced = true
-				} else if pt, ok := gmFindBalancedFlagPadNear(hub, dirCenter, 8.0, 110.0, z.Poly, gt, rn, st, cfg, 3.0, exactGF, false, 0, 0); ok {
-					flagPos = pt
-					flagPlaced = true
-				} else {
-					// Last-resort dry pad strictly outside every building/facility footprint.
-					flagPos = gmFindDryPadNear(hub, dirCenter, 12.0, 110.0, z.Poly, gt, rn, st, cfg, 3.0, rng)
-				}
-			}
+			flagPos = flagPositions[zi]
 			st.Protected = append(st.Protected, gmBox2D{
 				Center: flagPos,
 				HalfW:  8.0,
@@ -654,12 +708,11 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 				Angle:  0,
 			})
 			gmFlattenTerracePad(gt.Heights, gt.W, gt.H, flagPos, 6.5, 13.0, gt.WaterLevel+0.35, gt.WaterLevel)
-			// In built-up towns/factories, seat the flag cleanly on a modest concrete plinth linked to the plaza/factory.
 			if plan.Kind == gmDistrictTown || plan.Kind == gmDistrictFactory {
 				gmPaintOrientedYard(gt, rn, flagPos, 5.5, 5.5, axisAng, SurfConcrete, p.Vegetation, p.WreckAmount, rng)
 				linkTarget := plan.PlazaCenter
 				hasLink := plan.PlazaRadius > 0 && flagPos.Dist(plan.PlazaCenter) <= 34.0
-				if (facPos.X != 0 || facPos.Y != 0) && flagPos.Dist(facPos) <= 44.0 {
+				if (facPos.X != 0 || facPos.Y != 0) && flagPos.Dist(facPos) <= 46.0 {
 					linkTarget = facPos
 					hasLink = true
 				}
@@ -669,11 +722,10 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			}
 		}
 
-		// 1D. Place intentional industrial/urban storytelling props (explosive fuel_tank silos,
-		// radio_mast towers, cargo_prop containers/trucks, and breached perimeter fence/wall rims)
-		// AFTER flags and buildings so nothing ever crowds flags, roads, aprons, or XL alleys.
+		// Place industrial/urban storytelling props & perimeter rims AFTER finalized flags so nothing crowds flags!
 		if plan.Kind != gmDistrictWilderness {
 			gmPlaceDistrictPropsAndPerimeter(&plan, z, gt, rn, st, p, cfg, rng)
+			plans[zi] = plan
 		}
 
 		income := cfg.SectorIncome
@@ -694,10 +746,7 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 		}
 	}
 
-	// --- 2. Terrain-Adaptive Secluded / Hidden Enclaves (50% no road, 30% gravel spur, 20% asphalt spur) ---
-	st.placeHiddenEnclaves(gh, zl, gt, rn, p, cfg, canPlaceBox, paintBuildingPad, pickBuildingStage, rng)
-
-	// --- 3. Metadata-Only Artifact Spots (from ResolvePowerupSplit, prioritizing hidden enclaves!) ---
+	// --- 4. Metadata-Only Artifact Spots (jointly paired on post-street geodesic field!) ---
 	_, targetArtifacts := ResolvePowerupSplit(p)
 	if targetArtifacts > 0 {
 		st.placeArtifactSpots(zl, gt, rn, targetArtifacts, cfg, rng)
@@ -1023,51 +1072,569 @@ func (st *gmSettlements) placeHiddenEnclaves(
 	}
 }
 
-// placeArtifactSpots places metadata-only Spots["artifact_N"] markers, prioritizing hidden enclaves
-// first and filling remaining quota with quiet scenic terrace/overlook spots.
+// placeArtifactSpots places metadata-only Spots["artifact_N"] markers, pairing secluded hidden
+// enclaves and neutral zones by exact geodesic arrival time so discovery races stay symmetric.
 func (st *gmSettlements) placeArtifactSpots(zl *gmZoneLayout, gt *gmTerrain, rn *gmRoadNetwork, target int, cfg RefineConfig, rng *splitMixRNG) {
+	if target <= 0 {
+		return
+	}
 	placed := 0
+	gf := st.GeodesicField
+	sideRatio := cfg.ResolvedFairnessConfig().SideOwnershipRatio
+	tBase := 18.0
+	if gf != nil && gf.TBaseSec > 0 {
+		tBase = gf.TBaseSec
+	}
+
+	isFarEnough := func(pt vec.Vec2) bool {
+		for _, existing := range st.Spots {
+			if existing.Dist(pt) < 72.0 {
+				return false
+			}
+		}
+		return true
+	}
 	addSpot := func(pos vec.Vec2) {
 		placed++
 		st.Spots[fmt.Sprintf("artifact_%d", placed)] = pos
 		st.Protected = append(st.Protected, gmBox2D{Center: pos, HalfW: 5.0, HalfH: 5.0})
 	}
 
-	// 1. Seed artifacts inside secluded/hidden enclaves first!
-	for _, enc := range st.Enclaves {
-		if placed >= target {
-			break
+	// 1. Pair artifacts inside geodesic-matched hidden enclaves first.
+	if gf != nil && len(st.Enclaves) >= 2 {
+		type encRec struct {
+			center vec.Vec2
+			t0, t1 float64
 		}
-		spot := gmFindDryPadNear(enc.Center, vec.V2(1, 0), 8.0, 28.0, nil, gt, rn, st, cfg, 4.5, rng)
-		addSpot(spot)
+		var bEnc, rEnc []encRec
+		for _, enc := range st.Enclaves {
+			t0, t1, ok := gf.SamplePairEarlySec(enc.Center)
+			if !ok {
+				continue
+			}
+			if t0 < t1*sideRatio {
+				bEnc = append(bEnc, encRec{center: enc.Center, t0: t0, t1: t1})
+			} else if t1 < t0*sideRatio {
+				rEnc = append(rEnc, encRec{center: enc.Center, t0: t0, t1: t1})
+			}
+		}
+		usedR := make([]bool, len(rEnc))
+		for _, be := range bEnc {
+			if placed+2 > target {
+				break
+			}
+			bestRI := -1
+			bestRel := 0.24
+			for ri, re := range rEnc {
+				if usedR[ri] {
+					continue
+				}
+				rel := math.Abs(be.t0-re.t1) / (0.5*(be.t0+re.t1) + tBase)
+				if rel < bestRel {
+					bestRel = rel
+					bestRI = ri
+				}
+			}
+			if bestRI < 0 {
+				continue
+			}
+			spotB := gmFindDryPadNear(be.center, vec.V2(1, 0), 8.0, 28.0, nil, gt, rn, st, cfg, 4.5, rng)
+			spotR := gmFindDryPadNear(rEnc[bestRI].center, vec.V2(-1, 0), 8.0, 28.0, nil, gt, rn, st, cfg, 4.5, rng)
+			if isFarEnough(spotB) && isFarEnough(spotR) && spotB.Dist(spotR) >= 72.0 {
+				usedR[bestRI] = true
+				addSpot(spotB)
+				addSpot(spotR)
+			}
+		}
 	}
 
-	// 2. Fill remaining quota across quiet non-HQ zones.
-	for tries := 0; tries < 120 && placed < target; tries++ {
-		zi := rng.Intn(len(zl.Zones))
-		z := zl.Zones[zi]
+	// 2. Pair remaining even quota across geodesic-matched neutral zones.
+	n := len(zl.Zones)
+	zT0 := make([]float64, n)
+	zT1 := make([]float64, n)
+	var bZones, rZones, midZones []int
+	for zi, z := range zl.Zones {
 		if z.HomePlayer >= 0 {
 			continue
 		}
-		pt := z.HubPos.Add(vec.V2(rng.Range(-95, 95), rng.Range(-95, 95)))
-		if !gmInsideMap(pt, gt.W, gt.H, 42.0) || !gmPointInPoly(pt, z.Poly) {
-			continue
+		if gf != nil {
+			t0, t1, ok := gf.SamplePairEarlySec(z.HubPos)
+			if !ok {
+				continue
+			}
+			zT0[zi], zT1[zi] = t0, t1
+			if t0 < t1*sideRatio {
+				bZones = append(bZones, zi)
+			} else if t1 < t0*sideRatio {
+				rZones = append(rZones, zi)
+			} else {
+				midZones = append(midZones, zi)
+			}
+		} else {
+			midZones = append(midZones, zi)
 		}
-		if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, 5.0) {
-			continue
+	}
+
+	findBalancedArtifactInZone := func(zi, side int, targetT float64) (vec.Vec2, bool) {
+		z := zl.Zones[zi]
+		spd := 9.0
+		if gf != nil && gf.MeanSpeedUS > 0 {
+			spd = gf.MeanSpeedUS
 		}
-		tooClose := false
-		for _, existing := range st.Spots {
-			if existing.Dist(pt) < 85.0 {
-				tooClose = true
-				break
+		var bestPt vec.Vec2
+		bestSc := math.Inf(1)
+		found := false
+		for tries := 0; tries < 36; tries++ {
+			pt := z.HubPos.Add(vec.V2(rng.Range(-85, 85), rng.Range(-85, 85)))
+			if !gmInsideMap(pt, gt.W, gt.H, 42.0) || !gmPointInPoly(pt, z.Poly) {
+				continue
+			}
+			if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, 5.0) || !isFarEnough(pt) {
+				continue
+			}
+			sc := 0.0
+			if gf != nil {
+				t0, t1, ok := gf.SamplePairEarlySec(pt)
+				if !ok {
+					continue
+				}
+				switch side {
+				case 0:
+					sc = math.Abs(t0-targetT) * spd
+				case 1:
+					sc = math.Abs(t1-targetT) * spd
+				default:
+					sc = math.Abs(t0-t1) * spd
+				}
+			}
+			if !found || sc < bestSc {
+				bestSc = sc
+				bestPt = pt
+				found = true
 			}
 		}
-		if tooClose {
+		return bestPt, found
+	}
+
+	if remPairs := (target - placed) / 2; remPairs > 0 && len(bZones) > 0 && len(rZones) > 0 {
+		pairs := matchBalancedZonePairs(bZones, rZones, zT0, zT1, nil, minInt(remPairs, minInt(len(bZones), len(rZones))), tBase)
+		for _, pr := range pairs {
+			if placed+2 > target {
+				break
+			}
+			sharedT := 0.5 * (zT0[pr[0]] + zT1[pr[1]])
+			if pB, okB := findBalancedArtifactInZone(pr[0], 0, sharedT); okB {
+				if pR, okR := findBalancedArtifactInZone(pr[1], 1, sharedT); okR && pB.Dist(pR) >= 72.0 {
+					addSpot(pB)
+					addSpot(pR)
+				}
+			}
+		}
+	}
+
+	// 3. Place any odd/remaining spot strictly on the most symmetric midline spots.
+	sort.Slice(midZones, func(i, j int) bool {
+		return math.Abs(zT0[midZones[i]]-zT1[midZones[i]]) < math.Abs(zT0[midZones[j]]-zT1[midZones[j]])
+	})
+	for _, zi := range midZones {
+		if placed >= target {
+			break
+		}
+		if pt, ok := findBalancedArtifactInZone(zi, 2, 0); ok {
+			addSpot(pt)
+		}
+	}
+}
+
+// --- Joint (Blue, Red) Facility & Flag Co-Optimization Helpers ---
+
+type gmTimedPadCand struct {
+	pt       vec.Vec2
+	r        float64
+	e0, e1   float64
+	c0, c1   float64
+	eff0     float64
+	eff1     float64
+	extraPen float64
+}
+
+func gmSelectAllFacilityPadsJointly(
+	zl *gmZoneLayout,
+	plans []gmDistrictPlan,
+	tgt *gmObjectiveTargets,
+	gt *gmTerrain,
+	rn *gmRoadNetwork,
+	st *gmSettlements,
+	cfg RefineConfig,
+	gf *gmGeodesicField,
+	mapCenter vec.Vec2,
+	rng *splitMixRNG,
+) []vec.Vec2 {
+	n := len(zl.Zones)
+	out := make([]vec.Vec2, n)
+	if gf == nil {
+		return out
+	}
+	spd := math.Max(1.0, gf.MeanSpeedUS)
+	sideRatio := cfg.ResolvedFairnessConfig().SideOwnershipRatio
+	if gf.SideRatio > 0 && gf.SideRatio < 1.0 {
+		sideRatio = gf.SideRatio
+	}
+
+	zoneHasFacilities := func(zi int) bool {
+		z := zl.Zones[zi]
+		return z.HomePlayer < 0 && (z.HasFactory || len(z.Facilities) > 0)
+	}
+
+	gatherFacCands := func(zi int) []gmTimedPadCand {
+		z := zl.Zones[zi]
+		hub := z.HubPos
+		minR := 10.0
+		if plans[zi].HasRoundabout {
+			minR = 34.0
+		}
+		var cands []gmTimedPadCand
+		for r := minR; r <= 64.0; r += 5.5 {
+			for k := 0; k < 20; k++ {
+				ang := float64(k) * (2.0 * math.Pi / 20.0)
+				pt := hub.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
+				if len(z.Poly) >= 3 && !gmPointInPoly(pt, z.Poly) {
+					continue
+				}
+				if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, 9.2) {
+					continue
+				}
+				e0, e1, okE := gf.SamplePairEarlySec(pt)
+				c0, c1, okC := gf.SamplePairCombatSec(pt)
+				if !okE || !okC {
+					continue
+				}
+				cands = append(cands, gmTimedPadCand{
+					pt:   pt,
+					r:    r,
+					e0:   e0,
+					e1:   e1,
+					c0:   c0,
+					c1:   c1,
+					eff0: 0.55*e0 + 0.45*c0,
+					eff1: 0.55*e1 + 0.45*c1,
+				})
+			}
+		}
+		return cands
+	}
+
+	assigned := make([]bool, n)
+	if tgt != nil {
+		for _, pr := range tgt.FacilityPairs {
+			bi, ri := pr[0], pr[1]
+			if !zoneHasFacilities(bi) || !zoneHasFacilities(ri) {
+				continue
+			}
+			candsB := gatherFacCands(bi)
+			candsR := gatherFacCands(ri)
+			if len(candsB) > 0 && len(candsR) > 0 {
+				bestCost := math.Inf(1)
+				bestB, bestR := 0, 0
+				for i, cb := range candsB {
+					for j, cr := range candsR {
+						cost := 4.0*math.Abs(cb.eff0-cr.eff1)*spd +
+							1.6*math.Abs(cb.c0-cr.c1)*spd +
+							1.0*math.Abs(cb.eff1-cr.eff0)*spd +
+							0.04*(cb.r+cr.r)
+						if cb.eff0 >= cb.eff1*sideRatio {
+							cost += 260.0
+						}
+						if cr.eff1 >= cr.eff0*sideRatio {
+							cost += 260.0
+						}
+						if cost < bestCost {
+							bestCost = cost
+							bestB = i
+							bestR = j
+						}
+					}
+				}
+				out[bi] = candsB[bestB].pt
+				out[ri] = candsR[bestR].pt
+				assigned[bi] = true
+				assigned[ri] = true
+			}
+		}
+	}
+
+	// Remaining facility sectors (contested central sectors or fallback singletons): minimize |eff0 - eff1|.
+	for zi := 0; zi < n; zi++ {
+		if assigned[zi] || !zoneHasFacilities(zi) {
 			continue
 		}
-		addSpot(pt)
+		cands := gatherFacCands(zi)
+		if len(cands) > 0 {
+			bestI := 0
+			bestCost := math.Inf(1)
+			for i, c := range cands {
+				cost := 4.2*math.Abs(c.eff0-c.eff1)*spd + 1.4*math.Abs(c.c0-c.c1)*spd + 0.05*c.r
+				if c.eff0 < c.eff1*sideRatio || c.eff1 < c.eff0*sideRatio {
+					cost += 180.0
+				}
+				if cost < bestCost {
+					bestCost = cost
+					bestI = i
+				}
+			}
+			out[zi] = cands[bestI].pt
+		} else {
+			hub := zl.Zones[zi].HubPos
+			minR := 10.0
+			if plans[zi].HasRoundabout {
+				minR = 34.0
+			}
+			dirCenter := mapCenter.Sub(hub)
+			if dirCenter.LenSq() > 1.0 {
+				dirCenter = dirCenter.Norm()
+			} else {
+				dirCenter = vec.V2(1, 0)
+			}
+			out[zi] = gmFindDryPadNear(hub, dirCenter.Scale(-1), minR, 48.0, zl.Zones[zi].Poly, gt, rn, st, cfg, 9.2, rng)
+		}
+		assigned[zi] = true
 	}
+	return out
+}
+
+func gmSelectAllFlagsJointly(
+	zl *gmZoneLayout,
+	plans []gmDistrictPlan,
+	tgt *gmObjectiveTargets,
+	facAnchorPos []vec.Vec2,
+	actualFacBayPos []vec.Vec2,
+	hasFacBay []bool,
+	gt *gmTerrain,
+	rn *gmRoadNetwork,
+	st *gmSettlements,
+	cfg RefineConfig,
+	gf *gmGeodesicField,
+	mapCenter vec.Vec2,
+	rng *splitMixRNG,
+) []vec.Vec2 {
+	n := len(zl.Zones)
+	out := make([]vec.Vec2, n)
+	gd := cfg.ResolvedGameData()
+	tCap := 3.0
+	if gd != nil && gd.Economy.FlagCaptureSeconds > 0 {
+		tCap = gd.Economy.FlagCaptureSeconds
+	}
+	spd := 9.0
+	sideRatio := cfg.ResolvedFairnessConfig().SideOwnershipRatio
+	if gf != nil {
+		if gf.MeanSpeedUS > 0 {
+			spd = gf.MeanSpeedUS
+		}
+		if gf.SideRatio > 0 && gf.SideRatio < 1.0 {
+			sideRatio = gf.SideRatio
+		}
+	}
+
+	// Precompute exact combat reinforcement times at each placed Factory bay so flag placement
+	// can actively cancel any tiny residual factory-bay offset in eff = 0.55*cap + 0.45*cFac!
+	facC0 := make([]float64, n)
+	facC1 := make([]float64, n)
+	if gf != nil {
+		for zi := 0; zi < n; zi++ {
+			if hasFacBay[zi] {
+				if c0, c1, ok := gf.SamplePairCombatSec(actualFacBayPos[zi]); ok {
+					facC0[zi], facC1[zi] = c0, c1
+				}
+			}
+		}
+	}
+
+	gatherFlagCands := func(zi int) []gmTimedPadCand {
+		z := zl.Zones[zi]
+		hub := z.HubPos
+		var cands []gmTimedPadCand
+		tryRing := func(anchor vec.Vec2, rMin, rMax, rStep float64, nAng int, clr float64, distBasePen float64) {
+			for r := rMin; r <= rMax; r += rStep {
+				for k := 0; k < nAng; k++ {
+					ang := float64(k) * (2.0 * math.Pi / float64(nAng))
+					pt := anchor.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
+					if len(z.Poly) >= 3 && !gmPointInPoly(pt, z.Poly) {
+						continue
+					}
+					if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, clr) {
+						continue
+					}
+					e0, e1 := pt.Dist(zl.Zones[zl.HQ0].HubPos)/spd, pt.Dist(zl.Zones[zl.HQ1].HubPos)/spd
+					if gf != nil {
+						var ok bool
+						e0, e1, ok = gf.SamplePairEarlySec(pt)
+						if !ok {
+							continue
+						}
+					}
+					pen := distBasePen + 0.035*r
+					fcx := clampInt(int(pt.X)/2, 0, gt.SW-1)
+					fcy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
+					if rn.RoadMask2u[fcy*gt.SW+fcx] == 1 {
+						pen += 48.0 // keep flags off active paved street carriageways
+					}
+					cands = append(cands, gmTimedPadCand{
+						pt:       pt,
+						r:        r,
+						e0:       e0 + tCap,
+						e1:       e1 + tCap,
+						extraPen: pen,
+					})
+				}
+			}
+		}
+
+		fAnchor := facAnchorPos[zi]
+		if fAnchor.X != 0 || fAnchor.Y != 0 {
+			// Primary compound ring [15..46u] around facility yard, plus extended [48..84u] ring with gentle penalty.
+			tryRing(fAnchor, 15.0, 46.0, 4.5, 24, 5.0, 0.0)
+			extPen := 4.5
+			if !hasFacBay[zi] {
+				// Non-factory Power/Radar/Repair sectors allow wider flag placement with minimal penalty to close river/mountain timing gaps.
+				extPen = 1.8
+			}
+			tryRing(fAnchor, 48.0, 88.0, 5.5, 20, 5.0, extPen)
+		}
+		if len(cands) < 10 || !hasFacBay[zi] {
+			minR := 8.0
+			if plans[zi].HasRoundabout {
+				minR = 29.0
+			}
+			basePen := 0.0
+			if fAnchor.X != 0 || fAnchor.Y != 0 {
+				if hasFacBay[zi] {
+					basePen = 11.0
+				} else {
+					basePen = 3.2
+				}
+			}
+			tryRing(hub, minR, 112.0, 6.0, 24, 5.0, basePen)
+			// Also sample inward toward polygon vertices for large outer sectors so wide timing spans are reachable.
+			for _, vtx := range z.Poly {
+				for _, frac := range [3]float64{0.35, 0.55, 0.74} {
+					pt := hub.Lerp(vtx, frac)
+					if len(z.Poly) >= 3 && !gmPointInPoly(pt, z.Poly) {
+						continue
+					}
+					if !gmIsSpotDryAndClear(pt, gt, rn, st, cfg, 5.0) {
+						continue
+					}
+					if gf != nil {
+						if e0, e1, ok := gf.SamplePairEarlySec(pt); ok {
+							pen := basePen + 0.028*pt.Dist(hub)
+							fcx := clampInt(int(pt.X)/2, 0, gt.SW-1)
+							fcy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
+							if rn.RoadMask2u[fcy*gt.SW+fcx] == 1 {
+								pen += 48.0
+							}
+							cands = append(cands, gmTimedPadCand{
+								pt:       pt,
+								r:        pt.Dist(hub),
+								e0:       e0 + tCap,
+								e1:       e1 + tCap,
+								extraPen: pen,
+							})
+						}
+					}
+				}
+			}
+		}
+		if len(cands) == 0 {
+			tryRing(hub, 8.0, 115.0, 6.0, 20, 3.0, 0.0)
+		}
+		return cands
+	}
+
+	assigned := make([]bool, n)
+	if tgt != nil {
+		for _, pr := range tgt.AllFlagPairs {
+			bi, ri := pr[0], pr[1]
+			if zl.Zones[bi].HomePlayer >= 0 || zl.Zones[ri].HomePlayer >= 0 {
+				continue
+			}
+			candsB := gatherFlagCands(bi)
+			candsR := gatherFlagCands(ri)
+			if len(candsB) > 0 && len(candsR) > 0 {
+				hasSidePowerOrFac := len(zl.Zones[bi].Facilities) > 0 || len(zl.Zones[ri].Facilities) > 0 || zl.Zones[bi].HasFactory || zl.Zones[ri].HasFactory
+				bothFacs := hasFacBay[bi] && hasFacBay[ri]
+				bestCost := math.Inf(1)
+				bestB, bestR := 0, 0
+				for i, cb := range candsB {
+					actOwnB := 0.55*cb.e0 + 0.45*facC0[bi]
+					for j, cr := range candsR {
+						cost := 4.6*math.Abs(cb.e0-cr.e1)*spd +
+							1.1*math.Abs(cb.e1-cr.e0)*spd +
+							cb.extraPen + cr.extraPen
+						if bothFacs {
+							actOwnR := 0.55*cr.e1 + 0.45*facC1[ri]
+							cost += 5.2 * math.Abs(actOwnB-actOwnR) * spd
+						}
+						if hasSidePowerOrFac {
+							if cb.e0 >= cb.e1*sideRatio {
+								cost += 220.0
+							}
+							if cr.e1 >= cr.e0*sideRatio {
+								cost += 220.0
+							}
+						}
+						if cost < bestCost {
+							bestCost = cost
+							bestB = i
+							bestR = j
+						}
+					}
+				}
+				out[bi] = candsB[bestB].pt
+				out[ri] = candsR[bestR].pt
+				assigned[bi] = true
+				assigned[ri] = true
+			}
+		}
+	}
+
+	// Place remaining non-HQ flags (contested midline + any unmatched singletons) minimizing |cap0 - cap1|.
+	for zi, z := range zl.Zones {
+		if z.HomePlayer >= 0 || assigned[zi] {
+			continue
+		}
+		cands := gatherFlagCands(zi)
+		if len(cands) > 0 {
+			hasMidFacOrPow := len(z.Facilities) > 0 || z.HasFactory
+			bestI := 0
+			bestCost := math.Inf(1)
+			for i, c := range cands {
+				cost := 4.8*math.Abs(c.e0-c.e1)*spd + c.extraPen
+				if hasFacBay[zi] {
+					act0 := 0.55*c.e0 + 0.45*facC0[zi]
+					act1 := 0.55*c.e1 + 0.45*facC1[zi]
+					cost += 4.5 * math.Abs(act0-act1) * spd
+				}
+				if hasMidFacOrPow && (c.e0 < c.e1*sideRatio || c.e1 < c.e0*sideRatio) {
+					cost += 180.0
+				}
+				if cost < bestCost {
+					bestCost = cost
+					bestI = i
+				}
+			}
+			out[zi] = cands[bestI].pt
+		} else {
+			dirCenter := mapCenter.Sub(z.HubPos)
+			if dirCenter.LenSq() > 1.0 {
+				dirCenter = dirCenter.Norm()
+			} else {
+				dirCenter = vec.V2(1, 0)
+			}
+			out[zi] = gmFindDryPadNear(z.HubPos, dirCenter, 12.0, 110.0, z.Poly, gt, rn, st, cfg, 3.0, rng)
+		}
+		assigned[zi] = true
+	}
+	return out
 }
 
 // --- Settlement Helpers ---
@@ -1146,6 +1713,16 @@ func gmFindBalancedFactoryPadNear(
 	bestPt := center
 	bestScore := math.Inf(1)
 	found := false
+	spd := 9.0
+	sideRatio := cfg.ResolvedFairnessConfig().SideOwnershipRatio
+	if gf != nil {
+		if gf.MeanSpeedUS > 0 {
+			spd = gf.MeanSpeedUS
+		}
+		if gf.SideRatio > 0 && gf.SideRatio < 1.0 {
+			sideRatio = gf.SideRatio
+		}
+	}
 
 	for r := minR; r <= maxR; r += 5.5 {
 		for k := 0; k < 16; k++ {
@@ -1163,19 +1740,19 @@ func gmFindBalancedFactoryPadNear(
 			}
 			var sc float64
 			switch side {
-			case 0: // Blue half factory
-				sc = 2.4*math.Abs(t0-targetOwn) + 0.85*math.Abs(t1-targetOpp) + 0.14*r
-				if t0 >= t1*0.92 {
+			case 0: // Blue half factory (convert seconds delta into equivalent world units via spd)
+				sc = 2.4*math.Abs(t0-targetOwn)*spd + 0.85*math.Abs(t1-targetOpp)*spd + 0.14*r
+				if t0 >= t1*sideRatio {
 					sc += 260.0 // preserve strict Blue half classification!
 				}
 			case 1: // Red half factory
-				sc = 2.4*math.Abs(t1-targetOwn) + 0.85*math.Abs(t0-targetOpp) + 0.14*r
-				if t1 >= t0*0.92 {
+				sc = 2.4*math.Abs(t1-targetOwn)*spd + 0.85*math.Abs(t0-targetOpp)*spd + 0.14*r
+				if t1 >= t0*sideRatio {
 					sc += 260.0 // preserve strict Red half classification!
 				}
 			default: // Contested central factory
-				sc = 3.0*math.Abs(t0-t1) + 0.12*r
-				if t0 < t1*0.92 || t1 < t0*0.92 {
+				sc = 3.0*math.Abs(t0-t1)*spd + 0.12*r
+				if t0 < t1*sideRatio || t1 < t0*sideRatio {
 					sc += 180.0
 				}
 			}
@@ -1212,6 +1789,10 @@ func gmFindBalancedFlagPadNear(
 	bestPt := center
 	bestScore := math.Inf(1)
 	found := false
+	spd := 9.0
+	if gf != nil && gf.MeanSpeedUS > 0 {
+		spd = gf.MeanSpeedUS
+	}
 
 	for r := minR; r <= maxR; r += 5.0 {
 		for k := 0; k < 24; k++ {
@@ -1231,11 +1812,11 @@ func gmFindBalancedFlagPadNear(
 			if hasTarget {
 				switch side {
 				case 0:
-					sc = 2.6*math.Abs(t0-targetT) + 0.35*r
+					sc = 2.6*math.Abs(t0-targetT)*spd + 0.35*r
 				case 1:
-					sc = 2.6*math.Abs(t1-targetT) + 0.35*r
+					sc = 2.6*math.Abs(t1-targetT)*spd + 0.35*r
 				default:
-					sc = 2.6*math.Abs(t0-t1) + 0.35*r
+					sc = 2.6*math.Abs(t0-t1)*spd + 0.35*r
 				}
 			} else {
 				// Non-targeted zone: prefer close to anchor and gently aligned with prefDir.

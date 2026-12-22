@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 
+	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/mapfmt"
 	"github.com/whisk/project-aa/vec"
 )
@@ -32,61 +34,89 @@ const (
 	SurfForestFloor uint8 = 15
 )
 
-// RefineConfig configures the sketch-to-map refiner.
+// RefineConfig configures map generation, sketch refinement, validation, and fairness evaluation.
+// When GameData is nil, DefaultRefineConfig and ResolvedGameData automatically use data.LoadEmbedded();
+// callers and tests can attach a custom or mutated *data.GameData to re-evaluate or generate maps
+// under any unit, surface, physics, obstacle, or economy configuration with zero global state lock-in.
 type RefineConfig struct {
 	Name             string
 	Seed             int64
-	LevelHeight      float64 // default 6.0
-	BaseHeight       float64 // height of level 0 above zero (default 4.0)
-	WaterLevel       float64 // default 2.0
-	MaxHeight        float64 // default 64.0
-	GentleMaxSlope   float64 // default 0.30
-	MaxSlope         float64 // default 0.65
-	HomeSectorIncome float64 // default 8.0
-	SectorIncome     float64 // default 4.0
-	RockHeight       float64 // default 8.0
+	LevelHeight      float64 // derived from GameData.Physics.HeightLevelUnits
+	BaseHeight       float64 // height of level 0 above zero (2 * WaterLevel by default)
+	WaterLevel       float64 // derived from GameData.Physics.WaterLevel
+	MaxHeight        float64 // default mapfmt.DefaultMaxHeight (64.0)
+	GentleMaxSlope   float64 // derived from GameData.Physics.GentleMaxSlope
+	MaxSlope         float64 // derived from GameData.Physics.MaxSlope
+	HomeSectorIncome float64 // derived from GameData.Economy.HomeSectorIncome
+	SectorIncome     float64 // derived from GameData.Economy.SectorIncome
+	RockHeight       float64 // derived from GameData.Obstacles["rock"].Height
+
+	GameData *data.GameData  // optional live/custom GameData (nil => embedded GameData)
+	Fairness *FairnessConfig // optional fairness scoring configuration (nil => DefaultFairnessConfig)
 }
 
-// DefaultRefineConfig returns standard refiner parameters.
-func DefaultRefineConfig(name string, seed int64) RefineConfig {
-	return RefineConfig{
-		Name:             name,
-		Seed:             seed,
-		LevelHeight:      6.0,
-		BaseHeight:       4.0,
-		WaterLevel:       2.0,
-		MaxHeight:        mapfmt.DefaultMaxHeight,
-		GentleMaxSlope:   0.30,
-		MaxSlope:         0.65,
-		HomeSectorIncome: 8.0,
-		SectorIncome:     4.0,
-		RockHeight:       8.0,
-	}
+var (
+	defaultGDOnce sync.Once
+	defaultGD     *data.GameData
+)
+
+func defaultEmbeddedGameData() *data.GameData {
+	defaultGDOnce.Do(func() {
+		if gd, err := data.LoadEmbedded(); err == nil {
+			defaultGD = gd
+		}
+	})
+	return defaultGD
 }
 
-// Refine converts a coarse Sketch into a detailed MapPackage.
-func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []ValidationIssue, error) {
-	if sketch == nil {
-		return nil, nil, fmt.Errorf("nil sketch")
+// ResolvedGameData returns cfg.GameData if explicitly provided, otherwise the embedded GameData.
+func (cfg RefineConfig) ResolvedGameData() *data.GameData {
+	if cfg.GameData != nil {
+		return cfg.GameData
 	}
-	exp, err := sketch.Expand()
-	if err != nil {
-		return nil, nil, fmt.Errorf("expand sketch: %w", err)
+	return defaultEmbeddedGameData()
+}
+
+// ResolvedFairnessConfig returns cfg.Fairness sanitized with defaults, or DefaultFairnessConfig().
+func (cfg RefineConfig) ResolvedFairnessConfig() FairnessConfig {
+	if cfg.Fairness != nil {
+		return cfg.Fairness.withDefaults()
+	}
+	return DefaultFairnessConfig()
+}
+
+// RefineConfigFromGameData constructs a RefineConfig whose physics, slope, water, obstacle, and
+// economy parameters are derived directly from gd (falling back to embedded GameData when gd is nil).
+func RefineConfigFromGameData(name string, seed int64, gd *data.GameData) RefineConfig {
+	if gd == nil {
+		gd = defaultEmbeddedGameData()
+	}
+	cfg := RefineConfig{
+		Name:      name,
+		Seed:      seed,
+		MaxHeight: mapfmt.DefaultMaxHeight,
+		GameData:  gd,
+	}
+	if gd != nil {
+		cfg.LevelHeight = gd.Physics.HeightLevelUnits
+		cfg.WaterLevel = gd.Physics.WaterLevel
+		cfg.BaseHeight = gd.Physics.WaterLevel * 2.0
+		cfg.GentleMaxSlope = gd.Physics.GentleMaxSlope
+		cfg.MaxSlope = gd.Physics.MaxSlope
+		cfg.HomeSectorIncome = gd.Economy.HomeSectorIncome
+		cfg.SectorIncome = gd.Economy.SectorIncome
+		if rock, ok := gd.Obstacles.Obstacles["rock"]; ok && rock.Height > 0 {
+			cfg.RockHeight = rock.Height
+		}
 	}
 	if cfg.LevelHeight <= 0 {
 		cfg.LevelHeight = 6.0
 	}
-	if exp.LevelHeight > 0 {
-		cfg.LevelHeight = exp.LevelHeight
-	}
-	if cfg.BaseHeight <= 0 {
-		cfg.BaseHeight = 4.0
-	}
 	if cfg.WaterLevel <= 0 {
 		cfg.WaterLevel = 2.0
 	}
-	if cfg.MaxHeight <= 0 {
-		cfg.MaxHeight = mapfmt.DefaultMaxHeight
+	if cfg.BaseHeight <= 0 {
+		cfg.BaseHeight = cfg.WaterLevel * 2.0
 	}
 	if cfg.GentleMaxSlope <= 0 {
 		cfg.GentleMaxSlope = 0.30
@@ -98,10 +128,89 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 		cfg.HomeSectorIncome = 8.0
 	}
 	if cfg.SectorIncome <= 0 {
-		cfg.SectorIncome = 4.0
+		cfg.SectorIncome = 3.5
 	}
 	if cfg.RockHeight <= 0 {
 		cfg.RockHeight = 8.0
+	}
+	return cfg
+}
+
+// DefaultRefineConfig returns standard refiner parameters populated directly from embedded GameData.
+func DefaultRefineConfig(name string, seed int64) RefineConfig {
+	return RefineConfigFromGameData(name, seed, nil)
+}
+
+// Refine converts a coarse Sketch into a detailed MapPackage.
+func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []ValidationIssue, error) {
+	if sketch == nil {
+		return nil, nil, fmt.Errorf("nil sketch")
+	}
+	exp, err := sketch.Expand()
+	if err != nil {
+		return nil, nil, fmt.Errorf("expand sketch: %w", err)
+	}
+	gd := cfg.ResolvedGameData()
+	if cfg.LevelHeight <= 0 {
+		if gd != nil && gd.Physics.HeightLevelUnits > 0 {
+			cfg.LevelHeight = gd.Physics.HeightLevelUnits
+		} else {
+			cfg.LevelHeight = 6.0
+		}
+	}
+	if exp.LevelHeight > 0 {
+		cfg.LevelHeight = exp.LevelHeight
+	}
+	if cfg.WaterLevel <= 0 {
+		if gd != nil && gd.Physics.WaterLevel > 0 {
+			cfg.WaterLevel = gd.Physics.WaterLevel
+		} else {
+			cfg.WaterLevel = 2.0
+		}
+	}
+	if cfg.BaseHeight <= 0 {
+		cfg.BaseHeight = cfg.WaterLevel * 2.0
+	}
+	if cfg.MaxHeight <= 0 {
+		cfg.MaxHeight = mapfmt.DefaultMaxHeight
+	}
+	if cfg.GentleMaxSlope <= 0 {
+		if gd != nil && gd.Physics.GentleMaxSlope > 0 {
+			cfg.GentleMaxSlope = gd.Physics.GentleMaxSlope
+		} else {
+			cfg.GentleMaxSlope = 0.30
+		}
+	}
+	if cfg.MaxSlope <= 0 {
+		if gd != nil && gd.Physics.MaxSlope > 0 {
+			cfg.MaxSlope = gd.Physics.MaxSlope
+		} else {
+			cfg.MaxSlope = 0.65
+		}
+	}
+	if cfg.HomeSectorIncome <= 0 {
+		if gd != nil && gd.Economy.HomeSectorIncome > 0 {
+			cfg.HomeSectorIncome = gd.Economy.HomeSectorIncome
+		} else {
+			cfg.HomeSectorIncome = 8.0
+		}
+	}
+	if cfg.SectorIncome <= 0 {
+		if gd != nil && gd.Economy.SectorIncome > 0 {
+			cfg.SectorIncome = gd.Economy.SectorIncome
+		} else {
+			cfg.SectorIncome = 3.5
+		}
+	}
+	if cfg.RockHeight <= 0 {
+		if gd != nil {
+			if rock, ok := gd.Obstacles.Obstacles["rock"]; ok && rock.Height > 0 {
+				cfg.RockHeight = rock.Height
+			}
+		}
+		if cfg.RockHeight <= 0 {
+			cfg.RockHeight = 8.0
+		}
 	}
 
 	w, h := exp.Width, exp.Height
@@ -597,7 +706,7 @@ func Refine(sketch *mapfmt.Sketch, cfg RefineConfig) (*mapfmt.MapPackage, []Vali
 	for i := range fordMask {
 		fordMask[i] = roadSurfMask[i] || dirtRoadSurfMask[i]
 	}
-	exposeShallowRiverbedSurfaces(heightsF32, surfaces, w, h, cfg.WaterLevel, exp.Biome, fordMask)
+	exposeShallowRiverbedSurfaces(heightsF32, surfaces, w, h, cfg.WaterLevel, exp.Biome, fordMask, cfg.ResolvedGameData())
 
 	// Attach factories to their containing sector.
 	for i := range factories {
