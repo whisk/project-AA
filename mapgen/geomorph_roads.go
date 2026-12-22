@@ -1914,6 +1914,25 @@ func (rn *gmRoadNetwork) gradeAndPaintSpur(gt *gmTerrain, spurIdx int, enclaveCe
 	rn.paintRoadCutWalls(gt, touched, touchedOrig)
 }
 
+// gradeAndPaintLocalStreet grades and paints a single Stage 8 local town street or factory service
+// avenue using the unified coupled profile solver & T-junction half-plane clipping so town streets
+// tie smoothly into existing arterials and hubs with gentle slopes and zero step bumps.
+func (rn *gmRoadNetwork) gradeAndPaintLocalStreet(gt *gmTerrain, streetIdx int) {
+	if streetIdx < 0 || streetIdx >= len(rn.Roads) {
+		return
+	}
+	solvedIdxs := make([]int, 0, len(rn.Roads)-1)
+	for i := range rn.Roads {
+		if i != streetIdx && len(rn.Roads[i].SolvedElev) == len(rn.Roads[i].Points) && len(rn.Roads[i].Points) >= 2 {
+			solvedIdxs = append(solvedIdxs, i)
+		}
+	}
+	sc, ec := rn.solveRoadProfileWithPins(streetIdx, gt, solvedIdxs, nil)
+	touched, touchedOrig := rn.applyRoadEarthworks(gt, []int{streetIdx}, map[int]bool{streetIdx: sc}, map[int]bool{streetIdx: ec})
+	rn.paintRoadSurfacesSubset(gt, []int{streetIdx})
+	rn.paintRoadCutWalls(gt, touched, touchedOrig)
+}
+
 // paintRoundabouts flattens and paints true XL-passable annular asphalt ring roundabouts.
 func (rn *gmRoadNetwork) paintRoundabouts(gt *gmTerrain, p GenerateParams) {
 	islandSurf := uint8(SurfGround)

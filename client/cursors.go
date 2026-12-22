@@ -21,6 +21,7 @@ const (
 	CursorAttackGround
 	CursorPatrol
 	CursorCapture
+	CursorRepair
 	CursorBuildValid
 	CursorBuildInvalid
 )
@@ -71,13 +72,17 @@ func ResolveContextCursor(
 		return CursorDefault
 	}
 
-	// Check whether selection includes at least one friendly mobile vehicle
+	// Check whether selection includes at least one friendly mobile vehicle (and whether any is an Engineer)
 	hasMobile := false
+	hasEngineer := false
+	gd := view.GameData()
 	for i := range snaps {
 		u := &snaps[i]
 		if sel.selected[u.ID] && u.Kind == sim.EntityVehicle && (playerTeam < 0 || u.Team == playerTeam) {
 			hasMobile = true
-			break
+			if gd != nil && gd.Units.Units[u.TypeKey].IsEngineer {
+				hasEngineer = true
+			}
 		}
 	}
 	if !hasMobile {
@@ -93,11 +98,16 @@ func ResolveContextCursor(
 		}
 	}
 
-	// 4. Hovering a living enemy unit/structure -> Attack; neutral abandoned vehicle -> Capture
+	// 4. Hovering a living enemy unit/structure -> Attack; neutral abandoned vehicle -> Capture;
+	//    friendly damaged unit or damaged/collapsed facility with Engineers selected -> Repair!
 	rlCam := cam.RaylibCamera()
 	if hovered := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, mouseX, mouseY); hovered != nil {
 		if hovered.Kind.IsAlive() && !hovered.Indestructible {
-			if hovered.Team >= 0 && hovered.Team != playerTeam {
+			if hasEngineer && hovered.Team == playerTeam && !hovered.UnderConstruction &&
+				(hovered.Collapsed || (hovered.MaxHP > 0 && hovered.HP < hovered.MaxHP-0.5)) {
+				return CursorRepair
+			}
+			if hovered.Team >= 0 && hovered.Team != playerTeam && (!hovered.Collapsed || hovered.HP > 0) {
 				return CursorAttack
 			}
 			if hovered.Team < 0 && hovered.Kind == sim.EntityVehicle {
@@ -158,6 +168,15 @@ func DrawContextCursor(ctx *ui.Context, kind CursorAction, x, y float32) {
 			rl.NewVector2(poleX+6.0*scale, by-2.4*scale),
 			rl.NewColor(84, 232, 142, 255),
 		)
+	case CursorRepair:
+		bx := x + 15*scale
+		by := y + 15*scale
+		r := 8.5 * scale
+		rl.DrawCircleV(rl.NewVector2(bx, by), r+1.5, rl.NewColor(10, 14, 20, 220))
+		rl.DrawCircleLines(int32(bx), int32(by), r, rl.NewColor(72, 242, 132, 245))
+		// Crisp green repair cross badge
+		rl.DrawLineEx(rl.NewVector2(bx-4.2*scale, by), rl.NewVector2(bx+4.2*scale, by), 2.4, rl.NewColor(72, 242, 132, 255))
+		rl.DrawLineEx(rl.NewVector2(bx, by-4.2*scale), rl.NewVector2(bx, by+4.2*scale), 2.4, rl.NewColor(72, 242, 132, 255))
 	case CursorBuildValid:
 		bx := x + 15*scale
 		by := y + 15*scale

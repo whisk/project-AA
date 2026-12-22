@@ -240,15 +240,7 @@ func RunModelSheet(outPath, filter string, width, height int32, gd *data.GameDat
 	for _, lb := range labels {
 		sp := rl.GetWorldToScreen(rl.NewVector3(float32(lb.pos.X), 6.0, float32(lb.pos.Y+cellSpacing*0.36)), rlCam)
 		tag := fmt.Sprintf("%s  [r=%.1f]", lb.spec.Key, lb.radius)
-		sz := ui.MeasureTextBold(tag, 12)
-		bw := sz.X + 34
-		bx := sp.X - bw*0.5
-		by := sp.Y - 6
-		card := ui.R(bx, by, bw, 22)
-		rl.DrawRectangle(int32(card.X), int32(card.Y), int32(card.W), int32(card.H), rl.NewColor(12, 16, 22, 218))
-		rl.DrawRectangleLines(int32(card.X), int32(card.Y), int32(card.W), int32(card.H), rl.NewColor(68, 88, 112, 220))
-		uiCtx.UnitIcon(ui.R(bx+4, by+2, 18, 18), lb.spec.Key, ui.TeamAccent(0))
-		ui.DrawTextBold(tag, bx+26, by+4, 12, rl.RayWhite)
+		uiCtx.IconTag(sp.X, sp.Y-6, lb.spec.Key, tag, ui.TeamAccent(0))
 	}
 	rl.EndTextureMode()
 

@@ -75,17 +75,17 @@ type BridgeSpec struct {
 
 // SectorSpec describes one territory sector.
 type SectorSpec struct {
-	ID         int       `json:"id"`
-	Name       string    `json:"name"`
-	HomePlayer int       `json:"homePlayer"` // -1 for capturable sector, 0/1 for flagless home sector
-	HasFlag    bool      `json:"hasFlag"`
-	FlagPos    vec.Vec2  `json:"flagPos"`
-	CenterPos  vec.Vec2  `json:"centerPos"`
-	HasFactory  bool      `json:"hasFactory"`
-	FactoryKind string    `json:"factoryKind,omitempty"` // "" / "vehicle" = vehicle factory, "robot" = robot factory
-	FactoryPos  vec.Vec2  `json:"factoryPos,omitempty"`
-	Income     float64   `json:"income"`
-	SketchCell [2]int    `json:"sketchCell"`
+	ID          int      `json:"id"`
+	Name        string   `json:"name"`
+	HomePlayer  int      `json:"homePlayer"` // -1 for capturable sector, 0/1 for flagless home sector
+	HasFlag     bool     `json:"hasFlag"`
+	FlagPos     vec.Vec2 `json:"flagPos"`
+	CenterPos   vec.Vec2 `json:"centerPos"`
+	HasFactory  bool     `json:"hasFactory"`
+	FactoryKind string   `json:"factoryKind,omitempty"` // "" / "vehicle" = vehicle factory, "robot" = robot factory
+	FactoryPos  vec.Vec2 `json:"factoryPos,omitempty"`
+	Income      float64  `json:"income"`
+	SketchCell  [2]int   `json:"sketchCell"`
 }
 
 // HQSpec describes a player HQ placement.
@@ -96,7 +96,38 @@ type HQSpec struct {
 	SketchCell [2]int   `json:"sketchCell"`
 }
 
-// FactorySpec describes a capturable sector factory placement.
+// Facility kind identifiers for multi-building sector complexes.
+const (
+	FacilityVehicleFactory = "vehicle_factory"
+	FacilityRobotFactory   = "robot_factory"
+	FacilityPowerStation   = "power_station"
+	FacilityRadar          = "radar"
+	FacilityRepair         = "repair_facility"
+)
+
+// FacilityModuleSpec describes one destructible/repairable sub-building belonging to a sector facility complex.
+type FacilityModuleSpec struct {
+	TypeKey       string   `json:"typeKey"`                 // unit/structure key in units.json (e.g. "factory", "power_generator", "radar_array", "repair_bay")
+	Pos           vec.Vec2 `json:"pos"`                     // world center
+	Angle         float64  `json:"angle,omitempty"`         // orientation in radians
+	CanSpawnUnits bool     `json:"canSpawnUnits,omitempty"` // true for factory bays from which units can roll out
+	Weight        float64  `json:"weight,omitempty"`        // relative output contribution (defaults to 1.0)
+}
+
+// FacilitySpec describes a capturable sector facility (1-building Factory, local Power Supply,
+// Radar Station, Repair Facility, or multi-building Standalone Power Plant).
+// PowerOutput, when > 0, explicitly defines this facility's full energy/s output directly in the
+// map file (scaled proportionally by surviving modules if multi-building).
+type FacilitySpec struct {
+	ID          int                  `json:"id"`
+	Kind        string               `json:"kind"` // FacilityVehicleFactory, FacilityRobotFactory, FacilityPowerStation, FacilityRadar, FacilityRepair
+	SectorID    int                  `json:"sectorId"`
+	PowerOutput float64              `json:"powerOutput,omitempty"` // explicit map-defined energy/s for Power Stations/Supplies
+	Standalone  bool                 `json:"standalone,omitempty"`  // true for dedicated standalone Power Plants or standalone Radar Stations
+	Modules     []FacilityModuleSpec `json:"modules"`
+}
+
+// FactorySpec describes a legacy single-building capturable sector factory placement.
 type FactorySpec struct {
 	ID         int      `json:"id"`
 	Kind       string   `json:"kind,omitempty"` // "" / "vehicle" = vehicle factory, "robot" = robot factory
@@ -136,6 +167,7 @@ type MapMeta struct {
 	SectorGridRLE     []RLERun            `json:"sectorGridRle"`
 	HQs               []HQSpec            `json:"hqs"`
 	Factories         []FactorySpec       `json:"factories"`
+	Facilities        []FacilitySpec      `json:"facilities,omitempty"`
 	AbandonedVehicles []VehicleSpec       `json:"abandonedVehicles,omitempty"`
 	BattleWrecks      []VehicleSpec       `json:"battleWrecks,omitempty"`
 	Spots             map[string]vec.Vec2 `json:"spots,omitempty"`
@@ -156,6 +188,60 @@ func (p *MapPackage) SurfaceCols() int { return p.Meta.Width / SurfaceCellSize }
 
 // SurfaceRows returns the height of the 2-unit surface/sector grid.
 func (p *MapPackage) SurfaceRows() int { return p.Meta.Height / SurfaceCellSize }
+
+// ResolvedFacilities returns Meta.Facilities if populated, otherwise synthesizes single-module
+// FacilitySpecs from legacy Meta.Factories so older sketches and Phase 1 maps work seamlessly.
+func (m *MapMeta) ResolvedFacilities() []FacilitySpec {
+	if m == nil {
+		return nil
+	}
+	if len(m.Facilities) > 0 {
+		return m.Facilities
+	}
+	if len(m.Factories) == 0 {
+		return nil
+	}
+	out := make([]FacilitySpec, 0, len(m.Factories))
+	for i, f := range m.Factories {
+		kind := FacilityVehicleFactory
+		typeKey := "factory"
+		if f.Kind == "robot" {
+			kind = FacilityRobotFactory
+			typeKey = "robot_factory"
+		}
+		id := f.ID
+		if id <= 0 {
+			id = i + 1
+		}
+		out = append(out, FacilitySpec{
+			ID:       id,
+			Kind:     kind,
+			SectorID: f.SectorID,
+			Modules: []FacilityModuleSpec{
+				{
+					TypeKey:       typeKey,
+					Pos:           f.Pos,
+					CanSpawnUnits: true,
+					Weight:        1.0,
+				},
+			},
+		})
+	}
+	return out
+}
+
+// HasPowerStations reports whether the map defines any Power Station facility complexes.
+func (m *MapMeta) HasPowerStations() bool {
+	if m == nil {
+		return false
+	}
+	for _, f := range m.Facilities {
+		if f.Kind == FacilityPowerStation && len(f.Modules) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // HeightmapHash returns a deterministic SHA-256 hex digest of the heightmap samples.
 func (p *MapPackage) HeightmapHash() string {

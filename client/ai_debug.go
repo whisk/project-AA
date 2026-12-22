@@ -1,7 +1,6 @@
 package client
 
 import (
-	"fmt"
 	"math"
 	"strings"
 
@@ -111,21 +110,5 @@ func (d *aiDebugState) draw2D(ctx *ui.Context, view sim.View, ter *terrain.Terra
 		tags = append(tags, "F7:Belief")
 	}
 	header := "AI DEBUG [" + strings.Join(tags, " ") + "]"
-	allLines := append([]string{header}, hudLines...)
-	maxW := float32(220)
-	for _, s := range allLines {
-		if w := ui.MeasureTextBold(s, 12).X + 22; w > maxW {
-			maxW = w
-		}
-	}
-	boxH := float32(len(allLines)*18 + 10)
-	panel := ui.R(10, topOffset+8, maxW, boxH)
-	ctx.Panel(panel)
-	for i, s := range allLines {
-		col := ctx.Style.TextPrimary
-		if i == 0 {
-			col = rl.NewColor(246, 196, 78, 255)
-		}
-		ctx.BoldLabel(panel.X+10, panel.Y+5+float32(i*18), fmt.Sprintf("%s", s), 12, col)
-	}
+	ctx.TextPanel(ui.AnchorTopLeft, topOffset, header, ctx.Style.Warning, hudLines)
 }

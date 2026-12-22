@@ -178,7 +178,11 @@ type Unit struct {
 	zeroTargetPos   vec.Vec2
 	zeroShots       int
 
-	// Factory production, bay door rollout choreography & defence construction state
+	// Factory production, facility complex membership, bay door rollout & defence construction state
+	FacilityID          int    // owning FacilityComplex ID (0 for HQ, turrets, mobile units)
+	FacilityKind        string // cached FacilityComplex.Kind
+	Collapsed           bool   // true while destructible facility module is collapsed rubble shell (offline until 100% HP)
+	repairTargetID      uint32 // active Engineer repair/rebuild target UnitID for current tick
 	buildQueue          []string
 	buildSpent          float64
 	buildCost           float64
@@ -211,10 +215,16 @@ type World struct {
 	capture    *capture.Manager
 	econ       *econ.Manager
 
-	units      map[uint32]*Unit
-	bodyToUnit map[phys.BodyID]uint32
-	order      []uint32 // strictly ascending UnitID order; never iterate Go maps in sim logic
-	nextUnitID uint32
+	units          map[uint32]*Unit
+	bodyToUnit     map[phys.BodyID]uint32
+	order          []uint32 // strictly ascending UnitID order; never iterate Go maps in sim logic
+	nextUnitID     uint32
+	facilities     []*FacilityComplex       // strictly ascending FacilityComplex.ID order
+	facilityByID   map[int]*FacilityComplex // fast lookup by FacilityID
+	nextFacilityID int
+	hasPowerStations bool
+	radarZones     []RadarZoneSnapshot  // refreshed per tick from owned intact Radar complexes
+	repairLinks    []RepairLinkSnapshot // refreshed per tick from active Repair Bays & Engineers
 
 	// Per-tick deterministic pointer caches (ascending UnitID order, rebuilt from w.order)
 	// eliminating O(N^2) map lookups across static rocks/scrap in steering, LOF, and projectiles.
@@ -277,10 +287,12 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 		phys:          phys.NewWorldWithOptions(factory(), ter, gd, false),
 		capture:       capMgr,
 		econ:          econMgr,
-		units:         make(map[uint32]*Unit, 128),
-		bodyToUnit:    make(map[phys.BodyID]uint32, 128),
-		nextUnitID:    1,
-		nextProjID:    1,
+		units:          make(map[uint32]*Unit, 128),
+		bodyToUnit:     make(map[phys.BodyID]uint32, 128),
+		facilityByID:   make(map[int]*FacilityComplex, 16),
+		nextUnitID:     1,
+		nextFacilityID: 1,
+		nextProjID:     1,
 		disableCombat: cfg.DisableCombat,
 		winner:        -1,
 		stats:         newMatchStatsTracker(),
@@ -297,6 +309,13 @@ func NewWorld(ter *terrain.Terrain, gd *data.GameData, cfg WorldConfig) *World {
 			u.rallyPos = w.defaultRallyPos(u.Pos, u.Radius)
 		}
 	}
+	for _, fc := range w.facilities {
+		if fc.IsFactory() && fc.HasRally {
+			fc.RallyPos = w.defaultRallyPos(fc.Center(w), 9.0)
+		}
+	}
+	w.rebuildCombatCaches()
+	w.rebuildRadarZones()
 	return w
 }
 
@@ -373,29 +392,62 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			oq = append([]Order(nil), u.orderQueue...)
 		}
 		var bq []string
-		if len(u.buildQueue) > 0 {
-			bq = append([]string(nil), u.buildQueue...)
-		}
-		uDef := w.gd.Units.Units[u.TypeKey]
 		buildProg := 0.0
 		buildTimeLeft := 0.0
-		if u.UnderConstruction && u.buildCost > 0 {
-			buildProg = vec.Clamp(u.buildSpent/u.buildCost, 0, 1)
-			remCost := math.Max(0, u.buildCost-u.buildSpent)
-			rate := u.buildDrawRate
-			if rate <= 0.05 {
-				rate = u.buildCost / math.Max(0.5, uDef.BuildSec)
+		repeatQ := u.repeatQueue
+		drawRate := u.buildDrawRate
+		rallyPos := u.rallyPos
+		hasRally := u.hasRally
+		facEff := 1.0
+		facAlive, facTotal := 0, 0
+		uDef := w.gd.Units.Units[u.TypeKey]
+
+		if u.FacilityID > 0 {
+			if fc := w.facilityByID[u.FacilityID]; fc != nil {
+				facAlive, facTotal, facEff = fc.ModuleCounts(w)
+				if fc.IsFactory() {
+					if len(fc.BuildQueue) > 0 {
+						bq = append([]string(nil), fc.BuildQueue...)
+						if itemDef, ok := w.gd.Units.Units[fc.BuildQueue[0]]; ok && itemDef.Cost > 0 {
+							buildProg = vec.Clamp(fc.BuildSpent/itemDef.Cost, 0, 1)
+							remCost := math.Max(0, itemDef.Cost-fc.BuildSpent)
+							rate := fc.BuildDrawRate
+							if rate <= 0.05 && facEff > 0 {
+								rate = (itemDef.Cost / math.Max(0.5, itemDef.BuildSec)) * facEff
+							}
+							if rate > 0.05 {
+								buildTimeLeft = math.Min(999.0, remCost/rate)
+							}
+						}
+					}
+					repeatQ = fc.RepeatQueue
+					drawRate = fc.BuildDrawRate
+					rallyPos = fc.RallyPos
+					hasRally = fc.HasRally
+				}
 			}
-			buildTimeLeft = math.Min(999.0, remCost/math.Max(0.05, rate))
-		} else if len(u.buildQueue) > 0 {
-			if itemDef, ok := w.gd.Units.Units[u.buildQueue[0]]; ok && itemDef.Cost > 0 {
-				buildProg = vec.Clamp(u.buildSpent/itemDef.Cost, 0, 1)
-				remCost := math.Max(0, itemDef.Cost-u.buildSpent)
+		} else {
+			if len(u.buildQueue) > 0 {
+				bq = append([]string(nil), u.buildQueue...)
+			}
+			if u.UnderConstruction && u.buildCost > 0 {
+				buildProg = vec.Clamp(u.buildSpent/u.buildCost, 0, 1)
+				remCost := math.Max(0, u.buildCost-u.buildSpent)
 				rate := u.buildDrawRate
 				if rate <= 0.05 {
-					rate = itemDef.Cost / math.Max(0.5, itemDef.BuildSec)
+					rate = u.buildCost / math.Max(0.5, uDef.BuildSec)
 				}
 				buildTimeLeft = math.Min(999.0, remCost/math.Max(0.05, rate))
+			} else if len(u.buildQueue) > 0 {
+				if itemDef, ok := w.gd.Units.Units[u.buildQueue[0]]; ok && itemDef.Cost > 0 {
+					buildProg = vec.Clamp(u.buildSpent/itemDef.Cost, 0, 1)
+					remCost := math.Max(0, itemDef.Cost-u.buildSpent)
+					rate := u.buildDrawRate
+					if rate <= 0.05 {
+						rate = itemDef.Cost / math.Max(0.5, itemDef.BuildSec)
+					}
+					buildTimeLeft = math.Min(999.0, remCost/math.Max(0.05, rate))
+				}
 			}
 		}
 		reloadRem := 0.0
@@ -481,15 +533,21 @@ func (w *World) FillUnits(dst []UnitSnapshot) []UnitSnapshot {
 			DeployTotal:       deployTot,
 			FallProgress:      u.fallProgress,
 			PrevFallProgress:  u.prevFallProgress,
-			IsFactory:         uDef.IsFactory,
-			IsHQ:              uDef.IsHQ,
-			Indestructible:    u.Indestructible,
-			SectorID:          u.SectorID,
-			BuildQueue:        bq,
-			RepeatQueue:       u.repeatQueue,
-			BuildDrawRate:     u.buildDrawRate,
-			RallyPos:            u.rallyPos,
-			HasRally:            u.hasRally,
+			IsFactory:           uDef.IsFactory,
+			IsHQ:                uDef.IsHQ,
+			Indestructible:      u.Indestructible,
+			Collapsed:           u.Collapsed,
+			FacilityID:          u.FacilityID,
+			FacilityKind:        u.FacilityKind,
+			FacilityEfficiency:  facEff,
+			FacilityAlive:       facAlive,
+			FacilityTotal:       facTotal,
+			SectorID:            u.SectorID,
+			BuildQueue:          bq,
+			RepeatQueue:         repeatQ,
+			BuildDrawRate:       drawRate,
+			RallyPos:            rallyPos,
+			HasRally:            hasRally,
 			DoorOpen:            u.doorOpen,
 			PrevDoorOpen:        u.prevDoorOpen,
 			RolloutProgress:     u.rolloutProgress,
@@ -838,6 +896,7 @@ func (w *World) Step() {
 	tPath := time.Now()
 	w.rebuildTrafficCache()
 	w.rebuildCombatCaches()
+	w.rebuildRadarZones()
 	w.stepPathfindingAndSteering()
 	pathUS := time.Since(tPath).Microseconds()
 
@@ -994,18 +1053,29 @@ func (w *World) Step() {
 	w.stepCombat(dt)
 	combatUS := time.Since(tCombat).Microseconds()
 
-	// 7c. Abandoned vehicle claims, flag capture, flow economy, factory production & turret building
+	// 7c. Abandoned vehicle claims, repair bays, flag capture, flow economy, factory production & turret building
 	tEcon := time.Now()
 	w.stepAbandonedVehicleClaims()
+	w.stepRepairFacilities(dt)
 	w.stepCaptureAndEconomy(dt)
 	econUS := time.Since(tEcon).Microseconds()
 
-	// 8. Progressive multi-stage breakup on HP <= 0
+	// 8. Progressive multi-stage breakup on HP <= 0 (facility complex modules collapse to repairable shells)
 	var toBreak []uint32
 	for _, id := range w.order {
 		u := w.units[id]
 		if u.Indestructible {
 			u.HP = u.MaxHP
+			continue
+		}
+		if u.Kind == EntityStructure && u.FacilityID > 0 {
+			if u.HP <= 0 {
+				if !u.Collapsed {
+					w.collapseFacilityModule(u)
+				} else {
+					u.HP = 0
+				}
+			}
 			continue
 		}
 		if u.HP > 0 {
@@ -1118,7 +1188,9 @@ func (w *World) rebuildCombatCaches() {
 		w.hittableUnits = append(w.hittableUnits, u)
 		if u.Kind.IsAlive() {
 			if u.HP > 0 && !u.Indestructible && (u.Team == 0 || u.Team == 1) {
-				w.aliveTeam[u.Team] = append(w.aliveTeam[u.Team], u)
+				if !u.Collapsed || u.HP >= u.MaxHP*0.05 {
+					w.aliveTeam[u.Team] = append(w.aliveTeam[u.Team], u)
+				}
 			}
 		} else {
 			w.lofBlockers = append(w.lofBlockers, u)
@@ -1445,7 +1517,7 @@ func (w *World) applyCommands() {
 			w.Explode(cmd.Target, 18.0*scale, 220.0*scale, 0.74, 125.0*scale)
 		case CmdSandboxClear:
 			w.ClearUnits()
-		case CmdMove, CmdAttackMove, CmdAttack, CmdAttackGround, CmdPatrol, CmdStop, CmdHoldPosition, CmdSetFireStance, CmdSetMoveStance:
+		case CmdMove, CmdAttackMove, CmdAttack, CmdAttackGround, CmdPatrol, CmdRepair, CmdStop, CmdHoldPosition, CmdSetFireStance, CmdSetMoveStance:
 			w.issueOrderCommand(cmd)
 		case CmdQueueUnit, CmdDequeueUnit, CmdSetRally, CmdToggleRepeat, CmdBuildDefence:
 			w.applyStructureCommand(cmd)
@@ -1555,9 +1627,34 @@ func (w *World) StateHash() string {
 		} else {
 			h.Write([]byte{0})
 		}
+		if u.Collapsed {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+		writeU64(uint64(u.FacilityID))
+		writeU64(uint64(u.repairTargetID))
 		writeF64(u.Pitch)
 		writeF64(u.Roll)
 		writeF64(u.VZ)
+	}
+	writeU64(uint64(len(w.facilities)))
+	for _, fc := range w.facilities {
+		writeU64(uint64(fc.ID))
+		writeU64(uint64(int64(fc.Team)))
+		writeU64(uint64(fc.NextSpawnIdx))
+		writeF64(fc.BuildSpent)
+		writeU64(uint64(len(fc.BuildQueue)))
+		for _, qk := range fc.BuildQueue {
+			h.Write([]byte(qk))
+		}
+		if fc.RepeatQueue {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+		writeF64(fc.RallyPos.X)
+		writeF64(fc.RallyPos.Y)
 	}
 	writeU64(uint64(len(w.projectiles)))
 	for _, p := range w.projectiles {

@@ -370,6 +370,33 @@ func (s *selectionState) handleInput(
 			}
 		}
 		picked := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, act.MouseScreenX, act.MouseScreenY)
+		// Engineer right-click on friendly damaged unit or damaged/collapsed structure -> CmdRepair!
+		if picked != nil && picked.Team == playerTeam && world != nil && world.GameData() != nil {
+			gd := world.GameData()
+			needsRepair := !picked.Indestructible && !picked.UnderConstruction &&
+				(picked.Collapsed || (picked.MaxHP > 0 && picked.HP < picked.MaxHP-0.5))
+			if needsRepair {
+				var engIDs []uint32
+				for i := range snaps {
+					u := &snaps[i]
+					if s.selected[u.ID] && u.Kind == sim.EntityVehicle && u.Team == playerTeam && gd.Units.Units[u.TypeKey].IsEngineer {
+						engIDs = append(engIDs, u.ID)
+					}
+				}
+				if len(engIDs) > 0 {
+					world.Enqueue(sim.Command{
+						Kind:         sim.CmdRepair,
+						Player:       playerTeam,
+						UnitIDs:      engIDs,
+						Target:       picked.Pos,
+						TargetUnitID: picked.ID,
+						Queue:        shiftDown,
+					})
+					s.setPing(vec.V3(picked.Pos.X, picked.Pos.Y, picked.Z), rl.NewColor(84, 242, 148, 255))
+					return
+				}
+			}
+		}
 		if picked != nil && picked.Team >= 0 && selTeam >= 0 && picked.Team != selTeam {
 			world.Enqueue(sim.Command{
 				Kind:         sim.CmdAttack,

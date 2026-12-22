@@ -987,7 +987,7 @@ func syncGeomorphWaterSurfaces(heights []float32, surfaces []uint8, W, H int, wa
 								continue
 							}
 							ns := surfaces[ny*sw+nx]
-							if ns != SurfWater && ns != SurfRoad && ns != SurfGravelRoad && ns != SurfConcrete {
+							if ns != SurfWater && ns != SurfRoad && ns != SurfGravelRoad && ns != SurfConcrete && ns != SurfForestFloor {
 								rep = ns
 								break
 							}

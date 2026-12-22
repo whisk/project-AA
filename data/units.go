@@ -59,7 +59,14 @@ type UnitDef struct {
 	IsDefence        bool           `json:"isDefence"`
 	IsHQ             bool           `json:"isHQ"`
 	IsFactory        bool           `json:"isFactory"`
-	Produces         []string       `json:"produces,omitempty"` // optional per-factory buildable unit list (empty falls back to default roster)
+	IsFacilityModule bool           `json:"isFacilityModule,omitempty"` // true for destructible/repairable multi-building facility complex modules
+	FacilityKind     string         `json:"facilityKind,omitempty"`     // "vehicle_factory", "robot_factory", "power_station", "radar", "repair_facility"
+	PowerOutput      float64        `json:"powerOutput,omitempty"`      // fallback energy/s contributed when intact (if map FacilitySpec.PowerOutput is unset)
+	RadarRadius      float64        `json:"radarRadius,omitempty"`      // sensor radius contributed when intact (Radar modules)
+	RepairBayRate    float64        `json:"repairBayRate,omitempty"`    // free HP/s repaired per bay slot (Repair Facility)
+	RepairBayRadius  float64        `json:"repairBayRadius,omitempty"`  // proximity pad radius for drive-in repairs (default 18.0)
+	RepairBaySlots   int            `json:"repairBaySlots,omitempty"`   // simultaneous vehicles/robots repaired per intact repair structure (default 1)
+	Produces         []string       `json:"produces,omitempty"`         // optional per-factory buildable unit list (empty falls back to default roster)
 	FireWhenStopped  bool           `json:"fireWhenStopped"`
 	ManualFireOnly   bool           `json:"manualFireOnly,omitempty"` // locked to HoldFire; fires only on explicit orders
 	Cost             float64        `json:"cost"`

@@ -1241,8 +1241,10 @@ func (rn *gmRoadNetwork) planAndBuildGeomorphRoadNetwork(
 			for k, rc := range env.classes {
 				aff := rc.BenefitAffinity * vec.Lerp(0.68, 1.0, vec.Smoothstep(rc.MinDemandForClass*0.45, rc.MinDemandForClass, traffic))
 				benefit := 1220.0 * traffic * aff * connectMult * roadScale
-				if p.RoadAmount <= 0.05 && rc.Rank == 1 {
-					benefit *= 0.40
+				if rc.Rank == 1 && p.RoadAmount < 0.30 {
+					// Smoothly taper paved asphalt highway preference on low-RoadAmount maps so
+					// high CityAmount / EconomyRichness stays cleanly decoupled from RoadAmount.
+					benefit *= vec.Lerp(0.32, 1.0, vec.Clamp(p.RoadAmount/0.30, 0, 1))
 				}
 				// Fast lower-bound prune: skip A* when even ideal reuse cost cannot beat current bestScore!
 				minCostLB := cp.dist * rc.ReuseMultiplier * rc.CostWeight * cp.eta

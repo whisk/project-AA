@@ -133,11 +133,8 @@ func (st *startScreenState) draw(ctx *ui.Context, settings *Settings, dt float64
 			ctx.Theme.FontMd, ctx.Style.TextMuted)
 		mid.Space(8)
 		barR := mid.CutTop(8)
-		rl.DrawRectangle(int32(barR.X), int32(barR.Y), int32(barR.W), int32(barR.H), ctx.Style.BarBg)
 		shimmerFrac := float32(0.5 + 0.5*math.Sin(st.genAnimTime*3.2))
-		segW := barR.W * 0.34
-		rl.DrawRectangle(int32(barR.X+(barR.W-segW)*shimmerFrac), int32(barR.Y), int32(segW), int32(barR.H), accent)
-		rl.DrawRectangleLines(int32(barR.X), int32(barR.Y), int32(barR.W), int32(barR.H), ctx.Style.PanelBorder)
+		ctx.ShimmerBar(barR, shimmerFrac, accent)
 
 		cancelBtn := ui.R(cancelRow.X+(cancelRow.W-ctx.S(130))*0.5, cancelRow.Y, ctx.S(130), cancelRow.H)
 		if ctx.Button(cancelBtn, "Cancel", false, ctx.Style.Danger) || rl.IsKeyPressed(rl.KeyEscape) {

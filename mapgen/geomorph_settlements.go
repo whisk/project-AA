@@ -19,15 +19,19 @@ type gmFootprintSpec struct {
 }
 
 var gmBuildingFootprints = []gmFootprintSpec{
-	{0, 6.2, 4.6, 9.4, 6.8, 1.15},  // 0: Precast Concrete Office Block
-	{1, 7.3, 4.9, 8.6, 6.2, 1.10},  // 1: Wide-Span Industrial Hangar
-	{2, 6.9, 5.0, 9.0, 6.5, 1.15},  // 2: Sawtooth Factory Plant
-	{3, 5.4, 4.7, 13.6, 9.0, 1.20}, // 3: Tall Commercial / Research Office Slab
-	{4, 6.5, 4.8, 9.6, 6.6, 1.05},  // 4: Construction Yard / Concrete Gantry Frame
-	{5, 2.6, 2.2, 3.6, 2.6, 0.75},  // 5: Guard Booth / Utility Kiosk
-	{6, 9.8, 3.8, 7.4, 5.4, 1.05},  // 6: Long Logistics Warehouse / Freight Hall
-	{7, 7.0, 6.6, 9.6, 6.8, 1.15},  // 7: L-Shaped Industrial Wing / Admin Complex
-	{8, 7.2, 7.2, 10.4, 7.2, 1.15}, // 8: Cross-Shaped (+) Research / Command Facility
+	{0, 6.2, 4.6, 9.4, 6.8, 1.15},      // 0: Precast Concrete Office Block
+	{1, 7.3, 4.9, 8.6, 6.2, 1.10},      // 1: Wide-Span Industrial Hangar
+	{2, 6.9, 5.0, 9.0, 6.5, 1.15},      // 2: Sawtooth Factory Plant
+	{3, 5.4, 4.7, 13.6, 9.0, 1.20},     // 3: Tall Commercial / Research Office Slab
+	{4, 6.5, 4.8, 9.6, 6.6, 1.05},      // 4: Construction Yard / Concrete Gantry Frame
+	{5, 2.6, 2.2, 3.6, 2.6, 0.75},      // 5: Guard Booth / Utility Kiosk
+	{6, 9.8, 3.8, 7.4, 5.4, 1.05},      // 6: Long Logistics Warehouse / Freight Hall
+	{7, 7.0, 6.6, 9.6, 6.8, 1.15},      // 7: L-Shaped Industrial Wing / Admin Complex
+	{8, 7.2, 7.2, 10.4, 7.2, 1.15},     // 8: Cross-Shaped (+) Research / Command Facility
+	{9, 14.0, 8.0, 11.5, 8.2, 1.35},    // 9: Mega Logistics Distribution Hall (28u x 16u landmark)
+	{10, 15.0, 9.5, 14.5, 9.8, 1.45},   // 10: Heavy Industrial Foundry / Steelworks (30u x 19u landmark)
+	{11, 12.0, 11.0, 19.0, 12.6, 1.50}, // 11: Twin-Tower Commercial / Research Complex (24u x 22u high-rise)
+	{12, 13.0, 12.0, 13.5, 9.2, 1.40},  // 12: Courtyard Civic / Administrative Block (26u x 24u U-shape)
 }
 
 // gmBox2D is an oriented 2D footprint box used for strict XL clearance checking in "geomorph".
@@ -84,17 +88,20 @@ type gmEnclave struct {
 type gmSettlements struct {
 	HQs            []mapfmt.HQSpec
 	Factories      []mapfmt.FactorySpec
+	Facilities     []mapfmt.FacilitySpec
 	Sectors        []mapfmt.SectorSpec
 	Obstacles      []mapfmt.ObstacleSpec
 	Spots          map[string]vec.Vec2
 	Protected      []gmBox2D
 	BuildingBoxes  []gmBox2D
+	PropBoxes      []gmBox2D
 	Enclaves       []gmEnclave
 	GeodesicField  *gmGeodesicField // exact post-HQ, post-road multi-class geodesic field reused by Stage 9
 	NextObsID      int
 	BuildingsCount int
 	RuinsCount     int
 	FoundCount     int
+	LocalStreets   int
 	EnclaveNone    int
 	EnclaveGravel  int
 	EnclaveAsphalt int
@@ -301,24 +308,21 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 	var hq0Pos, hq1Pos vec.Vec2
 	hq0Pos = zl.Zones[zl.HQ0].HubPos
 	hq1Pos = zl.Zones[zl.HQ1].HubPos
+	plans := make([]gmDistrictPlan, len(zl.Zones))
 	for zi, z := range zl.Zones {
 		if z.HomePlayer < 0 {
 			continue
 		}
 		hub := z.HubPos
-		axisAng := 0.0
-		if cr, ok := crByZone[zi]; ok {
-			axisAng = cr.AxisAngle
-		}
-		_, hasRoundabout := rbByZone[zi]
+		plan := gmAnalyzeZoneStreets(zi, z, rn, crByZone, rbByZone, rng)
+		plan.Kind = gmDistrictHQ
+		axisAng := plan.AxisAngle
+		hasRoundabout := plan.HasRoundabout
 		dirCenter := mapCenter.Sub(hub)
 		if dirCenter.LenSq() < 1.0 {
 			dirCenter = vec.V2(1, 0)
 		} else {
 			dirCenter = dirCenter.Norm()
-		}
-		if !hasRoundabout {
-			gmPaintTownPlaza(gt, rn, hub, 20.0, axisAng, SurfConcrete, p.Vegetation, rng)
 		}
 		prefDir := dirCenter.Scale(-1)
 		bias := 0.0
@@ -335,15 +339,19 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 		if hasRoundabout {
 			minR = 30.0
 		}
-		hqPos := gmFindHQPadNear(hub, prefDir, bias, minR, 34.0, z.Poly, gt, rn, st, cfg, 9.0, initGF)
-		hqBox := gmBox2D{Center: hqPos, HalfW: 9.0, HalfH: 9.0, Angle: axisAng}
+		hqPos := gmFindHQPadNear(hub, prefDir, bias, minR, 36.0, z.Poly, gt, rn, st, cfg, 9.6, initGF)
+		hqBox := gmBox2D{Center: hqPos, HalfW: 9.2, HalfH: 9.2, Angle: 0}
 		apronDir := hub.Sub(hqPos)
 		if apronDir.LenSq() < 1.0 {
 			apronDir = dirCenter
 		} else {
 			apronDir = apronDir.Norm()
 		}
-		apronBox := gmBox2D{Center: hqPos.Add(apronDir.Scale(15.0)), HalfW: 11.5, HalfH: 11.5, Angle: axisAng}
+		apronBox := gmBox2D{Center: hqPos.Add(apronDir.Scale(17.5)), HalfW: 12.5, HalfH: 12.5, Angle: axisAng}
+		if !hasRoundabout {
+			yardCenter := hqPos.Add(apronDir.Scale(8.5))
+			gmPaintOrientedYard(gt, rn, yardCenter, 26.0, 23.0, axisAng, SurfConcrete, p.Vegetation, p.WreckAmount, rng)
+		}
 		paintBuildingPad(hqBox, "building")
 		st.BuildingBoxes = append(st.BuildingBoxes, hqBox)
 		st.Protected = append(st.Protected, hqBox, apronBox)
@@ -352,6 +360,10 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			SectorID: zi,
 			Pos:      hqPos,
 		})
+		plan.HQPos = hqPos
+		plan.ApronDir = apronDir
+		plan.ZoneBuildings = append(plan.ZoneBuildings, hqBox)
+		plans[zi] = plan
 		if z.HomePlayer == 0 {
 			hq0Pos = hqPos
 		} else if z.HomePlayer == 1 {
@@ -367,14 +379,32 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 	exactTargets := rebalancePostRoadObjectives(zl, gt, rn, exactGF, p, rng, true)
 	st.GeodesicField = exactGF
 
-	// --- 1B. Place Factories, Town Plazas, Buildings, and Geodesic-Balanced Sector Flags per Zone ---
+	// --- 1B. Place Factories, Cohesive District Street Grids, Plazas, Buildings, Flags & Urban Props ---
 	for zi, z := range zl.Zones {
 		hub := z.HubPos
-		axisAng := 0.0
-		if cr, ok := crByZone[zi]; ok {
-			axisAng = cr.AxisAngle
+		targetBuildings := z.PlannedBuildings
+
+		var plan gmDistrictPlan
+		if z.HomePlayer >= 0 {
+			plan = plans[zi]
+		} else {
+			plan = gmAnalyzeZoneStreets(zi, z, rn, crByZone, rbByZone, rng)
+			isStandaloneOpenRadar := len(z.Facilities) == 1 && z.Facilities[0].Kind == mapfmt.FacilityRadar && z.Facilities[0].Standalone
+			switch {
+			case isStandaloneOpenRadar:
+				plan.Kind = gmDistrictWilderness
+			case z.HasFactory || len(z.Facilities) > 0:
+				plan.Kind = gmDistrictFactory
+			case targetBuildings >= 3:
+				plan.Kind = gmDistrictTown
+			case targetBuildings >= 1:
+				plan.Kind = gmDistrictOutpost
+			default:
+				plan.Kind = gmDistrictWilderness
+			}
 		}
-		_, hasRoundabout := rbByZone[zi]
+		axisAng := plan.AxisAngle
+		hasRoundabout := plan.HasRoundabout
 		dirCenter := mapCenter.Sub(hub)
 		if dirCenter.LenSq() < 1.0 {
 			dirCenter = vec.V2(1, 0)
@@ -382,126 +412,141 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 			dirCenter = dirCenter.Norm()
 		}
 
-		// Use continuous settlement sizing (0=wilderness, 1-2=outpost, 3-8=town)
-		targetBuildings := z.PlannedBuildings
-
-		// Paint concrete or weathered-asphalt plaza around factory/multi-building hubs (skipping roundabouts & HQs already painted).
-		if z.HomePlayer < 0 && !hasRoundabout && (z.HasFactory || targetBuildings >= 3) {
-			plazaR := 20.0
-			if z.HasFactory || targetBuildings >= 5 {
-				plazaR = 26.0
-			}
-			plazaSurf := uint8(SurfConcrete)
-			if !z.HasFactory && rng.Float64() < 0.40 {
-				plazaSurf = SurfRoad // weathered asphalt yard
-			}
-			gmPaintTownPlaza(gt, rn, hub, plazaR, axisAng, plazaSurf, p.Vegetation, rng)
-		}
-
-		// Seat Factory with a wide clear 22u rollout apron and geodesic arrival-time equalization.
+		// Seat all planned facilities in this sector (1-building Factories, Radars, Repair Facilities,
+		// local Power Supplies, or 2-3 building Standalone Power Plants; sectors can hold combos like
+		// Factory + Power, Factory + Repair, or Factory + Power + Repair while maintaining >= 14.5u clearance).
 		var facPos vec.Vec2
-		if z.HomePlayer < 0 && z.HasFactory {
+		facPlans := z.Facilities
+		if len(facPlans) == 0 && z.HasFactory {
+			fk := mapfmt.FacilityVehicleFactory
+			if z.FactoryKind == "robot" {
+				fk = mapfmt.FacilityRobotFactory
+			}
+			facPlans = []gmSectorFacilityPlan{{Kind: fk, Modules: 1}}
+		}
+		if z.HomePlayer < 0 && len(facPlans) > 0 {
 			minR := 10.0
 			if hasRoundabout {
-				minR = 32.0
+				minR = 34.0
 			}
 			if exactTargets != nil && exactTargets.HasFactoryTarget[zi] {
 				facPos = gmFindBalancedFactoryPadNear(
-					hub, minR, 54.0, z.Poly, gt, rn, st, cfg, 8.5,
+					hub, minR, 56.0, z.Poly, gt, rn, st, cfg, 9.2,
 					exactGF, exactTargets.FactorySide[zi], exactTargets.FactoryTargetOwn[zi], exactTargets.FactoryTargetOpp[zi],
 				)
 			} else {
-				facPos = gmFindDryPadNear(hub, dirCenter.Scale(-1), minR, 44.0, z.Poly, gt, rn, st, cfg, 8.5, rng)
+				facPos = gmFindDryPadNear(hub, dirCenter.Scale(-1), minR, 46.0, z.Poly, gt, rn, st, cfg, 9.2, rng)
 			}
-			facBox := gmBox2D{Center: facPos, HalfW: 8.0, HalfH: 8.0, Angle: axisAng}
 			apronDir := hub.Sub(facPos)
 			if apronDir.LenSq() < 1.0 {
 				apronDir = dirCenter
 			} else {
 				apronDir = apronDir.Norm()
 			}
-			apronBox := gmBox2D{Center: facPos.Add(apronDir.Scale(14.5)), HalfW: 11.5, HalfH: 11.5, Angle: axisAng}
-			paintBuildingPad(facBox, "building")
-			st.BuildingBoxes = append(st.BuildingBoxes, facBox)
-			st.Protected = append(st.Protected, facBox, apronBox)
-			st.Factories = append(st.Factories, mapfmt.FactorySpec{
-				ID:       nextFacID,
-				Kind:     z.FactoryKind,
-				SectorID: zi,
-				Pos:      facPos,
-			})
-			nextFacID++
-		}
+			plan.FactoryPos = facPos
+			plan.ApronDir = apronDir
 
-		// 1B. Place non-residential industrial/office buildings on an orthogonal street grid around the hub
-		// (pitch 31.5u guarantees >= 14.5u XL vehicle alleys between every adjacent structure pair!).
-		if targetBuildings > 0 {
-			type slot struct {
-				pos   vec.Vec2
-				angle float64
-				dist  float64
-			}
-			var slots []slot
-			u := vec.V2(math.Cos(axisAng), math.Sin(axisAng))
-			v := vec.V2(-math.Sin(axisAng), math.Cos(axisAng))
-			pitch := 31.5
-			baseOrigin := hub
-			if z.HasFactory {
-				baseOrigin = facPos.Lerp(hub, 0.45)
-			}
-			for gy := -2; gy <= 2; gy++ {
-				for gx := -2; gx <= 2; gx++ {
-					if gx == 0 && gy == 0 {
-						continue
+			for fi, fp := range facPlans {
+				fcSpec := gmPlaceSectorFacility(
+					nextFacID, fp, facPos, fi == 0, apronDir, &plan, z, gt, rn, st, exactGF, cfg, p,
+					canPlaceBox, paintBuildingPad, rng,
+				)
+				if len(fcSpec.Modules) == 0 {
+					continue
+				}
+				nextFacID++
+				st.Facilities = append(st.Facilities, fcSpec)
+				if fp.Kind == mapfmt.FacilityVehicleFactory || fp.Kind == mapfmt.FacilityRobotFactory {
+					shortKind := "vehicle"
+					if fp.Kind == mapfmt.FacilityRobotFactory {
+						shortKind = "robot"
 					}
-					// Offset off the central crossroad axes by half-pitch so buildings frame the streets cleanly!
-					ox := (float64(gx) + 0.5*gmSignNZ(gx)) * pitch * 0.72
-					oy := (float64(gy) + 0.5*gmSignNZ(gy)) * pitch * 0.72
-					pt := baseOrigin.Add(u.Scale(ox)).Add(v.Scale(oy))
-					if hasRoundabout && pt.Dist(hub) < 34.0 {
-						continue
-					}
-					if !gmPointInPoly(pt, z.Poly) {
-						continue
-					}
-					bAng := axisAng
-					if rng.Float64() < 0.35 {
-						bAng += math.Pi * 0.5
-					}
-					slots = append(slots, slot{
-						pos:   pt,
-						angle: bAng,
-						dist:  pt.Dist(baseOrigin) + rng.Range(-6.0, 6.0),
+					st.Factories = append(st.Factories, mapfmt.FactorySpec{
+						ID:       fcSpec.ID,
+						Kind:     shortKind,
+						SectorID: zi,
+						Pos:      fcSpec.Modules[0].Pos,
 					})
 				}
 			}
-			sort.Slice(slots, func(i, j int) bool { return slots[i].dist < slots[j].dist })
+		}
 
+		// Plan virtual local town streets & dress district plaza/yard BEFORE placing buildings, then
+		// commit/trim/grade ONLY the local streets that actually serve placed buildings (zero bare stubs!).
+		if plan.Kind != gmDistrictWilderness {
+			gmPlanVirtualLocalStreets(&plan, z, targetBuildings, gt, rn, st, p, cfg, rng)
+			gmPaintDistrictPlazaAndYard(&plan, targetBuildings, gt, rn, p, rng)
+		}
+
+		// Place cohesive, street-aligned commercial/industrial buildings on frontage & block parcels
+		// (guaranteed >= 14.5u XL maneuvering clearance between every adjacent structure pair!).
+		type pendingBld struct {
+			box         gmBox2D
+			obsType     string
+			variant     int
+			height      float64
+			frontAnchor vec.Vec2
+			hasFront    bool
+		}
+		var acceptedBlds []pendingBld
+		if targetBuildings > 0 {
+			slots := gmBuildDistrictParcels(&plan, z, targetBuildings, rng)
 			placed := 0
+			largePlaced := 0
+			maxLarge := 1
+			if targetBuildings >= 5 {
+				maxLarge = 2
+			}
 			for _, sl := range slots {
 				if placed >= targetBuildings {
 					break
 				}
-				// Choose industrial/office archetype biased to factories around factory plazas.
-				var fp gmFootprintSpec
-				if z.HasFactory && placed < 2 {
-					indChoices := []int{1, 2, 4, 6}
-					fp = gmBuildingFootprints[indChoices[rng.Intn(len(indChoices))]]
-				} else {
-					fp = gmBuildingFootprints[rng.Intn(len(gmBuildingFootprints))]
-				}
-				hw := fp.hw * rng.Range(0.94, 1.05)
-				hh := fp.hh * rng.Range(0.94, 1.05)
-				cand := gmBox2D{
-					Center: sl.pos.Add(vec.V2(rng.Range(-1.5, 1.5), rng.Range(-1.5, 1.5))),
-					HalfW:  hw,
-					HalfH:  hh,
-					Angle:  sl.angle,
-				}
-				if !canPlaceBox(cand, false, 14.5) {
+				role := sl.Role
+				if role == 4 && largePlaced >= maxLarge {
 					continue
 				}
+				fp := gmPickDistrictArchetype(plan.Kind, role, placed, rng)
+				hw := fp.hw * rng.Range(0.95, 1.04)
+				hh := fp.hh * rng.Range(0.95, 1.04)
 				obsType := pickBuildingStage()
+				bAng := sl.FaceAngle
+				if obsType == "ruin" && rng.Float64() < 0.14 {
+					bAng += rng.Range(-0.05, 0.05) // subtle structural settling on collapsed ruins only
+				}
+				cand := gmBox2D{
+					Center: sl.Pos.Add(vec.V2(rng.Range(-0.9, 0.9), rng.Range(-0.9, 0.9))),
+					HalfW:  hw,
+					HalfH:  hh,
+					Angle:  bAng,
+				}
+				// Ensure the building stays clear of all planned virtual local street corridors too.
+				checkCand := func(box gmBox2D) bool {
+					for vi := range plan.VirtualStreets {
+						if plan.VirtualStreets[vi].overlapsBox(box, 2.0) {
+							return false
+						}
+					}
+					return canPlaceBox(box, false, 14.5)
+				}
+				if !checkCand(cand) {
+					if role == 4 {
+						// Fallback to a standard commercial/industrial building if the lot is too tight for 24-30u!
+						fp = gmPickDistrictArchetype(plan.Kind, 1, placed, rng)
+						hw = fp.hw * rng.Range(0.95, 1.04)
+						hh = fp.hh * rng.Range(0.95, 1.04)
+						cand.HalfW = hw
+						cand.HalfH = hh
+						if !checkCand(cand) {
+							continue
+						}
+						role = 1
+					} else {
+						continue
+					}
+				}
+				if role == 4 {
+					largePlaced++
+				}
 				bHeight := fp.bHeight
 				switch obsType {
 				case "ruin":
@@ -513,38 +558,95 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 				default:
 					st.BuildingsCount++
 				}
-				paintBuildingPad(cand, obsType)
+				// Track virtual local street usage so each used street trims cleanly past its last building!
+				if sl.VirtualIdx >= 0 && sl.VirtualIdx < len(plan.VirtualStreets) {
+					vs := &plan.VirtualStreets[sl.VirtualIdx]
+					vs.UsedCount++
+					reach := sl.AlongDist + math.Max(hw, hh)*0.55 + 4.0
+					if reach > vs.MaxUsedDist {
+						vs.MaxUsedDist = reach
+					}
+				}
 				st.BuildingBoxes = append(st.BuildingBoxes, cand)
-				st.Obstacles = append(st.Obstacles, mapfmt.ObstacleSpec{
-					ID:       st.NextObsID,
-					Type:     obsType,
-					Variant:  fp.variant,
-					Pos:      cand.Center,
-					Rotation: cand.Angle,
-					Scale:    math.Max(hw, hh),
-					Height:   bHeight * rng.Range(0.92, 1.08),
-					Polygon:  cand.poly(),
+				plan.ZoneBuildings = append(plan.ZoneBuildings, cand)
+				acceptedBlds = append(acceptedBlds, pendingBld{
+					box:         cand,
+					obsType:     obsType,
+					variant:     fp.variant,
+					height:      bHeight * rng.Range(0.92, 1.08),
+					frontAnchor: sl.FrontAnchor,
+					hasFront:    sl.HasFront,
 				})
-				st.NextObsID++
 				placed++
 			}
 		}
 
+		// Commit, trim, grade & paint ONLY used virtual local streets BEFORE stamping building pads
+		// so every building foundation & sidewalk matches the final graded street elevation!
+		if plan.Kind != gmDistrictWilderness {
+			gmCommitUsedLocalStreets(&plan, gt, rn, st)
+		}
+		for _, pb := range acceptedBlds {
+			paintBuildingPad(pb.box, pb.obsType)
+			if pb.hasFront {
+				gmPaintFrontageConnector(gt, rn, pb.box, pb.frontAnchor, pb.obsType, p.Vegetation)
+			}
+			st.Obstacles = append(st.Obstacles, mapfmt.ObstacleSpec{
+				ID:       st.NextObsID,
+				Type:     pb.obsType,
+				Variant:  pb.variant,
+				Pos:      pb.box.Center,
+				Rotation: pb.box.Angle,
+				Scale:    math.Max(pb.box.HalfW, pb.box.HalfH),
+				Height:   pb.height,
+				Polygon:  pb.box.poly(),
+			})
+			st.NextObsID++
+		}
+
 		// 1C. Place sector Flag for all non-HQ zones with clear capture pad & geodesic arrival-time equalization.
+		// In sectors with a Factory (or primary facility), anchor the flag close to the factory yard
+		// (~15..42u from facPos), progressively falling back to wider rings / hub so a flag NEVER
+		// lands inside a building or facility!
 		hasFlag := z.HomePlayer < 0
 		flagPos := hub
 		if hasFlag {
-			minR := 8.0
-			if hasRoundabout {
-				minR = 29.0
-			}
 			hasTarget := exactTargets != nil && exactTargets.HasFlagTarget[zi]
 			fSide, fTargetT := 0, 0.0
 			if hasTarget {
 				fSide = exactTargets.FlagSide[zi]
 				fTargetT = exactTargets.FlagTargetT[zi]
 			}
-			flagPos = gmFindBalancedFlagPadNear(hub, dirCenter, minR, 66.0, z.Poly, gt, rn, st, cfg, 6.0, exactGF, hasTarget, fSide, fTargetT)
+			flagPlaced := false
+			if facPos.X != 0 || facPos.Y != 0 {
+				fDir := dirCenter
+				if plan.ApronDir.LenSq() > 0.1 {
+					fDir = plan.ApronDir
+				}
+				if pt, ok := gmFindBalancedFlagPadNear(facPos, fDir, 15.0, 42.0, z.Poly, gt, rn, st, cfg, 5.0, exactGF, hasTarget, fSide, fTargetT); ok {
+					flagPos = pt
+					flagPlaced = true
+				} else if pt, ok := gmFindBalancedFlagPadNear(facPos, fDir, 42.0, 74.0, z.Poly, gt, rn, st, cfg, 5.0, exactGF, hasTarget, fSide, fTargetT); ok {
+					flagPos = pt
+					flagPlaced = true
+				}
+			}
+			if !flagPlaced {
+				minR := 8.0
+				if hasRoundabout {
+					minR = 29.0
+				}
+				if pt, ok := gmFindBalancedFlagPadNear(hub, dirCenter, minR, 76.0, z.Poly, gt, rn, st, cfg, 5.0, exactGF, hasTarget, fSide, fTargetT); ok {
+					flagPos = pt
+					flagPlaced = true
+				} else if pt, ok := gmFindBalancedFlagPadNear(hub, dirCenter, 8.0, 110.0, z.Poly, gt, rn, st, cfg, 3.0, exactGF, false, 0, 0); ok {
+					flagPos = pt
+					flagPlaced = true
+				} else {
+					// Last-resort dry pad strictly outside every building/facility footprint.
+					flagPos = gmFindDryPadNear(hub, dirCenter, 12.0, 110.0, z.Poly, gt, rn, st, cfg, 3.0, rng)
+				}
+			}
 			st.Protected = append(st.Protected, gmBox2D{
 				Center: flagPos,
 				HalfW:  8.0,
@@ -552,6 +654,26 @@ func buildGeomorphSettlements(gh *geomorphHydro, zl *gmZoneLayout, gt *gmTerrain
 				Angle:  0,
 			})
 			gmFlattenTerracePad(gt.Heights, gt.W, gt.H, flagPos, 6.5, 13.0, gt.WaterLevel+0.35, gt.WaterLevel)
+			// In built-up towns/factories, seat the flag cleanly on a modest concrete plinth linked to the plaza/factory.
+			if plan.Kind == gmDistrictTown || plan.Kind == gmDistrictFactory {
+				gmPaintOrientedYard(gt, rn, flagPos, 5.5, 5.5, axisAng, SurfConcrete, p.Vegetation, p.WreckAmount, rng)
+				linkTarget := plan.PlazaCenter
+				hasLink := plan.PlazaRadius > 0 && flagPos.Dist(plan.PlazaCenter) <= 34.0
+				if (facPos.X != 0 || facPos.Y != 0) && flagPos.Dist(facPos) <= 44.0 {
+					linkTarget = facPos
+					hasLink = true
+				}
+				if hasLink {
+					gmPaintFrontageConnector(gt, rn, gmBox2D{Center: flagPos, HalfW: 3.5, HalfH: 3.5, Angle: axisAng}, linkTarget, "building", p.Vegetation)
+				}
+			}
+		}
+
+		// 1D. Place intentional industrial/urban storytelling props (explosive fuel_tank silos,
+		// radio_mast towers, cargo_prop containers/trucks, and breached perimeter fence/wall rims)
+		// AFTER flags and buildings so nothing ever crowds flags, roads, aprons, or XL alleys.
+		if plan.Kind != gmDistrictWilderness {
+			gmPlaceDistrictPropsAndPerimeter(&plan, z, gt, rn, st, p, cfg, rng)
 		}
 
 		income := cfg.SectorIncome
@@ -623,7 +745,8 @@ func (st *gmSettlements) placeHiddenEnclaves(
 		return "asphalt"
 	}
 
-	// Helper: stamps 1-3 abandoned structures at a secluded center and optional spur road.
+	// Helper: stamps 1-3 aligned abandoned structures around a compact weathered courtyard pad
+	// with an optional small outpost landmark (radio mast / cargo container / fuel tank) and spur road.
 	spawnEnclave := func(center vec.Vec2, access string, onIsland bool) bool {
 		// Find owning zone.
 		zID := gmFindZoneAt(zl, center)
@@ -631,12 +754,15 @@ func (st *gmSettlements) placeHiddenEnclaves(
 		ang := rng.Range(0, math.Pi)
 		u := vec.V2(math.Cos(ang), math.Sin(ang))
 		v := vec.V2(-math.Sin(ang), math.Cos(ang))
+		// Tidy L-courtyard offsets centered around a shared loading yard (guarantees >= 14.5u XL gaps).
 		offsets := [3]vec.Vec2{
-			{X: 0, Y: 0},
-			u.Scale(25.0).Add(v.Scale(4.0)),
-			u.Scale(-12.0).Add(v.Scale(24.0)),
+			u.Scale(-11.0).Add(v.Scale(-9.0)),
+			u.Scale(17.5).Add(v.Scale(-9.0)),
+			u.Scale(-11.0).Add(v.Scale(18.5)),
 		}
+		rotOff := [3]float64{0.0, 0.0, math.Pi * 0.5}
 		placed := 0
+		var encBoxes []gmBox2D
 		for i := 0; i < nBld; i++ {
 			choices := []int{0, 1, 4, 5, 6}
 			fp := gmBuildingFootprints[choices[rng.Intn(len(choices))]]
@@ -644,7 +770,7 @@ func (st *gmSettlements) placeHiddenEnclaves(
 				Center: center.Add(offsets[i]),
 				HalfW:  fp.hw * 0.92,
 				HalfH:  fp.hh * 0.92,
-				Angle:  ang + float64(i%2)*math.Pi*0.5,
+				Angle:  ang + rotOff[i],
 			}
 			if !canPlaceBox(cand, false, 14.5) {
 				continue
@@ -663,6 +789,7 @@ func (st *gmSettlements) placeHiddenEnclaves(
 			}
 			paintBuildingPad(cand, obsType)
 			st.BuildingBoxes = append(st.BuildingBoxes, cand)
+			encBoxes = append(encBoxes, cand)
 			st.Obstacles = append(st.Obstacles, mapfmt.ObstacleSpec{
 				ID:       st.NextObsID,
 				Type:     obsType,
@@ -678,6 +805,48 @@ func (st *gmSettlements) placeHiddenEnclaves(
 		}
 		if placed == 0 {
 			return false
+		}
+		// Dress a compact weathered courtyard pad uniting the enclave structures.
+		yardSurf := uint8(SurfConcrete)
+		if access == "gravel" || (access == "none" && rng.Float64() < 0.45) {
+			yardSurf = SurfGravelRoad
+		}
+		gmPaintOrientedYard(gt, rn, center, 13.0, 11.5, ang, yardSurf, p.Vegetation, p.WreckAmount, rng)
+		for _, eb := range encBoxes {
+			gmPaintFrontageConnector(gt, rn, eb, center, "building", p.Vegetation)
+		}
+		// Optional small enclave storytelling landmark (radio mast, container, or fuel silo).
+		if rng.Float64() < 0.70 {
+			propCand := gmBox2D{
+				Center: center.Add(u.Scale(14.0)).Add(v.Scale(15.0)),
+				HalfW:  2.4,
+				HalfH:  2.4,
+				Angle:  ang,
+			}
+			if canPlaceBox(propCand, false, 12.0) {
+				pType, pVar, pH := "cargo_prop", 0, 2.5
+				switch rng.Intn(3) {
+				case 0:
+					pType, pVar, pH = "radio_mast", rng.Intn(2), rng.Range(13.0, 15.2)
+				case 1:
+					pType, pVar, pH = "fuel_tank", rng.Intn(2), rng.Range(5.2, 6.2)
+				default:
+					pType, pVar, pH = "cargo_prop", rng.Intn(2), 2.5
+					propCand.HalfW, propCand.HalfH = 3.1, 1.5
+				}
+				st.PropBoxes = append(st.PropBoxes, propCand)
+				st.Obstacles = append(st.Obstacles, mapfmt.ObstacleSpec{
+					ID:       st.NextObsID,
+					Type:     pType,
+					Variant:  pVar,
+					Pos:      propCand.Center,
+					Rotation: propCand.Angle,
+					Scale:    math.Max(propCand.HalfW, propCand.HalfH),
+					Height:   pH,
+					Polygon:  propCand.poly(),
+				})
+				st.NextObsID++
+			}
 		}
 
 		// Optional gravel (30%) or asphalt (20%) service spur routed & graded through the unified
@@ -903,41 +1072,6 @@ func (st *gmSettlements) placeArtifactSpots(zl *gmZoneLayout, gt *gmTerrain, rn 
 
 // --- Settlement Helpers ---
 
-func gmPaintTownPlaza(gt *gmTerrain, rn *gmRoadNetwork, center vec.Vec2, radius, angle float64, surf uint8, vegetation float64, rng *splitMixRNG) {
-	gmFlattenTerracePad(gt.Heights, gt.W, gt.H, center, radius*0.85, radius+12.0, gt.WaterLevel+0.38, gt.WaterLevel)
-	c, s := math.Cos(-angle), math.Sin(-angle)
-	cx0 := clampInt(int(center.X-radius-4)/2, 0, gt.SW-1)
-	cx1 := clampInt(int(center.X+radius+4)/2, 0, gt.SW-1)
-	cy0 := clampInt(int(center.Y-radius-4)/2, 0, gt.SH-1)
-	cy1 := clampInt(int(center.Y+radius+4)/2, 0, gt.SH-1)
-	reclaimProb := vec.Lerp(0.03, 0.24, vegetation)
-	for cy := cy0; cy <= cy1; cy++ {
-		wy := float64(cy*2) + 1.0
-		for cx := cx0; cx <= cx1; cx++ {
-			idx := cy*gt.SW + cx
-			if gt.Surfaces[idx] == SurfWater || rn.BridgeMask2u[idx] || rn.RoadMask2u[idx] == 1 {
-				continue
-			}
-			wx := float64(cx*2) + 1.0
-			if gt.sampleHeight1u(wx, wy) < gt.WaterLevel+0.15 {
-				continue
-			}
-			dx := wx - center.X
-			dy := wy - center.Y
-			lx := math.Abs(dx*c - dy*s)
-			ly := math.Abs(dx*s + dy*c)
-			if lx <= radius && ly <= radius {
-				// Natural abandoned edge weathering: grass/scree reclaims outer rim of old plazas.
-				edge := math.Max(lx, ly) / radius
-				if edge > 0.78 && hash2D(int64(cx), int64(cy), 0x77b1)&0xff < uint64(reclaimProb*255) {
-					continue
-				}
-				gt.Surfaces[idx] = surf
-			}
-		}
-	}
-}
-
 func gmFindDryPadNear(center, prefDir vec.Vec2, minR, maxR float64, poly []vec.Vec2, gt *gmTerrain, rn *gmRoadNetwork, st *gmSettlements, cfg RefineConfig, clearance float64, rng *splitMixRNG) vec.Vec2 {
 	baseAng := math.Atan2(prefDir.Y, prefDir.X)
 	for r := minR; r <= maxR; r += 4.5 {
@@ -1074,14 +1208,14 @@ func gmFindBalancedFlagPadNear(
 	hasTarget bool,
 	side int,
 	targetT float64,
-) vec.Vec2 {
+) (vec.Vec2, bool) {
 	bestPt := center
 	bestScore := math.Inf(1)
 	found := false
 
-	for r := minR; r <= maxR; r += 5.5 {
-		for k := 0; k < 20; k++ {
-			ang := float64(k) * (2.0 * math.Pi / 20.0)
+	for r := minR; r <= maxR; r += 5.0 {
+		for k := 0; k < 24; k++ {
+			ang := float64(k) * (2.0 * math.Pi / 24.0)
 			pt := center.Add(vec.V2(math.Cos(ang)*r, math.Sin(ang)*r))
 			if len(poly) >= 3 && !gmPointInPoly(pt, poly) {
 				continue
@@ -1097,15 +1231,21 @@ func gmFindBalancedFlagPadNear(
 			if hasTarget {
 				switch side {
 				case 0:
-					sc = 2.6*math.Abs(t0-targetT) + 0.14*r
+					sc = 2.6*math.Abs(t0-targetT) + 0.35*r
 				case 1:
-					sc = 2.6*math.Abs(t1-targetT) + 0.14*r
+					sc = 2.6*math.Abs(t1-targetT) + 0.35*r
 				default:
-					sc = 2.6*math.Abs(t0-t1) + 0.14*r
+					sc = 2.6*math.Abs(t0-t1) + 0.35*r
 				}
 			} else {
-				// Non-targeted zone: prefer close to hub and gently aligned with prefDir.
+				// Non-targeted zone: prefer close to anchor and gently aligned with prefDir.
 				sc = r - 0.15*pt.Sub(center).Dot(prefDir)
+			}
+			// Keep flags off active paved street carriageways so they sit cleanly on plazas/sidewalks!
+			fcx := clampInt(int(pt.X)/2, 0, gt.SW-1)
+			fcy := clampInt(int(pt.Y)/2, 0, gt.SH-1)
+			if rn.RoadMask2u[fcy*gt.SW+fcx] == 1 {
+				sc += 48.0
 			}
 			if !found || sc < bestScore {
 				bestScore = sc
@@ -1114,10 +1254,7 @@ func gmFindBalancedFlagPadNear(
 			}
 		}
 	}
-	if found {
-		return bestPt
-	}
-	return gmFindDryPadNear(center, prefDir, minR, maxR, poly, gt, rn, st, cfg, clearance, nil)
+	return bestPt, found
 }
 
 func gmIsSpotDryAndClear(pt vec.Vec2, gt *gmTerrain, rn *gmRoadNetwork, st *gmSettlements, cfg RefineConfig, clearance float64) bool {

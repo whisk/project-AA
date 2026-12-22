@@ -313,7 +313,7 @@ func exposeShallowRiverbedSurfaces(heights []float32, surfaces []uint8, W, H int
 	orig := append([]uint8(nil), surfaces...)
 	exposed := make([]bool, len(surfaces))
 	isBedCandidate := func(s uint8) bool {
-		return s != SurfWater && s != SurfLava && s != SurfRoad && s != SurfConcrete
+		return s != SurfWater && s != SurfLava && s != SurfRoad && s != SurfConcrete && s != SurfForestFloor
 	}
 
 	for cy := 0; cy < sh; cy++ {

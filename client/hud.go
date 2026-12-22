@@ -10,7 +10,6 @@ import (
 	"github.com/whisk/project-aa/client/ui"
 	"github.com/whisk/project-aa/data"
 	"github.com/whisk/project-aa/sim"
-	"github.com/whisk/project-aa/sim/terrain"
 	"github.com/whisk/project-aa/vec"
 )
 
@@ -35,26 +34,38 @@ func (h *hudState) toggleDefence(key string, sel *selectionState) {
 	}
 }
 
-// collectIdleFactories returns a deterministic ascending-ID slice of friendly idle factories
-// for the top-bar counter and '.' cycling.
+// collectIdleFactories returns a deterministic ascending-ID slice of friendly online idle factories
+// (deduplicated to one representative per multi-building FacilityComplex) for the top-bar counter and '.' cycling.
 func collectIdleFactories(snaps []sim.UnitSnapshot, playerTeam int) []*sim.UnitSnapshot {
 	var idleFacs []*sim.UnitSnapshot
+	seenComplex := make(map[int]bool, 8)
 	for i := range snaps {
 		u := &snaps[i]
 		if !u.Kind.IsAlive() || u.Team != playerTeam {
 			continue
 		}
-		if u.Kind == sim.EntityStructure && u.IsFactory && len(u.BuildQueue) == 0 {
-			idleFacs = append(idleFacs, u)
+		if u.Kind != sim.EntityStructure || !u.IsFactory || len(u.BuildQueue) != 0 {
+			continue
 		}
+		if u.Collapsed || (u.FacilityTotal > 0 && u.FacilityAlive == 0) {
+			continue
+		}
+		if u.FacilityID > 0 {
+			if seenComplex[u.FacilityID] {
+				continue
+			}
+			seenComplex[u.FacilityID] = true
+		}
+		idleFacs = append(idleFacs, u)
 	}
 	return idleFacs
 }
 
-func (h *hudState) cycleIdleFactory(idleFacs []*sim.UnitSnapshot, sel *selectionState, cam *Camera) {
+func (h *hudState) cycleIdleFactory(idleFacs []*sim.UnitSnapshot, snaps []sim.UnitSnapshot, sel *selectionState, cam *Camera) {
 	if len(idleFacs) == 0 || sel == nil {
 		return
 	}
+	_ = snaps
 	idx := h.idleFacCursor % len(idleFacs)
 	h.idleFacCursor = (idx + 1) % len(idleFacs)
 	target := idleFacs[idx]
@@ -110,30 +121,42 @@ func (h *hudState) drawTopBar(
 	if ec.Efficiency < 0.995 {
 		fillCol = rl.NewColor(232, 92, 74, 235)
 	}
-	ctx.ProgressBar(resRect, frac, fillCol)
-	rl.DrawRectangleLines(int32(resRect.X), int32(resRect.Y), int32(resRect.W), int32(resRect.H), ctx.Style.PanelBorder)
+	ctx.ProgressBarBordered(resRect, frac, fillCol, ctx.Style.PanelBorder)
 	resTxt := fmt.Sprintf("%.0f / %.0f", math.Round(ec.Stored), ec.Cap)
 	if twoRow {
 		resTxt = fmt.Sprintf("%.0f/%.0f", math.Round(ec.Stored), ec.Cap)
 	}
 	ctx.CenteredBoldLabel(resRect, resTxt, 12, rl.RayWhite)
+	ctx.RegisterHoverTooltip(ui.TooltipSpec{
+		ID:     "topbar_energy",
+		Anchor: resRect,
+		Title:  "Energy Storage & Flow",
+		Lines: []string{
+			fmt.Sprintf("Stored: %.0f / %.0f  •  Income: +%.1f/s  •  Draw: -%.1f/s", math.Round(ec.Stored), ec.Cap, ec.IncomeRate, ec.DemandRate),
+			"Supplied by HQ baseline + intact Power Station modules.",
+			"Production, turrets, and Engineer repairs scale with efficiency %.",
+		},
+		Accent: accent,
+	})
 
-	// 2. +income / -demand / efficiency %
-	incR := tb.Row1Left(40)
-	ui.DrawMonoText(fmt.Sprintf("+%.1f", ec.IncomeRate), int32(incR.X), int32(incR.Y+ctx.S(5)), ctx.FontSize(13), ctx.Style.Good)
+	// 2. +income / -demand / efficiency % (content-measured tabular widths)
+	incTxt := fmt.Sprintf("+%.1f", ec.IncomeRate)
+	incR := tb.Row1LeftPx(ctx.MeasureMonoWidth("+99.9", 13))
+	ctx.MonoLabel(incR, incTxt, 13, ctx.Style.Good)
 	demCol := ctx.Style.TextMuted
 	if ec.DemandRate > 0.05 {
-		demCol = rl.NewColor(248, 186, 78, 255)
+		demCol = ctx.Style.Warning
 	}
-	demR := tb.Row1Left(42)
-	ui.DrawMonoText(fmt.Sprintf("-%.1f", ec.DemandRate), int32(demR.X), int32(demR.Y+ctx.S(5)), ctx.FontSize(13), demCol)
+	demTxt := fmt.Sprintf("-%.1f", ec.DemandRate)
+	demR := tb.Row1LeftPx(ctx.MeasureMonoWidth("-99.9", 13))
+	ctx.MonoLabel(demR, demTxt, 13, demCol)
 	effPct := int(math.Round(vec.Clamp(ec.Efficiency, 0, 1) * 100.0))
 	effCol := ctx.Style.Good
 	if effPct < 100 {
 		effCol = ctx.Style.Danger
 	}
-	effR := tb.Row1Left(36)
-	ui.DrawMonoText(fmt.Sprintf("%3d%%", effPct), int32(effR.X), int32(effR.Y+ctx.S(5)), ctx.FontSize(13), effCol)
+	effR := tb.Row1LeftPx(ctx.MeasureMonoWidth("100%", 13))
+	ctx.MonoLabel(effR, fmt.Sprintf("%3d%%", effPct), 13, effCol)
 
 	// 3. Sector count
 	tb.Row1Divider()
@@ -142,7 +165,7 @@ func (h *hudState) drawTopBar(
 		secTxt = fmt.Sprintf("Sec %d/%d", ec.SectorsOwned, ec.TotalSectors)
 	}
 	secR := tb.Row1LeftPx(ui.MeasureTextBold(secTxt, ctx.FontSize(13)).X + ctx.S(4))
-	ctx.BoldLabel(secR.X, secR.Y+ctx.S(5), secTxt, 13, accent)
+	ctx.CenteredBoldLabel(secR, secTxt, 13, accent)
 
 	// 4. Match clock (MM:SS)
 	tb.Row1Divider()
@@ -151,8 +174,9 @@ func (h *hudState) drawTopBar(
 		tickRate = 30
 	}
 	totalSec := int(view.Tick()) / tickRate
-	clockR := tb.Row1Left(44)
-	ui.DrawMonoText(fmt.Sprintf("%02d:%02d", totalSec/60, totalSec%60), int32(clockR.X), int32(clockR.Y+ctx.S(5)), ctx.FontSize(13), ctx.Style.TextPrimary)
+	clockTxt := fmt.Sprintf("%02d:%02d", totalSec/60, totalSec%60)
+	clockR := tb.Row1LeftPx(ctx.MeasureMonoWidth("99:99", 13))
+	ctx.MonoLabel(clockR, clockTxt, 13, ctx.Style.TextPrimary)
 
 	// Row 1 right side: Menu + Help
 	menuRect := tb.Row1Right(64)
@@ -222,7 +246,7 @@ func (h *hudState) drawTopBar(
 		}
 		facRect := tb.CtrlLeft(facW)
 		if ctx.Button(facRect, fmt.Sprintf("[.] Fac %d", len(idleFacs)), len(idleFacs) > 0, facAccent) {
-			h.cycleIdleFactory(idleFacs, sel, cam)
+			h.cycleIdleFactory(idleFacs, snaps, sel, cam)
 		}
 		ctx.RegisterHoverTooltip(ui.TooltipSpec{
 			ID:     "topbar_idle_fac",
@@ -325,11 +349,20 @@ func (h *hudState) drawFactoryPopup(
 		return
 	}
 	var facs []*sim.UnitSnapshot
+	seenComplex := make(map[int]bool, 4)
 	for i := range snaps {
 		u := &snaps[i]
-		if sel.selected[u.ID] && u.Kind == sim.EntityStructure && u.IsFactory && u.Team == playerTeam {
-			facs = append(facs, u)
+		if !sel.selected[u.ID] || u.Kind != sim.EntityStructure || !u.IsFactory || u.Team != playerTeam {
+			continue
 		}
+		// Deduplicate sibling modules of the same multi-building Factory complex into one logical factory!
+		if u.FacilityID > 0 {
+			if seenComplex[u.FacilityID] {
+				continue
+			}
+			seenComplex[u.FacilityID] = true
+		}
+		facs = append(facs, u)
 	}
 	if len(facs) == 0 {
 		return
@@ -364,17 +397,28 @@ func (h *hudState) drawFactoryPopup(
 	if len(buildable) == 0 {
 		buildable = view.BuildableUnits()
 	}
+	const (
+		popPad  float32 = 10
+		popGap  float32 = 6
+		hdrH    float32 = 22
+		divH    float32 = 5
+		tileH   float32 = 48
+		gridGap float32 = 8
+		qLblH   float32 = 14
+		qSlotH  float32 = 34
+		hintH   float32 = 14
+	)
 	rows := factoryPopupRowCount(len(buildable))
-	gridH := float32(rows)*48 + float32(rows-1)*8
-	popW := ctx.S(276)
-	popH := ctx.S(20 + 24 + 8 + gridH + 8 + 16 + 34 + 20)
+	gridH := float32(rows)*tileH + float32(rows-1)*gridGap
+	popW := ctx.S(292)
+	popH := ctx.S(ui.MeasureVStack(popPad, popGap, hdrH, divH, gridH, qLblH, qSlotH, hintH))
 
 	panel := ctx.PopupNear(anchorRect, popW, popH, topOffset, minimapRect)
 	ctx.Panel(panel)
 	accent := ui.TeamAccent(playerTeam)
-	col := ctx.VBox(panel.Inset(ctx.S(10)), 6)
+	col := ctx.VBox(panel.Inset(ctx.S(popPad)), popGap)
 
-	// Header: Title + flow draw + Repeat toggle
+	// Header: Title (+ multi-building module status) + flow draw + Repeat toggle
 	title := "VEHICLE FACTORY"
 	if len(facs) > 1 {
 		title = fmt.Sprintf("FACTORIES (%d)", len(facs))
@@ -383,7 +427,11 @@ func (h *hudState) drawFactoryPopup(
 	} else if primary.TypeKey == "robot_factory" {
 		title = "ROBOT FACTORY"
 	}
-	hdr := ctx.HBox(col.CutTop(22), 6)
+	if len(facs) == 1 && primary.FacilityTotal > 1 {
+		pct := int(math.Round(primary.FacilityEfficiency * 100))
+		title = fmt.Sprintf("%s %d/%d (%d%%)", title, primary.FacilityAlive, primary.FacilityTotal, pct)
+	}
+	hdr := ctx.HBox(col.CutTop(hdrH), 6)
 	repLbl := "Repeat"
 	if anyRepeat {
 		repLbl = "Repeat*"
@@ -397,9 +445,12 @@ func (h *hudState) drawFactoryPopup(
 	}
 	flowStr := "IDLE"
 	flowCol := ctx.Style.TextMuted
-	if totalDraw > 0.05 {
+	if len(facs) == 1 && primary.FacilityTotal > 0 && primary.FacilityAlive == 0 {
+		flowStr = "OFFLINE"
+		flowCol = ctx.Style.Danger
+	} else if totalDraw > 0.05 {
 		flowStr = fmt.Sprintf("-%.1f/s", totalDraw)
-		flowCol = rl.NewColor(248, 186, 78, 255)
+		flowCol = ctx.Style.Warning
 	}
 	flowR := hdr.CutRightPx(ui.MeasureText(flowStr, ctx.FontSize(12)).X + ctx.S(4))
 	titleR := hdr.Remaining()
@@ -408,10 +459,10 @@ func (h *hudState) drawFactoryPopup(
 
 	col.Divider()
 
-	// 2-column grid of producible unit cards
+	// 2-column grid of producible unit tiles
 	gd := view.GameData()
 	gridRect := col.CutTop(gridH)
-	grid := ctx.Grid(gridRect, 2, 48, 8, 8)
+	grid := ctx.Grid(gridRect, 2, tileH, gridGap, gridGap)
 
 	for _, key := range buildable {
 		uDef, ok := gd.Units.Units[key]
@@ -424,8 +475,6 @@ func (h *hudState) drawFactoryPopup(
 		if !canBuild {
 			cardAccent = ctx.Style.PanelBorder
 		}
-		clicked, _ := ctx.Card(r, cardAccent, false)
-		ctx.UnitIcon(ui.R(r.X+ctx.S(5), r.Y+ctx.S(8), ctx.S(32), ctx.S(32)), key, cardAccent)
 		lblCol := ctx.Style.TextPrimary
 		subTxt := fmt.Sprintf("%.0f  %.0fs", uDef.Cost, uDef.BuildSec)
 		if !canBuild {
@@ -437,8 +486,14 @@ func (h *hudState) drawFactoryPopup(
 				subTxt = "MAX CAP"
 			}
 		}
-		ctx.Label(r.X+ctx.S(40), r.Y+ctx.S(9), shortUnitLabel(key, uDef.Name), 12, lblCol)
-		ctx.Label(r.X+ctx.S(40), r.Y+ctx.S(27), subTxt, 11, ctx.Style.TextMuted)
+		clicked, _ := ctx.UnitTile(r, ui.UnitTileSpec{
+			TypeKey:    key,
+			Title:      shortUnitLabel(key, uDef.Name),
+			Subtitle:   subTxt,
+			Accent:     cardAccent,
+			TitleColor: lblCol,
+			SubColor:   ctx.Style.TextMuted,
+		})
 		// 0.4 s UI-only hover tooltip with full combat/economy stats and counter hints
 		var tipLines []string
 		flowRate := 0.0
@@ -481,6 +536,9 @@ func (h *hudState) drawFactoryPopup(
 					tipLines = append(tipLines, strings.Join(hints, "  •  "))
 				}
 			}
+		} else if uDef.IsEngineer {
+			tipLines = append(tipLines, "Unarmed utility unit  •  Right-click damaged units or collapsed shells")
+			tipLines = append(tipLines, fmt.Sprintf("Repairs units (%.0f HP/s) & rebuilds facility modules (%.0f HP/s)", gd.Economy.RepairHPPerSec, gd.Economy.EffectiveFacilityRebuildHPPerSec()))
 		}
 		if !canBuild {
 			if unlockRem > 0.5 {
@@ -510,216 +568,35 @@ func (h *hudState) drawFactoryPopup(
 	}
 
 	// Queue strip (5 slots, right-click or left-click a filled slot to dequeue)
-	qLblR := col.CutTop(14)
+	qLblR := col.CutTop(qLblH)
 	ctx.Label(qLblR.X, qLblR.Y, "QUEUE (click slot to cancel)", 11, ctx.Style.TextMuted)
 	maxQ := gd.Economy.FactoryMaxQueue
 	if maxQ <= 0 {
 		maxQ = 5
 	}
-	slotCols := ctx.EqualCols(col.CutTop(34), maxQ, 4)
+	slotCols := ctx.EqualCols(col.CutTop(qSlotH), maxQ, 4)
 	for s, sr := range slotCols {
-		hover := sr.Contains(ctx.MouseX, ctx.MouseY)
-		if hover {
-			ctx.ConsumedMouse = true
-		}
-		bg := ctx.Style.BarBg
-		border := ctx.Style.PanelBorder
-		if s < len(primary.BuildQueue) {
-			bg = ctx.Style.CardBg
-			if hover {
-				bg = rl.NewColor(72, 32, 34, 240)
-				border = ctx.Style.Danger
-			}
-		}
-		rl.DrawRectangle(int32(sr.X), int32(sr.Y), int32(sr.W), int32(sr.H), bg)
-		rl.DrawRectangleLines(int32(sr.X), int32(sr.Y), int32(sr.W), int32(sr.H), border)
-
-		if s < len(primary.BuildQueue) {
-			qKey := primary.BuildQueue[s]
-			ctx.CenteredLabel(ui.R(sr.X, sr.Y, sr.W, sr.H-ctx.S(6)), queueAbbrev(qKey), 11, ctx.Style.TextPrimary)
+		filled := s < len(primary.BuildQueue)
+		qLbl := ""
+		var prog float32
+		if filled {
+			qLbl = queueAbbrev(primary.BuildQueue[s])
 			if s == 0 {
-				ctx.ProgressBar(ui.R(sr.X+2, sr.Y+sr.H-5, sr.W-4, 3), float32(primary.BuildProgress), rl.NewColor(244, 248, 255, 245))
+				prog = float32(primary.BuildProgress)
 			}
-			if hover && (ctx.MousePressed || ctx.RightPressed) {
-				world.Enqueue(sim.Command{
-					Kind:    sim.CmdDequeueUnit,
-					Player:  playerTeam,
-					UnitIDs: []uint32{primary.ID},
-					Value:   float64(s),
-				})
-			}
+		}
+		if triggered, _ := ctx.QueueSlot(sr, qLbl, prog, filled); triggered {
+			world.Enqueue(sim.Command{
+				Kind:    sim.CmdDequeueUnit,
+				Player:  playerTeam,
+				UnitIDs: []uint32{primary.ID},
+				Value:   float64(s),
+			})
 		}
 	}
 
-	hintR := col.CutTop(14)
+	hintR := col.CutTop(hintH)
 	ctx.Label(hintR.X, hintR.Y, "Right-click ground to set rally point", 11, ctx.Style.TextMuted)
-}
-
-// drawTurretPlacement2D draws the green/red placement ghost, status tooltip, and live weapon range
-// dots (plus inner MinRange dead-zone ring for static howitzers) while defence placement is armed.
-func (h *hudState) drawTurretPlacement2D(
-	view sim.View,
-	ter *terrain.Terrain,
-	cam *Camera,
-	hoverPos vec.Vec3,
-	hoverOK bool,
-	playerTeam int,
-) {
-	if h.armedDefenceKey == "" || !hoverOK {
-		return
-	}
-	gd := view.GameData()
-	uDef, okDef := gd.Units.Units[h.armedDefenceKey]
-	if !okDef {
-		return
-	}
-	valid, reason := view.CanPlaceDefence(playerTeam, h.armedDefenceKey, hoverPos.XY())
-	rlCam := cam.RaylibCamera()
-	screenW := float32(rl.GetScreenWidth())
-	screenH := float32(rl.GetScreenHeight())
-	if screenW <= 0 {
-		screenW = 1280
-	}
-	if screenH <= 0 {
-		screenH = 720
-	}
-	pxPerWorld := float64(screenH) / math.Max(1.0, cam.OrthoHeight)
-
-	// 1. Draw defence weapon range dots (green when valid, red when invalid) + inner MinRange dead-zone ring
-	if wDef, hasW := gd.Weapons.Weapons[uDef.Weapon]; hasW && wDef.Range > 0 {
-		dotR := float32(vec.Clamp(pxPerWorld*0.20, 1.35, 2.2))
-		origin := hoverPos.XY()
-		shooterZ := hoverPos.Z
-		mapW, mapH := float64(ter.Width), float64(ter.Height)
-		drawPlacementRing := func(baseRadius float64, useHighGround bool, r float32, col rl.Color) {
-			stepWorld := vec.Clamp(baseRadius*0.042, 2.2, 4.2)
-			count := int(math.Round((2.0 * math.Pi * baseRadius) / stepWorld))
-			if count < 36 {
-				count = 36
-			}
-			dAng := (2.0 * math.Pi) / float64(count)
-			for i := 0; i < count; i++ {
-				ang := float64(i) * dAng
-				dir := vec.V2(math.Cos(ang), math.Sin(ang))
-				dist := baseRadius
-				if useHighGround {
-					dist = effectiveRangeAlongDir(origin, shooterZ, dir, wDef, gd.Weapons, ter)
-				}
-				wx := origin.X + dir.X*dist
-				wy := origin.Y + dir.Y*dist
-				if wx < 0 || wx > mapW || wy < 0 || wy > mapH {
-					continue
-				}
-				wz := math.Max(ter.HeightAt(wx, wy), ter.WaterLevel) + 0.30
-				sp := rl.GetWorldToScreen(rl.NewVector3(float32(wx), float32(wz), float32(wy)), rlCam)
-				if sp.X < -8 || sp.X > screenW+8 || sp.Y < -8 || sp.Y > screenH+8 {
-					continue
-				}
-				rl.DrawCircleV(sp, r, col)
-			}
-		}
-
-		dotCol := rl.NewColor(84, 232, 134, 155)
-		if !valid {
-			dotCol = rl.NewColor(246, 74, 68, 155)
-		}
-		drawPlacementRing(wDef.Range, true, dotR, dotCol)
-		if wDef.MinRange > 0 {
-			minCol := rl.NewColor(255, 168, 76, 155)
-			if !valid {
-				minCol = rl.NewColor(246, 98, 76, 135)
-			}
-			drawPlacementRing(wDef.MinRange, false, dotR*0.85, minCol)
-		}
-	}
-
-	// 2. Draw defence footprint ghost ring at cursor
-	py := math.Max(hoverPos.Z, ter.WaterLevel) + 0.30
-	sp := rl.GetWorldToScreen(rl.NewVector3(float32(hoverPos.X), float32(py), float32(hoverPos.Y)), rlCam)
-	rPx := float32(math.Max(10.0, uDef.Radius*pxPerWorld))
-	fillCol := rl.NewColor(72, 224, 118, 72)
-	ringCol := rl.NewColor(92, 248, 140, 235)
-	defName := uDef.Name
-	if defName == "" {
-		defName = h.armedDefenceKey
-	}
-	msg := fmt.Sprintf("Place %s (%.0f)", defName, uDef.Cost)
-	if !valid {
-		fillCol = rl.NewColor(242, 74, 68, 78)
-		ringCol = rl.NewColor(255, 92, 84, 240)
-		msg = reason
-	}
-	rl.DrawCircleV(sp, rPx, fillCol)
-	rl.DrawRing(sp, rPx-1.4, rPx+1.2, 0, 360, 28, ringCol)
-	// Turret barrel silhouette hint
-	rl.DrawLineEx(sp, rl.NewVector2(sp.X+rPx*1.35, sp.Y), 2.5, ringCol)
-
-	// Status pill above ghost
-	sz := ui.MeasureTextBold(msg, 13)
-	tw := int32(math.Ceil(float64(sz.X)))
-	bx := int32(sp.X) - tw/2 - 7
-	by := int32(sp.Y - rPx - 26)
-	rl.DrawRectangle(bx, by, tw+14, 20, rl.NewColor(12, 16, 22, 220))
-	rl.DrawRectangleLines(bx, by, tw+14, 20, ringCol)
-	ui.DrawTextBold(msg, float32(bx+7), float32(by+2), 13, rl.RayWhite)
-}
-
-// drawFlagCaptureOverlays2D draws crisp circular capture progress arcs and contested badges on
-// sector flags whenever a capture is in progress or contested.
-func drawFlagCaptureOverlays2D(view sim.View, ter *terrain.Terrain, cam *Camera) {
-	secs := view.SectorStates()
-	if len(secs) == 0 {
-		return
-	}
-	rlCam := cam.RaylibCamera()
-	screenH := float64(rl.GetScreenHeight())
-	if screenH <= 0 {
-		screenH = 720
-	}
-	pxPerWorld := screenH / math.Max(1.0, cam.OrthoHeight)
-
-	for _, s := range secs {
-		if !s.HasFlag || (s.CaptureProgress <= 0.001 && !s.Contested) {
-			continue
-		}
-		wy := math.Max(ter.HeightAt(s.FlagPos.X, s.FlagPos.Y), ter.WaterLevel) + 0.35
-		sp := rl.GetWorldToScreen(rl.NewVector3(float32(s.FlagPos.X), float32(wy), float32(s.FlagPos.Y)), rlCam)
-
-		// Circular progress arc matching the 4u capture ring
-		capR := view.GameData().Economy.FlagCaptureRadius
-		if capR <= 0 {
-			capR = 4.0
-		}
-		rPx := float32(math.Max(12.0, capR*pxPerWorld))
-		arcCol := ui.TeamAccent(s.CapturingTeam)
-		if s.Contested {
-			arcCol = rl.NewColor(250, 206, 74, 240)
-		}
-		if s.CaptureProgress > 0.001 {
-			endDeg := -90.0 + float32(vec.Clamp(s.CaptureProgress, 0, 1))*360.0
-			rl.DrawRing(sp, rPx-2.2, rPx+1.4, -90, endDeg, 28, arcCol)
-		}
-
-		// Compact progress bar / CONTESTED pill right above the sheared flag top
-		topPt := rl.GetWorldToScreen(rl.NewVector3(float32(s.FlagPos.X), float32(wy+11.4), float32(s.FlagPos.Y)), rlCam)
-		if s.Contested {
-			txt := "CONTESTED"
-			sz := ui.MeasureTextBold(txt, 12)
-			tw := int32(math.Ceil(float64(sz.X)))
-			bx := int32(topPt.X) - tw/2 - 6
-			by := int32(topPt.Y) - 20
-			rl.DrawRectangle(bx, by, tw+12, 18, rl.NewColor(18, 18, 22, 225))
-			rl.DrawRectangleLines(bx, by, tw+12, 18, arcCol)
-			ui.DrawTextBold(txt, float32(bx+6), float32(by+2), 12, arcCol)
-		} else {
-			bw := int32(38)
-			bh := int32(5)
-			bx := int32(topPt.X) - bw/2
-			by := int32(topPt.Y) - 10
-			rl.DrawRectangle(bx-1, by-1, bw+2, bh+2, rl.NewColor(10, 14, 18, 220))
-			rl.DrawRectangle(bx, by, int32(float64(bw)*vec.Clamp(s.CaptureProgress, 0, 1)), bh, arcCol)
-		}
-	}
 }
 
 func factoryPopupRowCount(numBuildable int) int {
@@ -732,6 +609,8 @@ func factoryPopupRowCount(numBuildable int) int {
 
 func shortUnitLabel(key, fallback string) string {
 	switch key {
+	case "engineer":
+		return "Engineer"
 	case "grunt_robot":
 		return "Grunt"
 	case "rocket_robot":
@@ -761,6 +640,8 @@ func shortUnitLabel(key, fallback string) string {
 
 func queueAbbrev(key string) string {
 	switch key {
+	case "engineer":
+		return "ENG"
 	case "grunt_robot":
 		return "GR"
 	case "rocket_robot":
@@ -828,17 +709,21 @@ func drawDominationBanner(ctx *ui.Context, view sim.View, topOffset float32, tim
 		uint8(185+pulse*70),
 	)
 
-	panel := ctx.DockRect(ui.AnchorTopCenter, ctx.S(336), ctx.S(42), 0, 8, topOffset)
-	rl.DrawRectangle(int32(panel.X), int32(panel.Y), int32(panel.W), int32(panel.H), rl.NewColor(10, 14, 20, 236))
-	rl.DrawRectangle(int32(panel.X), int32(panel.Y), 4, int32(panel.H), accent)
-	rl.DrawRectangle(int32(panel.X+panel.W-4), int32(panel.Y), 4, int32(panel.H), accent)
-	rl.DrawRectangleLinesEx(rl.NewRectangle(panel.X, panel.Y, panel.W, panel.H), float32(1.5+0.9*pulse), borderCol)
-
-	col := ctx.VBox(panel.InsetXY(ctx.S(12), ctx.S(4)), 3)
-	ctx.CenteredBoldLabel(col.CutTop(22), label, 16, rl.RayWhite)
-	barRect := col.CutTop(5)
-	ctx.ProgressBar(barRect, frac, accent)
-	rl.DrawRectangleLines(int32(barRect.X), int32(barRect.Y), int32(barRect.W), int32(barRect.H), rl.NewColor(54, 68, 86, 210))
+	ctx.Banner(ui.AnchorTopCenter, topOffset, ui.BannerSpec{
+		Width:        336,
+		Height:       42,
+		PadY:         8,
+		Text:         label,
+		TextSize:     16,
+		Bold:         true,
+		Centered:     true,
+		Accent:       accent,
+		AccentRails:  ui.AccentLeftRight,
+		BorderWidth:  float32(1.5 + 0.9*pulse),
+		BorderColor:  borderCol,
+		ShowProgress: true,
+		ProgressFrac: frac,
+	})
 }
 
 // drawMatchResultOverlay renders the Phase 1 Victory / Defeat / Draw screen when an HQ is destroyed,
@@ -859,7 +744,7 @@ func drawMatchResultOverlay(ctx *ui.Context, view sim.View, playerTeam int) bool
 	if winner == 2 {
 		title = "DRAW"
 		subtitle = "Both HQs destroyed simultaneously"
-		accent = rl.NewColor(238, 202, 78, 255)
+		accent = ctx.Style.Warning
 	} else if winner != playerTeam {
 		title = "DEFEAT"
 		if dominationWin {
@@ -870,17 +755,13 @@ func drawMatchResultOverlay(ctx *ui.Context, view sim.View, playerTeam int) bool
 		accent = ui.TeamAccent(1)
 	}
 
-	// Subtle translucent backdrop dim
-	rl.DrawRectangle(0, 0, int32(ctx.ScreenW), int32(ctx.ScreenH), rl.NewColor(8, 11, 16, 125))
+	ctx.Backdrop(125)
+	panel, inner := ctx.ModalPanel(360, 178, 16, 16)
+	ctx.AccentStrip(panel, ui.AccentTop, 4, accent)
 
-	pw := ctx.S(360)
-	ph := ctx.S(172)
-	panel := ui.R((ctx.ScreenW-pw)*0.5, (ctx.ScreenH-ph)*0.5, pw, ph)
-	ctx.Panel(panel)
-	rl.DrawRectangle(int32(panel.X), int32(panel.Y), int32(panel.W), 4, accent)
-
-	ctx.CenteredBoldLabel(ui.R(panel.X, panel.Y+ctx.S(16), panel.W, ctx.S(38)), title, 32, accent)
-	ctx.CenteredLabel(ui.R(panel.X, panel.Y+ctx.S(58), panel.W, ctx.S(22)), subtitle, 15, ctx.Style.TextPrimary)
+	col := ctx.VBox(inner, 6)
+	ctx.CenteredBoldLabel(col.CutTop(36), title, 32, accent)
+	ctx.CenteredLabel(col.CutTop(22), subtitle, 15, ctx.Style.TextPrimary)
 
 	tickRate := view.GameData().Physics.TickRate
 	if tickRate <= 0 {
@@ -889,11 +770,11 @@ func drawMatchResultOverlay(ctx *ui.Context, view sim.View, playerTeam int) bool
 	totalSec := int(view.Tick()) / tickRate
 	ec := view.PlayerEconomy(playerTeam)
 	stats := fmt.Sprintf("Time %02d:%02d   |   Sectors %d/%d", totalSec/60, totalSec%60, ec.SectorsOwned, ec.TotalSectors)
-	ctx.CenteredLabel(ui.R(panel.X, panel.Y+ctx.S(86), panel.W, ctx.S(20)), stats, 13, ctx.Style.TextMuted)
+	ctx.CenteredLabel(col.CutTop(20), stats, 13, ctx.Style.TextMuted)
 
+	btnRow := col.CutBottom(34)
 	btnW := ctx.S(176)
-	btnH := ctx.S(34)
-	btn := ui.R(panel.X+(panel.W-btnW)*0.5, panel.Y+panel.H-btnH-ctx.S(18), btnW, btnH)
+	btn := ui.R(btnRow.X+(btnRow.W-btnW)*0.5, btnRow.Y, btnW, btnRow.H)
 	clicked := ctx.Button(btn, "[R] Restart Match", false, accent)
 	return clicked || rl.IsKeyPressed(rl.KeyR)
 }
@@ -902,14 +783,16 @@ func drawMatchResultOverlay(ctx *ui.Context, view sim.View, playerTeam int) bool
 // starts paused so the player can orient, queue units, and issue opening orders before starting.
 // Returns true when the player clicks the Start button.
 func drawOpeningPauseBanner(ctx *ui.Context, topOffset float32, playerTeam int) bool {
-	panel := ctx.DockRect(ui.AnchorTopCenter, ctx.S(528), ctx.S(36), 0, 10, topOffset)
-	ctx.Panel(panel)
-	accent := ui.TeamAccent(playerTeam)
-	rl.DrawRectangle(int32(panel.X), int32(panel.Y), 4, int32(panel.H), accent)
-
-	hb := ctx.HBox(panel.InsetXY(ctx.S(12), ctx.S(5)), 10)
-	btnR := hb.CutRight(136)
-	lblR := hb.Remaining()
-	ctx.Label(lblR.X+ctx.S(2), lblR.Y+ctx.S(5), "Match paused — queue units & give opening orders", 13, ctx.Style.TextPrimary)
-	return ctx.Button(btnR, "[Space] Start Match", true, accent)
+	return ctx.Banner(ui.AnchorTopCenter, topOffset, ui.BannerSpec{
+		Width:         528,
+		Height:        36,
+		PadY:          10,
+		Text:          "Match paused — queue units & give opening orders",
+		TextSize:      13,
+		Accent:        ui.TeamAccent(playerTeam),
+		AccentRails:   ui.AccentLeft,
+		ActionLabel:   "[Space] Start Match",
+		ActionWidth:   136,
+		ActionPrimary: true,
+	})
 }

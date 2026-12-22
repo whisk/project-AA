@@ -247,15 +247,31 @@ func RenderPreview(pkg *mapfmt.MapPackage, issues []ValidationIssue, cfg RefineC
 			drawDisc(img, sec.FlagPos.X, sec.FlagPos.Y, 3.5, color.RGBA{255, 224, 64, 255})
 		}
 	}
-	for _, fac := range pkg.Meta.Factories {
-		drawRect(img, fac.Pos.X, fac.Pos.Y, 4.5, color.RGBA{235, 165, 48, 255})
+	// Draw multi-building sector facility complexes (Factories, Power Stations, Radars, Repair Facilities)
+	for _, fc := range pkg.Meta.ResolvedFacilities() {
+		for _, mod := range fc.Modules {
+			switch fc.Kind {
+			case mapfmt.FacilityPowerStation:
+				drawRect(img, mod.Pos.X, mod.Pos.Y, 5.2, color.RGBA{46, 38, 12, 255})
+				drawRect(img, mod.Pos.X, mod.Pos.Y, 4.0, color.RGBA{252, 212, 54, 255})
+			case mapfmt.FacilityRadar:
+				drawDisc(img, mod.Pos.X, mod.Pos.Y, 4.6, color.RGBA{18, 46, 58, 255})
+				drawDisc(img, mod.Pos.X, mod.Pos.Y, 3.4, color.RGBA{72, 224, 252, 255})
+			case mapfmt.FacilityRepair:
+				drawRect(img, mod.Pos.X, mod.Pos.Y, 5.0, color.RGBA{18, 48, 28, 255})
+				drawRect(img, mod.Pos.X, mod.Pos.Y, 3.8, color.RGBA{72, 224, 118, 255})
+			default: // Vehicle / Robot Factory halls
+				drawRect(img, mod.Pos.X, mod.Pos.Y, 5.2, color.RGBA{56, 34, 14, 255})
+				drawRect(img, mod.Pos.X, mod.Pos.Y, 4.2, color.RGBA{235, 165, 48, 255})
+			}
+		}
 	}
 	for _, hq := range pkg.Meta.HQs {
 		col := color.RGBA{64, 155, 255, 255}
 		if hq.Player == 1 {
 			col = color.RGBA{245, 76, 76, 255}
 		}
-		drawRect(img, hq.Pos.X, hq.Pos.Y, 6.0, col)
+		drawRect(img, hq.Pos.X, hq.Pos.Y, 6.5, col)
 	}
 
 	// Draw validation errors in bright red X

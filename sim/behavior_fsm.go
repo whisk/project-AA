@@ -20,16 +20,23 @@ func (w *World) stepUnitBehavior(u *Unit) {
 	case OrderNone:
 		w.stepIdleBehavior(u, traits, sa, idleLeash)
 
+	case OrderRepair:
+		w.stepEngineerRepairOrder(u)
+
 	case OrderAttackUnit:
+		u.repairTargetID = 0
 		w.stepAttackUnitBehavior(u, traits, sa)
 
 	case OrderAttackGround:
+		u.repairTargetID = 0
 		w.stepAttackGroundBehavior(u, traits)
 
 	case OrderMove:
+		u.repairTargetID = 0
 		w.stepMoveBehavior(u, sa, moveLeash)
 
 	case OrderAttackMove, OrderPatrol:
+		u.repairTargetID = 0
 		w.stepAttackMoveOrPatrolBehavior(u, traits, sa, idleLeash)
 	}
 }
@@ -514,6 +521,27 @@ func (w *World) stepIdleBehavior(u *Unit, traits TacticalTraits, sa SituationAwa
 				}
 			}
 		}
+	}
+
+	// 6d. Idle Engineer auto-repair: repair/rebuild damaged or collapsed friendly facilities & units inside Idle Leash!
+	if w.gd.Units.Units[u.TypeKey].IsEngineer && idleLeash > 0 && !sa.UnderAttack {
+		if tgt := w.findIdleEngineerRepairTarget(u, anchor, idleLeash); tgt != nil {
+			reach := engineerRepairRange(u, tgt)
+			u.excursionActive = true
+			u.idleDriveActive = true
+			if u.Pos.Dist(tgt.Pos) <= reach {
+				w.phys.ClearDrive(u.BodyID)
+				u.waypoints = u.waypoints[:0]
+				u.behavior = BehaviorRepairing
+				u.repairTargetID = tgt.ID
+			} else {
+				u.repairTargetID = 0
+				u.behavior = BehaviorTransit
+				w.driveToGoal(u, tgt.Pos, driveOptions{allowDirectShort: true, stopRadius: reach * 0.82})
+			}
+			return
+		}
+		u.repairTargetID = 0
 	}
 
 	// 7. Close unowned flag inside Idle Leash -> capture it, then return to guardPos!

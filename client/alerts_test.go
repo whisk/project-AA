@@ -58,3 +58,12 @@ func TestAlertManagerFilterAndTabJump(t *testing.T) {
 		t.Fatalf("expected history retained for Tab jump, got %d", len(am.history))
 	}
 }
+
+func TestAlertManagerFacilityAndRadarEvents(t *testing.T) {
+	filter := AlertSettings{UnderAttack: true, Structures: true}
+	for _, kind := range []string{"radar_contact", "facility_module_collapsed", "facility_module_rebuilt"} {
+		if !alertAllowedByFilter(kind, filter) {
+			t.Errorf("expected alert kind %q to be allowed by filter", kind)
+		}
+	}
+}

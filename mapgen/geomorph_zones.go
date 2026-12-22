@@ -8,6 +8,16 @@ import (
 	"github.com/whisk/project-aa/vec"
 )
 
+// gmSectorFacilityPlan describes one planned facility inside a sector.
+// Factories, Radars, Repair Facilities, and local Power Supplies are 1 building;
+// Standalone Power Plants have 2-3 buildings and a higher explicit map-defined PowerOutput.
+type gmSectorFacilityPlan struct {
+	Kind        string  // mapfmt.FacilityVehicleFactory, FacilityRobotFactory, FacilityPowerStation, FacilityRadar, FacilityRepair
+	Standalone  bool    // true for dedicated standalone Power Plants or standalone open-terrain Radar Stations
+	PowerOutput float64 // explicit map-defined energy/s written directly into map.json
+	Modules     int     // 1 for single-building facilities; 2-3 for Standalone Power Plants
+}
+
 // gmZone describes one geography-first territory sector in the standalone "geomorph" generator.
 type gmZone struct {
 	ID               int
@@ -17,7 +27,8 @@ type gmZone struct {
 	HubPos           vec.Vec2 // naturally flat dry terrace hub (clear of rivers, lakes & brooks)
 	HomePlayer       int      // -1 neutral, 0 Blue HQ, 1 Red HQ
 	HasFactory       bool
-	FactoryKind      string  // "vehicle" | "robot"
+	FactoryKind      string                 // "vehicle" | "robot"
+	Facilities       []gmSectorFacilityPlan // 0..3 distinct facilities seated inside this sector
 	HasFlag          bool
 	IsIsland         bool
 	PlannedBuildings int     // continuous settlement size decided pre-roads (0=wilderness, 1-2=outpost, 3-5=mid town, 6-8=large town)
@@ -26,10 +37,10 @@ type gmZone struct {
 
 // gmRoadEdge connects two neighboring zones in the strategic road graph.
 type gmRoadEdge struct {
-	A, B    int
-	Tier    int // 1 = arterial asphalt highway, 2 = gravel_road country track
-	Cost    float64
-	InMST   bool
+	A, B  int
+	Tier  int // 1 = arterial asphalt highway, 2 = gravel_road country track
+	Cost  float64
+	InMST bool
 }
 
 // gmZoneLayout holds the Geography-First sector partition, paired HQ/factory assignments, and road graph.
@@ -1303,13 +1314,17 @@ func assignGeomorphZoneDemands(zones []gmZone, p GenerateParams, rng *splitMixRN
 	for i := range zones {
 		z := &zones[i]
 		if z.HomePlayer >= 0 {
-			z.PlannedBuildings = int(math.Round(vec.Lerp(0.0, 3.5, p.CityAmount)))
+			z.PlannedBuildings = int(math.Round(vec.Lerp(0.0, 4.0, p.CityAmount)))
 			z.Demand = 1.20
 			continue
 		}
 		if z.HasFactory {
-			z.PlannedBuildings = clampInt(int(math.Round(vec.Lerp(1.0, 5.5, p.CityAmount))), 1, 6)
-			z.Demand = 0.92 + 0.03*float64(z.PlannedBuildings)
+			if p.CityAmount <= 0.04 {
+				z.PlannedBuildings = 1
+			} else {
+				z.PlannedBuildings = clampInt(int(math.Round(vec.Lerp(2.0, 6.5, p.CityAmount))), 2, 7)
+			}
+			z.Demand = 0.92 + 0.025*float64(minInt(z.PlannedBuildings, 6))
 			continue
 		}
 		if p.CityAmount <= 0.04 {
@@ -1329,11 +1344,12 @@ func assignGeomorphZoneDemands(zones []gmZone, p GenerateParams, rng *splitMixRN
 			z.PlannedBuildings = 1 + rng.Intn(2)
 			z.Demand = 0.24 + 0.09*float64(z.PlannedBuildings) + rng.Range(-0.04, 0.06)
 		} else {
-			// Mid-to-large commercial/industrial town (3-8 buildings): continuous demand scaling
-			maxB := clampInt(int(math.Round(vec.Lerp(2.0, 8.0, p.CityAmount))), 2, 8)
-			minB := minInt(3, maxB)
+			// Mid-to-large commercial/industrial town (3-10 buildings): continuous demand scaling
+			// decoupled from RoadAmount so high CityAmount never inflates low-RoadAmount highways!
+			maxB := clampInt(int(math.Round(vec.Lerp(3.0, 10.0, p.CityAmount))), 3, 10)
+			minB := minInt(4, maxB)
 			z.PlannedBuildings = minB + rng.Intn(maxB-minB+1)
-			z.Demand = 0.44 + 0.07*float64(z.PlannedBuildings) + rng.Range(-0.05, 0.07)
+			z.Demand = 0.44 + 0.052*float64(minInt(z.PlannedBuildings, 8)) + rng.Range(-0.05, 0.06)
 		}
 	}
 }

@@ -77,7 +77,7 @@ func (st *settingsScreenState) draw(ctx *ui.Context, s *Settings, km *Keymap, dt
 	ctx.Backdrop(180)
 	panel, inner := ctx.ModalPanel(680, 540, 16, 16)
 	accent := rl.NewColor(84, 178, 246, 255)
-	rl.DrawRectangle(int32(panel.X), int32(panel.Y), int32(panel.W), 3, accent)
+	ctx.AccentStrip(panel, ui.AccentTop, 3, accent)
 
 	root := ctx.VBox(inner, 10)
 
@@ -115,9 +115,7 @@ func (st *settingsScreenState) draw(ctx *ui.Context, s *Settings, km *Keymap, dt
 	}
 
 	// Opaque footer strip & divider
-	divY := footerR.Y - ctx.S(6)
-	rl.DrawRectangle(int32(panel.X+1), int32(divY), int32(panel.W-2), int32(panel.Y+panel.H-divY-1), rl.NewColor(14, 18, 25, 250))
-	rl.DrawLine(int32(inner.X), int32(divY), int32(inner.X+inner.W), int32(divY), rl.NewColor(54, 68, 86, 185))
+	ctx.FooterBar(panel, inner, footerR, 6)
 
 	fhb := ctx.HBox(ui.R(footerR.X, footerR.Y+ctx.S(4), footerR.W, ctx.S(30)), 10)
 	if ctx.Button(fhb.CutLeft(136), "Reset Defaults", false, rl.NewColor(232, 168, 72, 255)) {
@@ -276,8 +274,7 @@ func (st *settingsScreenState) drawKeybindingsTab(ctx *ui.Context, r ui.Rect, s 
 	// Conflict resolution banner pinned cleanly above the scroll list
 	if st.hasConflict {
 		banR := tabBox.CutTop(64)
-		rl.DrawRectangle(int32(banR.X), int32(banR.Y), int32(banR.W), int32(banR.H), rl.NewColor(54, 30, 18, 240))
-		rl.DrawRectangleLines(int32(banR.X), int32(banR.Y), int32(banR.W), int32(banR.H), ctx.Style.Warning)
+		ctx.Box(banR, ctx.Style.ConflictBg, ctx.Style.Warning)
 		bv := ctx.VBox(banR.InsetXY(ctx.S(10), ctx.S(6)), 6)
 		msg := fmt.Sprintf("[%s] is already bound to %q — choose how to resolve:", KeyCodeLabel(st.conflictKey), ActionLabel(st.conflictOther))
 		mr := bv.CutTop(16)
@@ -322,8 +319,7 @@ func (st *settingsScreenState) drawKeybindingsTab(ctx *ui.Context, r ui.Rect, s 
 			if !ctx.RectVisible(rowR) {
 				continue
 			}
-			rl.DrawRectangle(int32(rowR.X), int32(rowR.Y), int32(rowR.W), int32(rowR.H), ctx.Style.CardBg)
-			rl.DrawRectangleLines(int32(rowR.X), int32(rowR.Y), int32(rowR.W), int32(rowR.H), rl.NewColor(44, 56, 72, 180))
+			ctx.Box(rowR, ctx.Style.CardBg, ctx.Style.SubtleBorder)
 
 			rhb := ctx.HBox(rowR.InsetXY(ctx.S(6), ctx.S(3)), 8)
 			btnR := rhb.CutRight(126)

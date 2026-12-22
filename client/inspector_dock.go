@@ -76,10 +76,18 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 		info.ShowHP = true
 		info.HPFrac = float32(vec.Clamp(u.HP/u.MaxHP, 0, 1))
 		hpTxt := fmt.Sprintf("HP %.0f / %.0f", math.Ceil(u.HP), math.Round(u.MaxHP))
-		if u.UnderConstruction {
+		if u.Collapsed {
+			if u.HP > 0.5 {
+				info.Line1 = fmt.Sprintf("Rebuilding %d%% (offline until 100%%)  •  %s", int(math.Round(vec.Clamp(u.HP/u.MaxHP, 0, 1)*100)), hpTxt)
+			} else {
+				info.Line1 = "COLLAPSED SHELL (offline)  •  Send Engineer to rebuild"
+			}
+		} else if u.UnderConstruction {
 			info.Line1 = fmt.Sprintf("Constructing %d%%  •  %s", int(math.Round(vec.Clamp(u.BuildProgress, 0, 1)*100)), hpTxt)
 		} else if u.IsFactory {
-			if len(u.BuildQueue) > 0 && u.BuildTimeLeftSec > 0 {
+			if u.FacilityTotal > 1 && u.FacilityAlive == 0 {
+				info.Line1 = fmt.Sprintf("%s  •  Complex OFFLINE (0/%d)", hpTxt, u.FacilityTotal)
+			} else if len(u.BuildQueue) > 0 && u.BuildTimeLeftSec > 0 {
 				if playerTeam < 0 || u.Team == playerTeam {
 					itemName := u.BuildQueue[0]
 					if idDef, ok := gd.Units.Units[itemName]; ok && idDef.Name != "" {
@@ -89,9 +97,13 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 				} else {
 					info.Line1 = fmt.Sprintf("%s  •  Producing (%s)", hpTxt, formatBuildCountdown(u.BuildTimeLeftSec))
 				}
+			} else if u.FacilityTotal > 1 {
+				info.Line1 = fmt.Sprintf("%s  •  Complex %d/%d (%d%% speed)", hpTxt, u.FacilityAlive, u.FacilityTotal, int(math.Round(u.FacilityEfficiency*100)))
 			} else {
 				info.Line1 = hpTxt + "  •  Idle"
 			}
+		} else if u.FacilityTotal > 1 {
+			info.Line1 = fmt.Sprintf("%s  •  Complex %d/%d online (%d%%)", hpTxt, u.FacilityAlive, u.FacilityTotal, int(math.Round(u.FacilityEfficiency*100)))
 		} else if !uDef.Static && uDef.Speed > 0 {
 			info.Line1 = fmt.Sprintf("%s  •  Speed %.1f", hpTxt, uDef.Speed)
 			if uDef.Robot {
@@ -154,13 +166,67 @@ func buildUnitTooltipInfo(u *sim.UnitSnapshot, gd *data.GameData, playerTeam int
 			info.Line2 = strings.Join(parts, "  •  ")
 		}
 	} else if u.IsHQ {
-		info.Line2 = "Command HQ  •  Grunt, Buggy, Light tank"
+		info.Line2 = "Command HQ  •  Baseline energy + Engineer, Grunt, Buggy, Light tank"
+	} else if hasDef && uDef.IsEngineer {
+		info.Line2 = "Engineer  •  Right-click damaged units or collapsed facility shells to repair"
+	} else if hasDef && uDef.PowerOutput > 0 {
+		if u.FacilityTotal > 1 {
+			info.Line2 = fmt.Sprintf("Power Plant Module (%d/%d online)  •  Supplies energy when intact", u.FacilityAlive, u.FacilityTotal)
+		} else {
+			info.Line2 = fmt.Sprintf("Power Supply  •  +%.1f energy/s when intact", uDef.PowerOutput)
+		}
+	} else if hasDef && uDef.RadarRadius > 0 {
+		info.Line2 = fmt.Sprintf("Radar Station  •  %.0fu sensor sweep (penetrates terrain & forests)", uDef.RadarRadius)
+	} else if hasDef && uDef.RepairBayRate > 0 {
+		slots := uDef.RepairBaySlots
+		if slots < 1 {
+			slots = 1
+		}
+		info.Line2 = fmt.Sprintf("Repair Facility  •  %d free bays (%.0f HP/s each within %.0fu)", slots, uDef.RepairBayRate, uDef.RepairBayRadius)
 	} else if u.IsFactory {
 		if u.TypeKey == "robot_factory" {
 			info.Line2 = "Robot Factory  •  Produces bipedal robots"
 		} else {
-			info.Line2 = "Vehicle Factory  •  Produces vehicles"
+			info.Line2 = "Vehicle Factory  •  Produces vehicles & Engineers"
 		}
+	}
+	return info
+}
+
+// enrichFacilityUnitTooltip enriches a single-module unit tooltip with live map-defined FacilitySnapshot
+// values (such as explicit map-defined PowerOutput or active Repair Bay slot count).
+func enrichFacilityUnitTooltip(info unitTooltipInfo, u *sim.UnitSnapshot, view sim.View) unitTooltipInfo {
+	if u == nil || view == nil || u.FacilityID <= 0 {
+		return info
+	}
+	for _, f := range view.Facilities() {
+		if f.ID != u.FacilityID {
+			continue
+		}
+		if f.TotalModules == 1 && f.Name != "" {
+			info.Title = f.Name
+		}
+		switch f.Kind {
+		case "power_station":
+			if f.TotalModules == 1 {
+				if u.Collapsed {
+					info.Line2 = fmt.Sprintf("%s  •  +%.1f energy/s once rebuilt to 100%%", f.Name, f.MaxPowerOutput)
+				} else {
+					info.Line2 = fmt.Sprintf("%s  •  +%.1f energy/s (map-defined output)", f.Name, f.PowerOutput)
+				}
+			} else {
+				info.Line2 = fmt.Sprintf("Power Plant (%d/%d online)  •  +%.1f / %.1f energy/s total", f.AliveModules, f.TotalModules, f.PowerOutput, f.MaxPowerOutput)
+			}
+		case "radar":
+			if !u.Collapsed && f.RadarRadius > 0 {
+				info.Line2 = fmt.Sprintf("Radar Station  •  %.0fu sensor sweep (penetrates terrain & forests)", f.RadarRadius)
+			}
+		case "repair_facility":
+			if !u.Collapsed && f.ActiveRepairBays > 0 {
+				info.Line2 = fmt.Sprintf("Repair Facility  •  %d simultaneous free bays (135 HP/s each)", f.ActiveRepairBays)
+			}
+		}
+		break
 	}
 	return info
 }
@@ -180,28 +246,36 @@ func buildSelectionSummaryLines(selected []*sim.UnitSnapshot, gd *data.GameData)
 	}
 	orderRank := func(k string) int {
 		switch k {
-		case "scout_buggy":
+		case "engineer":
 			return 0
-		case "light_tank":
+		case "grunt_robot":
 			return 1
-		case "medium_tank":
+		case "rocket_robot":
 			return 2
-		case "heavy_tank":
+		case "sniper_robot":
 			return 3
-		case "artillery":
+		case "scout_buggy":
 			return 4
-		case "long_range_artillery":
+		case "light_tank":
 			return 5
-		case "missile_launcher":
+		case "medium_tank":
 			return 6
-		case "gun_turret":
+		case "heavy_tank":
 			return 7
-		case "howitzer_turret":
+		case "artillery":
 			return 8
-		case "hq":
+		case "long_range_artillery":
 			return 9
-		case "factory":
+		case "missile_launcher":
 			return 10
+		case "gun_turret":
+			return 11
+		case "howitzer_turret":
+			return 12
+		case "hq":
+			return 13
+		case "factory", "robot_factory":
+			return 14
 		default:
 			return 99
 		}
@@ -378,89 +452,40 @@ func enqueueCycleFireStance(world *sim.World, playerTeam int, stances selectionS
 	return true
 }
 
-func stancePillMetrics(ctx *ui.Context, stances selectionStanceSummary) (moveLbl string, moveCol rl.Color, moveW float32, fireLbl string, fireCol rl.Color, fireW float32, rowW float32) {
-	moveLbl, moveCol = moveStancePill(stances.moveStance, stances.moveMixed)
-	fireLbl, fireCol = fireStancePill(stances.fireStance, stances.fireMixed)
-	fs := ctx.FontSize(11)
-	mSz := ui.MeasureTextBold(moveLbl, fs)
-	fSz := ui.MeasureTextBold(fireLbl, fs)
-	moveW = mSz.X + ctx.S(16)
-	fireW = fSz.X + ctx.S(16)
-	rowW = moveW + ctx.S(6) + fireW
-	return
-}
-
-func drawStancePill(ctx *ui.Context, r ui.Rect, label string, accent rl.Color) bool {
-	hover := r.Contains(ctx.MouseX, ctx.MouseY)
-	if hover {
-		ctx.ConsumedMouse = true
-	}
-	bg := rl.NewColor(
-		uint8(14+int(accent.R)/7),
-		uint8(18+int(accent.G)/7),
-		uint8(24+int(accent.B)/7),
-		236,
-	)
-	border := rl.NewColor(accent.R, accent.G, accent.B, 210)
-	fg := accent
-	if hover {
-		bg = rl.NewColor(
-			uint8(24+int(accent.R)/4),
-			uint8(30+int(accent.G)/4),
-			uint8(38+int(accent.B)/4),
-			248,
-		)
-		border = accent
-		fg = rl.RayWhite
-	}
-	rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), bg)
-	rl.DrawRectangle(int32(r.X), int32(r.Y), 2, int32(r.H), accent)
-	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), border)
-	ctx.CenteredBoldLabel(r, label, 11, fg)
-	return hover && ctx.MousePressed
-}
-
-func drawStancePillRow(ctx *ui.Context, r ui.Rect, world *sim.World, playerTeam int, stances selectionStanceSummary) {
+func buildStanceFooterPills(world *sim.World, playerTeam int, stances selectionStanceSummary) []ui.FooterPillSpec {
 	if world == nil || len(stances.vehicleIDs) == 0 {
-		return
+		return nil
 	}
-	if r.Contains(ctx.MouseX, ctx.MouseY) {
-		ctx.ConsumedMouse = true
-	}
-	pad := ctx.S(10)
-	pillH := ctx.S(20)
-	pillGap := ctx.S(6)
-	pillY := r.Y + r.H - pillH - ctx.S(7)
-
-	divY := int32(pillY - ctx.S(5))
-	rl.DrawLine(int32(r.X+pad), divY, int32(r.X+r.W-pad), divY, rl.NewColor(44, 58, 76, 195))
-
-	moveLbl, moveCol, moveW, fireLbl, fireCol, fireW, _ := stancePillMetrics(ctx, stances)
-	moveRect := ui.R(r.X+pad, pillY, moveW, pillH)
-	fireRect := ui.R(moveRect.X+moveRect.W+pillGap, pillY, fireW, pillH)
-
-	if drawStancePill(ctx, moveRect, moveLbl, moveCol) {
-		enqueueCycleMoveStance(world, playerTeam, stances)
-	}
-	if drawStancePill(ctx, fireRect, fireLbl, fireCol) {
-		enqueueCycleFireStance(world, playerTeam, stances)
+	moveLbl, moveCol := moveStancePill(stances.moveStance, stances.moveMixed)
+	fireLbl, fireCol := fireStancePill(stances.fireStance, stances.fireMixed)
+	return []ui.FooterPillSpec{
+		{
+			Label:  moveLbl,
+			Accent: moveCol,
+			OnClick: func() {
+				enqueueCycleMoveStance(world, playerTeam, stances)
+			},
+		},
+		{
+			Label:  fireLbl,
+			Accent: fireCol,
+			OnClick: func() {
+				enqueueCycleFireStance(world, playerTeam, stances)
+			},
+		},
 	}
 }
 
-func unitAutoCardSpec(ctx *ui.Context, info unitTooltipInfo, minCardW, extraBottom float32) ui.AutoCardSpec {
+func unitAutoCardSpec(ctx *ui.Context, info unitTooltipInfo, footerPills []ui.FooterPillSpec) ui.AutoCardSpec {
 	accent := ui.TeamAccent(info.Team)
 	barCol := ui.HealthColor(info.HPFrac, ctx.Style)
-	minWLogical := float32(190)
-	if ctx != nil && ctx.Scale > 0 && minCardW/ctx.Scale > minWLogical {
-		minWLogical = minCardW / ctx.Scale
-	}
 	return ui.AutoCardSpec{
 		Title:       info.Title,
 		Badge:       info.Badge,
 		BadgeColor:  accent,
 		IconTypeKey: info.TypeKey,
 		Accent:      accent,
-		BgColor:     rl.NewColor(12, 17, 24, 236),
+		BgColor:     ctx.Style.DockBg,
 		ShowBar:     info.ShowHP,
 		BarFrac:     info.HPFrac,
 		BarColor:    barCol,
@@ -468,28 +493,202 @@ func unitAutoCardSpec(ctx *ui.Context, info unitTooltipInfo, minCardW, extraBott
 			{Text: info.Line1, Size: 12, Color: ctx.Style.TextPrimary},
 			{Text: info.Line2, Size: 11, Color: ctx.Style.TextMuted},
 		},
-		MinW:        minWLogical,
+		FooterPills: footerPills,
+		MinW:        190,
 		MaxWFrac:    0.46,
-		ExtraBottom: extraBottom,
 	}
 }
 
-func multiAutoCardSpec(ctx *ui.Context, title, summary string, team int, minCardW, extraBottom float32) ui.AutoCardSpec {
-	accent := ui.TeamAccent(team)
-	minWLogical := float32(180)
-	if ctx != nil && ctx.Scale > 0 && minCardW/ctx.Scale > minWLogical {
-		minWLogical = minCardW / ctx.Scale
+// facilityComplexTooltipInfo builds a unified inspector readout when every selected unit
+// belongs to the same multi-building FacilityComplex (Power Station, Radar, Repair Facility,
+// Vehicle Factory, or Robot Factory). Returns (info, true) if selected is a single complex.
+func buildFacilityComplexTooltipInfo(
+	selected []*sim.UnitSnapshot,
+	view sim.View,
+	gd *data.GameData,
+	playerTeam int,
+) (unitTooltipInfo, bool) {
+	if len(selected) < 2 || gd == nil {
+		return unitTooltipInfo{}, false
 	}
+	facID := selected[0].FacilityID
+	if facID <= 0 {
+		return unitTooltipInfo{}, false
+	}
+	for _, u := range selected[1:] {
+		if u.FacilityID != facID {
+			return unitTooltipInfo{}, false
+		}
+	}
+
+	var facSnap *sim.FacilitySnapshot
+	if view != nil {
+		for _, f := range view.Facilities() {
+			if f.ID == facID {
+				cp := f
+				facSnap = &cp
+				break
+			}
+		}
+	}
+
+	primary := selected[0]
+	for _, u := range selected {
+		if !u.Collapsed && u.HP > 0 {
+			primary = u
+			break
+		}
+	}
+
+	badge := "NEUTRAL"
+	if primary.Team == 0 {
+		badge = "BLUE"
+	} else if primary.Team == 1 {
+		badge = "RED"
+	}
+
+	title := "FACILITY COMPLEX"
+	if facSnap != nil && facSnap.Name != "" {
+		title = strings.ToUpper(facSnap.Name)
+	} else if uDef, ok := gd.Units.Units[primary.TypeKey]; ok && uDef.Name != "" {
+		title = strings.ToUpper(uDef.Name)
+	}
+
+	var sumHP, sumMaxHP float64
+	aliveCnt := 0
+	collapsedCnt := 0
+	rebuildingCnt := 0
+	modParts := make([]string, 0, len(selected))
+	for _, u := range selected {
+		sumMaxHP += u.MaxHP
+		if !u.Collapsed {
+			sumHP += u.HP
+			if u.HP > 0 {
+				aliveCnt++
+			}
+		} else {
+			collapsedCnt++
+			if u.HP > 0.5 {
+				rebuildingCnt++
+			}
+		}
+		shortName := u.TypeKey
+		switch u.TypeKey {
+		case "power_generator":
+			shortName = "Turbine"
+		case "power_cooling_tower":
+			shortName = "Cooling"
+		case "radar_array":
+			shortName = "Dish"
+		case "radar_control":
+			shortName = "Bunker"
+		case "repair_bay":
+			shortName = "Bay"
+		case "factory":
+			shortName = "Hall"
+		case "robot_factory":
+			shortName = "Robo-Hall"
+		}
+		if u.Collapsed {
+			if u.HP > 0.5 && u.MaxHP > 0 {
+				modParts = append(modParts, fmt.Sprintf("%s REBUILD %d%%", shortName, int(math.Round(vec.Clamp(u.HP/u.MaxHP, 0, 1)*100))))
+			} else {
+				modParts = append(modParts, fmt.Sprintf("%s OFFLINE", shortName))
+			}
+		} else if u.MaxHP > 0 {
+			modParts = append(modParts, fmt.Sprintf("%s %d%%", shortName, int(math.Round(vec.Clamp(u.HP/u.MaxHP, 0, 1)*100))))
+		}
+	}
+
+	totalCnt := len(selected)
+	if facSnap != nil && facSnap.TotalModules > 0 {
+		totalCnt = facSnap.TotalModules
+		aliveCnt = facSnap.AliveModules
+	} else if primary.FacilityTotal > 0 {
+		totalCnt = primary.FacilityTotal
+		aliveCnt = primary.FacilityAlive
+	}
+	eff := primary.FacilityEfficiency
+	if facSnap != nil {
+		eff = facSnap.Efficiency
+	}
+	pct := int(math.Round(vec.Clamp(eff, 0, 1) * 100))
+
+	var line1 string
+	if aliveCnt == 0 {
+		if rebuildingCnt > 0 {
+			line1 = fmt.Sprintf("OFFLINE (0/%d)  •  Rebuilding (stays offline until 100%%)", totalCnt)
+		} else {
+			line1 = fmt.Sprintf("OFFLINE (0/%d)  •  Send Engineer to rebuild shells", totalCnt)
+		}
+	} else if facSnap != nil {
+		switch facSnap.Kind {
+		case "power_station":
+			line1 = fmt.Sprintf("%d/%d online  •  +%.1f / %.1f energy/s", aliveCnt, totalCnt, facSnap.PowerOutput, facSnap.MaxPowerOutput)
+		case "radar":
+			line1 = fmt.Sprintf("%d/%d online  •  %.0fu sensor sweep (sees through forests)", aliveCnt, totalCnt, facSnap.RadarRadius)
+		case "repair_facility":
+			bayRate := 135.0
+			bayRad := 15.0
+			if uDef, ok := gd.Units.Units[primary.TypeKey]; ok && uDef.RepairBayRate > 0 {
+				bayRate = uDef.RepairBayRate
+				if uDef.RepairBayRadius > 0 {
+					bayRad = uDef.RepairBayRadius
+				}
+			}
+			line1 = fmt.Sprintf("%d/%d bays online  •  Free %.0f HP/s/bay (%.0fu range)", aliveCnt, totalCnt, bayRate, bayRad)
+		default:
+			if len(primary.BuildQueue) > 0 && primary.BuildTimeLeftSec > 0 {
+				if playerTeam < 0 || primary.Team == playerTeam {
+					itemName := primary.BuildQueue[0]
+					if idDef, ok := gd.Units.Units[itemName]; ok && idDef.Name != "" {
+						itemName = idDef.Name
+					}
+					line1 = fmt.Sprintf("%d/%d halls (%d%% spd)  •  Building %s (%s)", aliveCnt, totalCnt, pct, itemName, formatBuildCountdown(primary.BuildTimeLeftSec))
+				} else {
+					line1 = fmt.Sprintf("%d/%d halls (%d%% spd)  •  Producing (%s)", aliveCnt, totalCnt, pct, formatBuildCountdown(primary.BuildTimeLeftSec))
+				}
+			} else {
+				line1 = fmt.Sprintf("%d/%d halls online (%d%% build speed)  •  Idle", aliveCnt, totalCnt, pct)
+			}
+		}
+	} else {
+		line1 = fmt.Sprintf("%d/%d modules online (%d%% output)", aliveCnt, totalCnt, pct)
+	}
+
+	line2 := "Modules: " + strings.Join(modParts, "  ·  ")
+	if collapsedCnt > 0 && aliveCnt > 0 {
+		line2 += "  •  Engineer rebuilds collapsed shells"
+	}
+
+	hpFrac := float32(0)
+	if sumMaxHP > 0 {
+		hpFrac = float32(vec.Clamp(sumHP/sumMaxHP, 0, 1))
+	}
+	return unitTooltipInfo{
+		Title:   title,
+		Badge:   badge,
+		Line1:   line1,
+		Line2:   line2,
+		TypeKey: primary.TypeKey,
+		Team:    primary.Team,
+		ShowHP:  sumMaxHP > 0,
+		HPFrac:  hpFrac,
+	}, true
+}
+
+func multiAutoCardSpec(ctx *ui.Context, title, summary string, team int, footerPills []ui.FooterPillSpec) ui.AutoCardSpec {
+	accent := ui.TeamAccent(team)
 	return ui.AutoCardSpec{
 		Title:   title,
 		Accent:  accent,
-		BgColor: rl.NewColor(12, 17, 24, 232),
+		BgColor: ctx.Style.DockBg,
 		Lines: []ui.AutoCardLine{
 			{Text: summary, Size: 12, Color: ctx.Style.TextPrimary},
 		},
-		MinW:        minWLogical,
+		FooterPills: footerPills,
+		MinW:        180,
 		MaxWFrac:    0.46,
-		ExtraBottom: extraBottom,
 	}
 }
 
@@ -524,26 +723,25 @@ func drawUnitHoverAndSelectionTooltip(
 		}
 	}
 	stances := summarizeSelectionStances(selected, playerTeam)
-	showStances := world != nil && len(stances.vehicleIDs) > 0
-
-	var stanceMinW, stanceExtraLogical float32
-	if showStances {
-		_, _, _, _, _, _, rowW := stancePillMetrics(ctx, stances)
-		stanceMinW = ctx.S(10)*2 + rowW
-		stanceExtraLogical = 28
-	}
+	footerPills := buildStanceFooterPills(world, playerTeam, stances)
+	showStances := len(footerPills) > 0
 
 	var activeSpec ui.AutoCardSpec
 	var activeDockRect ui.Rect
 	hasSelectionDock := false
 	if len(selected) == 1 {
-		activeSpec = unitAutoCardSpec(ctx, buildUnitTooltipInfo(selected[0], gd, playerTeam), stanceMinW, stanceExtraLogical)
+		uInfo := enrichFacilityUnitTooltip(buildUnitTooltipInfo(selected[0], gd, playerTeam), selected[0], view)
+		activeSpec = unitAutoCardSpec(ctx, uInfo, footerPills)
 		w, h := ctx.MeasureAutoCard(activeSpec)
 		activeDockRect = ctx.DockRect(ui.AnchorBottomLeft, w, h, 12, 12, topOffset)
 		hasSelectionDock = true
 	} else if len(selected) > 1 {
-		title, summary := buildSelectionSummaryLines(selected, gd)
-		activeSpec = multiAutoCardSpec(ctx, title, summary, selected[0].Team, stanceMinW, stanceExtraLogical)
+		if cInfo, ok := buildFacilityComplexTooltipInfo(selected, view, gd, playerTeam); ok {
+			activeSpec = unitAutoCardSpec(ctx, cInfo, footerPills)
+		} else {
+			title, summary := buildSelectionSummaryLines(selected, gd)
+			activeSpec = multiAutoCardSpec(ctx, title, summary, selected[0].Team, footerPills)
+		}
 		w, h := ctx.MeasureAutoCard(activeSpec)
 		activeDockRect = ctx.DockRect(ui.AnchorBottomLeft, w, h, 12, 12, topOffset)
 		hasSelectionDock = true
@@ -555,7 +753,8 @@ func drawUnitHoverAndSelectionTooltip(
 	if !ctx.ConsumedMouse && !pointerOnInteractiveDock && (sel == nil || !sel.boxDragging) && cam != nil {
 		rlCam := cam.RaylibCamera()
 		if hovered := pickUnitAt(snaps, alpha, hoverPos, hoverOK, rlCam, cam, ctx.MouseX, ctx.MouseY); hovered != nil {
-			spec := unitAutoCardSpec(ctx, buildUnitTooltipInfo(hovered, gd, playerTeam), 0, 0)
+			hInfo := enrichFacilityUnitTooltip(buildUnitTooltipInfo(hovered, gd, playerTeam), hovered, view)
+			spec := unitAutoCardSpec(ctx, hInfo, nil)
 			w, h := ctx.MeasureAutoCard(spec)
 			r := ctx.DockRect(ui.AnchorBottomLeft, w, h, 12, 12, topOffset)
 			ctx.DrawAutoCard(r, spec)
@@ -566,9 +765,6 @@ func drawUnitHoverAndSelectionTooltip(
 	// 2. Fallback: show active selection in the same bottom-left dock
 	if hasSelectionDock {
 		ctx.DrawAutoCard(activeDockRect, activeSpec)
-		if showStances {
-			drawStancePillRow(ctx, activeDockRect, world, playerTeam, stances)
-		}
 	}
 }
 
@@ -627,15 +823,58 @@ func drawCornerTerrainReadout(
 			if s.Income > 0 {
 				parts = append(parts, fmt.Sprintf("+%.1f/s", s.Income))
 			}
-			for _, fac := range ter.Meta.Factories {
-				if fac.SectorID == s.ID {
-					switch fac.Kind {
-					case "robot_factory":
-						parts = append(parts, "Robot Fac")
-					default:
-						parts = append(parts, "Factory")
+			foundLiveFac := false
+			for _, fac := range view.Facilities() {
+				if fac.SectorID != s.ID {
+					continue
+				}
+				foundLiveFac = true
+				switch fac.Kind {
+				case "power_station":
+					if fac.AliveModules == 0 {
+						parts = append(parts, "Power OFFLINE")
+					} else if fac.TotalModules > 1 {
+						parts = append(parts, fmt.Sprintf("Power Plant %d/%d (+%.1f/s)", fac.AliveModules, fac.TotalModules, fac.PowerOutput))
+					} else {
+						parts = append(parts, fmt.Sprintf("Power (+%.1f/s)", fac.PowerOutput))
 					}
-					break
+				case "radar":
+					if fac.AliveModules == 0 {
+						parts = append(parts, "Radar OFFLINE")
+					} else {
+						parts = append(parts, fmt.Sprintf("Radar (%.0fu)", fac.RadarRadius))
+					}
+				case "repair_facility":
+					if fac.AliveModules == 0 {
+						parts = append(parts, "Repair OFFLINE")
+					} else {
+						parts = append(parts, fmt.Sprintf("Repair (%d bays)", fac.ActiveRepairBays))
+					}
+				case "robot_factory":
+					if fac.AliveModules == 0 {
+						parts = append(parts, "Robot Fac OFFLINE")
+					} else {
+						parts = append(parts, "Robot Fac")
+					}
+				default:
+					if fac.AliveModules == 0 {
+						parts = append(parts, "Vehicle Fac OFFLINE")
+					} else {
+						parts = append(parts, "Vehicle Fac")
+					}
+				}
+			}
+			if !foundLiveFac {
+				for _, fac := range ter.Meta.Factories {
+					if fac.SectorID == s.ID {
+						switch fac.Kind {
+						case "robot_factory":
+							parts = append(parts, "Robot Fac")
+						default:
+							parts = append(parts, "Factory")
+						}
+						break
+					}
 				}
 			}
 			if s.Contested {

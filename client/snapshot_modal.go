@@ -275,11 +275,7 @@ func (m *snapshotModal) draw(ctx *ui.Context) snapshotModalAction {
 	ctx.Label(lay.counterRightX-cntW, lay.counterY, cntText, 11, rl.NewColor(122, 140, 160, 220))
 
 	// Subtle horizontal divider separating input/hint from action buttons
-	rl.DrawLine(
-		int32(panel.X+ctx.S(18)), int32(lay.dividerY),
-		int32(panel.X+panel.W-ctx.S(18)), int32(lay.dividerY),
-		rl.NewColor(54, 68, 86, 180),
-	)
+	ctx.DividerLine(panel.X+ctx.S(18), panel.X+panel.W-ctx.S(18), lay.dividerY, ctx.Style.Divider)
 
 	// Optional left-aligned editing tip clipped cleanly to stay well left of Cancel button
 	if lay.shortcutRect.W >= ctx.S(190) {

@@ -235,6 +235,29 @@
       "bumpHandling": 0.42,
       "suspension": { "stiffness": 0.95, "damping": 0.28, "travel": 1.05 }
     },
+    "engineer": {
+      "name": "Engineer",
+      "class": "S",
+      "movement": "ground",
+      "locomotion": "tracks",
+      "armor": "soft",
+      "cost": 200,
+      "buildSec": 22,
+      "hp": 180,
+      "mass": 20,
+      "radius": 1.5,
+      "speed": 9.8,
+      "accel": 10.5,
+      "brake": 16.0,
+      "turnRate": 3.6,
+      "sight": 80,
+      "unlockSec": 0,
+      "isEngineer": true,
+      "wadeDepth": 0.78,
+      "contactCoeff": 0.90,
+      "bumpHandling": 0.56,
+      "suspension": { "stiffness": 0.92, "damping": 0.28, "travel": 1.05 }
+    },
     "gun_turret": {
       "name": "Gun turret",
       "class": "M",
@@ -273,10 +296,10 @@
       "static": true,
       "isHQ": true,
       "isFactory": true,
-      "produces": ["grunt_robot", "scout_buggy", "light_tank"],
-      "hp": 3000,
-      "radius": 6.0,
-      "sight": 90
+      "produces": ["engineer", "grunt_robot", "scout_buggy", "light_tank"],
+      "hp": 4200,
+      "radius": 8.6,
+      "sight": 105
     },
     "factory": {
       "name": "Vehicle factory",
@@ -285,10 +308,12 @@
       "locomotion": "static",
       "static": true,
       "isFactory": true,
-      "produces": ["scout_buggy", "light_tank", "medium_tank", "artillery", "heavy_tank", "long_range_artillery", "missile_launcher"],
-      "hp": 2000,
-      "radius": 4.5,
-      "sight": 70
+      "isFacilityModule": true,
+      "facilityKind": "vehicle_factory",
+      "produces": ["engineer", "scout_buggy", "light_tank", "medium_tank", "artillery", "heavy_tank", "long_range_artillery", "missile_launcher"],
+      "hp": 2200,
+      "radius": 6.7,
+      "sight": 80
     },
     "robot_factory": {
       "name": "Robot factory",
@@ -297,10 +322,79 @@
       "locomotion": "static",
       "static": true,
       "isFactory": true,
+      "isFacilityModule": true,
+      "facilityKind": "robot_factory",
       "produces": ["grunt_robot", "rocket_robot", "sniper_robot"],
       "hp": 1800,
-      "radius": 3.8,
-      "sight": 70
+      "radius": 5.6,
+      "sight": 80
+    },
+    "power_generator": {
+      "name": "Power Turbine Hall",
+      "class": "XL",
+      "movement": "ground",
+      "locomotion": "static",
+      "static": true,
+      "isFacilityModule": true,
+      "facilityKind": "power_station",
+      "powerOutput": 6.0,
+      "hp": 1800,
+      "radius": 7.3,
+      "sight": 75
+    },
+    "power_cooling_tower": {
+      "name": "Power Cooling Tower",
+      "class": "XL",
+      "movement": "ground",
+      "locomotion": "static",
+      "static": true,
+      "isFacilityModule": true,
+      "facilityKind": "power_station",
+      "powerOutput": 8.0,
+      "hp": 2000,
+      "radius": 7.0,
+      "sight": 75
+    },
+    "radar_array": {
+      "name": "Radar Station",
+      "class": "XL",
+      "movement": "ground",
+      "locomotion": "static",
+      "static": true,
+      "isFacilityModule": true,
+      "facilityKind": "radar",
+      "radarRadius": 220.0,
+      "hp": 1500,
+      "radius": 6.2,
+      "sight": 100
+    },
+    "radar_control": {
+      "name": "Radar Sensor Bunker",
+      "class": "XL",
+      "movement": "ground",
+      "locomotion": "static",
+      "static": true,
+      "isFacilityModule": true,
+      "facilityKind": "radar",
+      "radarRadius": 120.0,
+      "hp": 1500,
+      "radius": 6.4,
+      "sight": 90
+    },
+    "repair_bay": {
+      "name": "Repair Facility",
+      "class": "XL",
+      "movement": "ground",
+      "locomotion": "static",
+      "static": true,
+      "isFacilityModule": true,
+      "facilityKind": "repair_facility",
+      "repairBayRate": 135.0,
+      "repairBayRadius": 18.0,
+      "repairBaySlots": 2,
+      "hp": 1800,
+      "radius": 7.0,
+      "sight": 80
     }
   }
 }

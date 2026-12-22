@@ -14,7 +14,7 @@ import (
 
 // Phase1BuildableUnits lists the playable mobile unit types in default display order.
 var Phase1BuildableUnits = []string{
-	"grunt_robot", "rocket_robot", "sniper_robot",
+	"engineer", "grunt_robot", "rocket_robot", "sniper_robot",
 	"scout_buggy", "light_tank", "medium_tank", "heavy_tank", "artillery", "long_range_artillery", "missile_launcher",
 }
 
@@ -37,19 +37,9 @@ func (w *World) spawnMapStructures() {
 	}
 	w.hasHQs = spawnedHQ[0] && spawnedHQ[1]
 	w.hqAlive = spawnedHQ
-	for _, fac := range w.ter.Meta.Factories {
-		facKey := "factory"
-		if fac.Kind == "robot" {
-			if _, hasRF := w.gd.Units.Units["robot_factory"]; hasRF {
-				facKey = "robot_factory"
-			}
-		}
-		uDef, ok := w.gd.Units.Units[facKey]
-		if !ok {
-			continue
-		}
-		owner := w.SectorOwner(fac.SectorID)
-		w.spawnStaticStructure(facKey, uDef, owner, fac.Pos, fac.SectorID, true)
+	isComplexMap := len(w.ter.Meta.Facilities) > 0
+	for _, fSpec := range w.ter.Meta.ResolvedFacilities() {
+		w.SpawnFacilityComplex(fSpec, isComplexMap)
 	}
 }
 
@@ -140,6 +130,14 @@ func (w *World) SectorStates() []SectorSnapshot {
 	raw := w.capture.Sectors()
 	out := make([]SectorSnapshot, len(raw))
 	for i, s := range raw {
+		inc := s.Income
+		if w.hasPowerStations {
+			if s.HomePlayer >= 0 {
+				inc = w.gd.Economy.EffectiveHQBaseEnergy()
+			} else {
+				inc = 0
+			}
+		}
 		out[i] = SectorSnapshot{
 			ID:              s.ID,
 			Name:            s.Name,
@@ -147,7 +145,7 @@ func (w *World) SectorStates() []SectorSnapshot {
 			HomePlayer:      s.HomePlayer,
 			HasFlag:         s.HasFlag,
 			FlagPos:         s.FlagPos,
-			Income:          s.Income,
+			Income:          inc,
 			CapturingTeam:   s.CapturingTeam,
 			CaptureProgress: s.Progress,
 			Contested:       s.Contested,
@@ -165,11 +163,12 @@ func (w *World) PlayerEconomy(player int) EconomySnapshot {
 		st = econ.PlayerState{Cap: w.gd.Economy.StorageCap, Efficiency: 1.0}
 	}
 	_, _, homeInc, secInc := effectiveEconomyValues(w.gd, w.ter)
-	incRate, owned, total := 0.0, 0, 0
+	owned, total := 0, 0
 	if w.capture != nil {
-		incRate, owned, total = w.capture.SectorIncome(player, homeInc, secInc)
+		_, owned, total = w.capture.SectorIncome(player, homeInc, secInc)
 	}
-	// On tick 0 before the first economy Step runs, report live sector income accurately.
+	incRate := w.playerPowerIncome(player)
+	// On tick 0 before the first economy Step runs, report live energy income accurately.
 	if w.tick == 0 && st.IncomeRate == 0 {
 		st.IncomeRate = incRate
 	}
@@ -286,7 +285,9 @@ func (w *World) applyStructureCommand(cmd Command) {
 		if maxQ <= 0 {
 			maxQ = 5
 		}
-		// Pick the least busy selected factory with room in its queue (delegated to sim/econ)
+		// Pick the least busy selected factory (deduplicating sibling modules of the same FacilityComplex!).
+		const complexCandBit uint32 = 1 << 31
+		seenFac := make(map[int]bool, 4)
 		var cands []econ.FactoryCandidate
 		for _, id := range cmd.UnitIDs {
 			u, exists := w.units[id]
@@ -294,6 +295,27 @@ func (w *World) applyStructureCommand(cmd Command) {
 				continue
 			}
 			if cmd.Player >= 0 && u.Team != cmd.Player {
+				continue
+			}
+			if u.FacilityID > 0 {
+				if seenFac[u.FacilityID] {
+					continue
+				}
+				seenFac[u.FacilityID] = true
+				fc := w.facilityByID[u.FacilityID]
+				if fc == nil || !fc.IsFactory() {
+					continue
+				}
+				if !w.factoryComplexCanProduce(fc, cmd.Arg) {
+					continue
+				}
+				if ok, _, _ := w.CanBuildUnit(fc.Team, cmd.Arg); !ok {
+					continue
+				}
+				cands = append(cands, econ.FactoryCandidate{
+					ID:       complexCandBit | uint32(fc.ID),
+					QueueLen: len(fc.BuildQueue),
+				})
 				continue
 			}
 			fDef := w.gd.Units.Units[u.TypeKey]
@@ -309,7 +331,11 @@ func (w *World) applyStructureCommand(cmd Command) {
 			cands = append(cands, econ.FactoryCandidate{ID: u.ID, QueueLen: len(u.buildQueue)})
 		}
 		if pickedID, ok := econ.PickLeastBusyFactory(cands, maxQ); ok {
-			if best := w.units[pickedID]; best != nil {
+			if pickedID&complexCandBit != 0 {
+				if fc := w.facilityByID[int(pickedID & ^complexCandBit)]; fc != nil {
+					fc.BuildQueue = append(fc.BuildQueue, cmd.Arg)
+				}
+			} else if best := w.units[pickedID]; best != nil {
 				best.buildQueue = append(best.buildQueue, cmd.Arg)
 			}
 		}
@@ -319,10 +345,28 @@ func (w *World) applyStructureCommand(cmd Command) {
 			return
 		}
 		u, exists := w.units[cmd.UnitIDs[0]]
-		if !exists || u.Kind != EntityStructure || len(u.buildQueue) == 0 {
+		if !exists || u.Kind != EntityStructure {
 			return
 		}
 		if cmd.Player >= 0 && u.Team != cmd.Player {
+			return
+		}
+		if u.FacilityID > 0 {
+			fc := w.facilityByID[u.FacilityID]
+			if fc == nil || len(fc.BuildQueue) == 0 {
+				return
+			}
+			slot := int(math.Round(cmd.Value))
+			if slot < 0 || slot >= len(fc.BuildQueue) {
+				slot = len(fc.BuildQueue) - 1
+			}
+			fc.BuildQueue = append(fc.BuildQueue[:slot], fc.BuildQueue[slot+1:]...)
+			if slot == 0 {
+				fc.BuildSpent = 0
+			}
+			return
+		}
+		if len(u.buildQueue) == 0 {
 			return
 		}
 		slot := int(math.Round(cmd.Value))
@@ -338,12 +382,24 @@ func (w *World) applyStructureCommand(cmd Command) {
 		target := cmd.Target
 		target.X = vec.Clamp(target.X, 4, float64(w.ter.Width-5))
 		target.Y = vec.Clamp(target.Y, 4, float64(w.ter.Height-5))
+		seenFac := make(map[int]bool, 4)
 		for _, id := range cmd.UnitIDs {
 			u, exists := w.units[id]
 			if !exists || u.Kind != EntityStructure {
 				continue
 			}
 			if cmd.Player >= 0 && u.Team != cmd.Player {
+				continue
+			}
+			if u.FacilityID > 0 {
+				if seenFac[u.FacilityID] {
+					continue
+				}
+				seenFac[u.FacilityID] = true
+				if fc := w.facilityByID[u.FacilityID]; fc != nil && fc.IsFactory() {
+					fc.RallyPos = target
+					fc.HasRally = true
+				}
 				continue
 			}
 			if fDef := w.gd.Units.Units[u.TypeKey]; fDef.IsFactory {
@@ -355,6 +411,8 @@ func (w *World) applyStructureCommand(cmd Command) {
 	case CmdToggleRepeat:
 		// If any selected factory has repeat off, enable for all; otherwise turn off for all.
 		var facs []*Unit
+		var complexes []*FacilityComplex
+		seenFac := make(map[int]bool, 4)
 		anyOff := false
 		for _, id := range cmd.UnitIDs {
 			u, exists := w.units[id]
@@ -362,6 +420,19 @@ func (w *World) applyStructureCommand(cmd Command) {
 				continue
 			}
 			if cmd.Player >= 0 && u.Team != cmd.Player {
+				continue
+			}
+			if u.FacilityID > 0 {
+				if seenFac[u.FacilityID] {
+					continue
+				}
+				seenFac[u.FacilityID] = true
+				if fc := w.facilityByID[u.FacilityID]; fc != nil && fc.IsFactory() {
+					complexes = append(complexes, fc)
+					if !fc.RepeatQueue {
+						anyOff = true
+					}
+				}
 				continue
 			}
 			if fDef := w.gd.Units.Units[u.TypeKey]; fDef.IsFactory {
@@ -373,6 +444,9 @@ func (w *World) applyStructureCommand(cmd Command) {
 		}
 		for _, f := range facs {
 			f.repeatQueue = anyOff
+		}
+		for _, fc := range complexes {
+			fc.RepeatQueue = anyOff
 		}
 
 	case CmdBuildDefence:
@@ -459,11 +533,12 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 				w.emitAlert(SeverityWarn, "sector_lost", fl.OldOwner, 0, fPos,
 					fmt.Sprintf("Lost %s", secName))
 			}
-			// Flip any factory in the captured sector while preserving its active in-progress unit
-			// and build progress (classic Z-style factory steal!); turrets keep their owner.
+			// Flip all facility complexes in the captured sector (preserving active in-progress factory build!);
+			// turrets keep their owner.
+			w.flipSectorFacilities(fl.SectorID, fl.NewOwner)
 			for _, id := range w.order {
 				u := w.units[id]
-				if u.Kind != EntityStructure || u.SectorID != fl.SectorID {
+				if u.Kind != EntityStructure || u.SectorID != fl.SectorID || u.FacilityID > 0 {
 					continue
 				}
 				fDef := w.gd.Units.Units[u.TypeKey]
@@ -484,25 +559,21 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 		return
 	}
 
-	// 2. Gather per-player income from owned sectors
-	_, _, homeInc, secInc := effectiveEconomyValues(w.gd, w.ter)
+	// 2. Gather per-player energy income (Power Stations + HQ baseline, or legacy sectorIncome fallback)
 	incomes := make([]float64, 2)
-	if w.capture != nil {
-		for p := 0; p < 2; p++ {
-			inc, _, _ := w.capture.SectorIncome(p, homeInc, secInc)
-			incomes[p] = inc
-		}
+	for p := 0; p < 2; p++ {
+		incomes[p] = w.playerPowerIncome(p)
 	}
 
-	// 3. Collect all active flow consumers in deterministic ascending UnitID order
+	// 3. Collect all active flow consumers in deterministic order (HQ/turrets, facility complexes, engineers)
 	var consumers []econ.Consumer
 	for _, id := range w.order {
 		u := w.units[id]
 		u.buildDrawRate = 0
-		if u.Kind != EntityStructure {
+		if u.Kind != EntityStructure || u.FacilityID > 0 {
 			continue
 		}
-		// Animate factory/HQ bay doors smoothly before & during unit rollout
+		// Animate standalone HQ bay doors smoothly before & during unit rollout
 		w.updateFactoryBayDoor(u, dt)
 		if u.Team < 0 || u.Team > 1 {
 			continue
@@ -530,11 +601,14 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 			}
 		}
 	}
+	consumers = w.collectFacilityFactoryConsumers(consumers, dt)
+	var engCostPerHP map[uint32]float64
+	consumers, engCostPerHP = w.collectEngineerRepairConsumers(consumers)
 
 	// 4. Execute deterministic flow tick with proportional slowdown
 	grants := w.econ.Step(dt, incomes, consumers)
 
-	// 5. Apply grants to under-construction turrets and active factory queues
+	// 5. Apply grants to under-construction turrets, HQ queues, multi-building factory complexes, and engineers
 	startFrac := w.gd.Economy.BuildStartHPFraction
 	maxQ := w.gd.Economy.FactoryMaxQueue
 	type spawnReq struct {
@@ -545,6 +619,9 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 
 	for _, id := range w.order {
 		u := w.units[id]
+		if u.FacilityID > 0 {
+			continue
+		}
 		grant := grants[uint64(u.ID)]
 		if grant <= 0 {
 			continue
@@ -577,10 +654,13 @@ func (w *World) stepCaptureAndEconomy(dt float64) {
 		}
 	}
 
-	// Spawn completed factory units outside the main unit-order iteration
+	// Spawn completed standalone HQ units outside the main unit-order iteration
 	for _, req := range finished {
 		w.spawnProducedUnit(req.factory, req.typeKey)
 	}
+	// Advance multi-building factory complexes & engineer repairs/rebuilds
+	w.applyFacilityFactoryGrants(grants, dt)
+	w.applyEngineerRepairGrants(grants, engCostPerHP)
 }
 
 func (w *World) spawnProducedUnit(fac *Unit, typeKey string) {

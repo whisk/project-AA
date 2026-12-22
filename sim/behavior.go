@@ -90,13 +90,16 @@ func (w *World) movingLeash(u *Unit) float64 {
 }
 
 // isSpottedByTeam reports whether pos lies inside the Sight radius of any living friendly unit
-// or structure belonging to team (shared team vision).
+// or structure belonging to team, OR inside any active friendly Radar complex sweep ring.
 func (w *World) isSpottedByTeam(team int, pos vec.Vec2) bool {
 	if team < 0 || team > 1 {
 		return false
 	}
+	if w.isInsideFriendlyRadar(team, pos) {
+		return true
+	}
 	for _, ally := range w.aliveTeam[team] {
-		if ally == nil || ally.HP <= 0 {
+		if ally == nil || ally.HP <= 0 || ally.Collapsed {
 			continue
 		}
 		sight := w.gd.Units.Units[ally.TypeKey].Sight
@@ -111,17 +114,20 @@ func (w *World) isSpottedByTeam(team int, pos vec.Vec2) bool {
 }
 
 // isUnitSpottedByTeam reports whether target is spotted by team, honoring reduced spotting
-// range against robots concealed underneath living tree canopies.
+// range against robots concealed underneath living tree canopies while Radar penetrates canopy.
 func (w *World) isUnitSpottedByTeam(team int, target *Unit) bool {
 	if target == nil || team < 0 || team > 1 {
 		return false
+	}
+	if w.isInsideFriendlyRadar(team, target.Pos) {
+		return true
 	}
 	if !w.isRobotConcealed(target) {
 		return w.isSpottedByTeam(team, target.Pos)
 	}
 	cov := w.gd.Weapons.EffectiveCover()
 	for _, ally := range w.aliveTeam[team] {
-		if ally == nil || ally.HP <= 0 {
+		if ally == nil || ally.HP <= 0 || ally.Collapsed {
 			continue
 		}
 		sight := w.gd.Units.Units[ally.TypeKey].Sight

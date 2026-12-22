@@ -79,7 +79,7 @@ type ModelMeshes struct {
 	BayDoorLiftY   float64    // vertical lift travel in world units when DoorOpen == 1
 	BayExitOffset  vec.Vec2   // local XZ bay threshold offset for rollout choreography
 	Banner         rl.Mesh     // waving banner sub-mesh (for sector_flag)
-	Variants       [10]rl.Mesh // shape variants (buildings/ruins/foundations [0..8], rocks [0..5], bushes/cargo [0..3], trees [0..2], landmarks [0..1])
+	Variants       [14]rl.Mesh // shape variants (buildings/ruins/foundations [0..12], rocks [0..5], bushes/cargo [0..3], trees [0..5], landmarks [0..1])
 
 	// Physical & kinematic geometry descriptors used by Engine Core pose/recoil solver
 	HullLen        float64

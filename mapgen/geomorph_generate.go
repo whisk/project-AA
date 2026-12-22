@@ -305,6 +305,7 @@ func synthesizeGeomorphCandidate(mc *gmMacroCandidate, p GenerateParams, cfg Ref
 			SectorGridRLE:     mapfmt.EncodeRLE(sectorGrid),
 			HQs:               st.HQs,
 			Factories:         st.Factories,
+			Facilities:        st.Facilities,
 			AbandonedVehicles: eco.AbandonedVehicles,
 			BattleWrecks:      eco.BattleWrecks,
 			Spots:             st.Spots,

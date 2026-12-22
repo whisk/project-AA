@@ -226,7 +226,7 @@ func (ur *UnitRenderer) DrawFlags(view sim.View, sm *ShadowMap, minX, minY, maxX
 	}
 	ter := view.Terrain()
 	ur.lit.bindShadow(sm)
-	ur.lit.setAlpha(0.58)
+	ur.lit.setAlpha(0.88)
 	defer ur.lit.setAlpha(1.0)
 
 	setTeam := func(owner int) {

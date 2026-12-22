@@ -592,7 +592,7 @@ func Run(view sim.View, cfg AppConfig) error {
 			if !cfg.Sandbox && !activeSpectator {
 				if km.Pressed(ActionIdleFactory) {
 					idleFacs := collectIdleFactories(snapsPre, playerTeam)
-					hud.cycleIdleFactory(idleFacs, sel, cam)
+					hud.cycleIdleFactory(idleFacs, snapsPre, sel, cam)
 				}
 			}
 			if !cfg.Sandbox && km.Pressed(ActionJumpAlert) {
@@ -798,6 +798,7 @@ func Run(view sim.View, cfg AppConfig) error {
 				if cfg.Sandbox || activeSpectator {
 					overlayTeam = -1
 				}
+				drawFacilityWorldOverlays(view, cam, overlayTeam)
 				drawUnitStatusBars(snaps, alpha, cam, sel, showAllHP, settings.HealthBars, overlayTeam)
 			}
 			drawBridgeStatusBars(ter, cam, hoverPos, hoverOK, ctrlDown || showAllHP)
@@ -857,18 +858,16 @@ func Run(view sim.View, cfg AppConfig) error {
 			drawCornerTerrainReadout(uiCtx, view, ter, hoverPos, hoverOK, activePlayerTeam)
 		}
 
-		if inWorldView && perfMode > 0 {
-			perfTopY := int32(10)
-			if showTopBar {
-				perfTopY = int32(topOffset) + 8
-			}
-			drawPerfOverlay(view, world, ter, cam, sr.tr, input, hoverPos, hoverOK, cfg, paused, speedLevels[speedIdx], &sandbox, &perf, perfMode, perfTopY)
-		}
 		aiDebugTop := topOffset
-		if perfMode == 1 {
-			aiDebugTop += 84
-		} else if perfMode >= 2 {
-			aiDebugTop += 148
+		if inWorldView && perfMode > 0 {
+			perfTop := float32(4)
+			if showTopBar {
+				perfTop = topOffset
+			}
+			perfRect := drawPerfOverlay(uiCtx, view, world, ter, cam, sr.tr, input, hoverPos, hoverOK, cfg, paused, speedLevels[speedIdx], &sandbox, &perf, perfMode, perfTop)
+			if perfRect.H > 0 {
+				aiDebugTop = perfRect.Y + perfRect.H
+			}
 		}
 		if showTopBar && !showHelp && activeScreen == ScreenMatch {
 			alerts.DrawFeed(uiCtx, cam, aiDebugTop)

@@ -450,7 +450,7 @@ func TestFactorySplitHQRobotFactoryVehicleFactoryAndDeterminism(t *testing.T) {
 
 	// Verify HQ / Robot Factory / Vehicle Factory rosters
 	hqRoster := w.BuildableUnitsForFactory("hq")
-	wantHQ := []string{"grunt_robot", "scout_buggy", "light_tank"}
+	wantHQ := []string{"engineer", "grunt_robot", "scout_buggy", "light_tank"}
 	if len(hqRoster) != len(wantHQ) {
 		t.Fatalf("HQ buildable roster = %v, want %v", hqRoster, wantHQ)
 	}

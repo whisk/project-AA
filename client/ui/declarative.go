@@ -237,6 +237,13 @@ type AutoCardLine struct {
 	Color rl.Color
 }
 
+// FooterPillSpec describes one clickable accent pill rendered in an AutoCard footer row.
+type FooterPillSpec struct {
+	Label   string
+	Accent  rl.Color
+	OnClick func()
+}
+
 // AutoCardSpec describes a content-measured HUD dock card (e.g. bottom-left unit inspector or
 // bottom-right terrain readout) so measurement and rendering share one single source of truth.
 type AutoCardSpec struct {
@@ -252,9 +259,10 @@ type AutoCardSpec struct {
 	BarFrac     float32
 	BarColor    rl.Color
 	Lines       []AutoCardLine
-	MinW        float32 // logical min width
-	MaxWFrac    float32 // optional max width fraction of ScreenW (0 = unclamped)
-	ExtraBottom float32 // optional extra logical height for custom footer (e.g. stance pills)
+	FooterPills []FooterPillSpec // optional interactive pill row at bottom with divider
+	MinW        float32          // logical min width
+	MaxWFrac    float32          // optional max width fraction of ScreenW (0 = unclamped)
+	ExtraBottom float32          // optional extra logical height for custom footer
 }
 
 // MeasureAutoCard computes the exact pixel width and height for spec.
@@ -294,6 +302,18 @@ func (c *Context) MeasureAutoCard(spec AutoCardSpec) (wPx, hPx float32) {
 		leftExtra = c.S(34) + c.S(10)
 	}
 	wPx = pad*2 + leftExtra + contentW
+	if len(spec.FooterPills) > 0 {
+		pillRowW := pad * 2
+		for i, p := range spec.FooterPills {
+			if i > 0 {
+				pillRowW += c.S(6)
+			}
+			pillRowW += c.MeasurePill(p.Label, 11)
+		}
+		if pillRowW > wPx {
+			wPx = pillRowW
+		}
+	}
 	if spec.MinW > 0 && wPx < c.S(spec.MinW) {
 		wPx = c.S(spec.MinW)
 	}
@@ -316,7 +336,9 @@ func (c *Context) MeasureAutoCard(spec AutoCardSpec) (wPx, hPx float32) {
 	if spec.IconTypeKey != "" && hPx < c.S(50) {
 		hPx = c.S(50)
 	}
-	if spec.ExtraBottom > 0 {
+	if len(spec.FooterPills) > 0 {
+		hPx += c.S(28)
+	} else if spec.ExtraBottom > 0 {
 		hPx += c.S(spec.ExtraBottom)
 	}
 	return float32(math.Round(float64(wPx))), float32(math.Round(float64(hPx)))
@@ -408,6 +430,25 @@ func (c *Context) DrawAutoCard(r Rect, spec AutoCardSpec) {
 		}
 		c.PopScissor()
 		curY += c.S(16)
+	}
+
+	if len(spec.FooterPills) > 0 {
+		if r.Contains(c.MouseX, c.MouseY) {
+			c.ConsumedMouse = true
+		}
+		pillH := c.S(20)
+		pillGap := c.S(6)
+		pillY := r.Y + r.H - pillH - c.S(7)
+		c.DividerLine(r.X+pad, r.X+r.W-pad, pillY-c.S(5), c.Style.Divider)
+		px := r.X + pad
+		for _, p := range spec.FooterPills {
+			pw := c.MeasurePill(p.Label, 11)
+			pr := R(px, pillY, pw, pillH)
+			if c.PillButton(pr, p.Label, 11, p.Accent) && p.OnClick != nil {
+				p.OnClick()
+			}
+			px += pw + pillGap
+		}
 	}
 }
 

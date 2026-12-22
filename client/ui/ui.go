@@ -34,10 +34,26 @@ func (r Rect) InsetXY(px, py float32) Rect {
 	return Rect{X: r.X + px, Y: r.Y + py, W: w, H: h}
 }
 
+// AccentSide selects which edge(s) receive a crisp accent strip on a panel or banner.
+type AccentSide uint8
+
+const (
+	AccentTop AccentSide = iota
+	AccentLeft
+	AccentRight
+	AccentLeftRight
+)
+
 // Style holds the flat, clean dark RTS HUD palette.
 type Style struct {
 	PanelBg      rl.Color
 	PanelBorder  rl.Color
+	SubtleBorder rl.Color
+	DockBg       rl.Color
+	ToastBg      rl.Color
+	FooterBg     rl.Color
+	RowAltBg     rl.Color
+	Divider      rl.Color
 	CardBg       rl.Color
 	CardHover    rl.Color
 	ButtonBg     rl.Color
@@ -50,12 +66,23 @@ type Style struct {
 	Good         rl.Color
 	Warning      rl.Color
 	Danger       rl.Color
+	Info         rl.Color
+	Repair       rl.Color
+	Rebuild      rl.Color
+	Deploy       rl.Color
+	ConflictBg   rl.Color
 }
 
 func DefaultStyle() Style {
 	return Style{
 		PanelBg:      rl.NewColor(14, 18, 25, 218),
 		PanelBorder:  rl.NewColor(68, 84, 104, 225),
+		SubtleBorder: rl.NewColor(44, 56, 72, 180),
+		DockBg:       rl.NewColor(12, 17, 24, 232),
+		ToastBg:      rl.NewColor(14, 20, 28, 228),
+		FooterBg:     rl.NewColor(14, 18, 25, 250),
+		RowAltBg:     rl.NewColor(20, 28, 38, 130),
+		Divider:      rl.NewColor(54, 68, 86, 185),
 		CardBg:       rl.NewColor(22, 29, 39, 232),
 		CardHover:    rl.NewColor(34, 45, 60, 240),
 		ButtonBg:     rl.NewColor(28, 36, 48, 235),
@@ -68,6 +95,11 @@ func DefaultStyle() Style {
 		Good:         rl.NewColor(76, 218, 96, 240),
 		Warning:      rl.NewColor(244, 194, 58, 240),
 		Danger:       rl.NewColor(242, 74, 66, 240),
+		Info:         rl.NewColor(72, 224, 252, 255),
+		Repair:       rl.NewColor(72, 242, 132, 255),
+		Rebuild:      rl.NewColor(246, 194, 62, 245),
+		Deploy:       rl.NewColor(255, 208, 108, 245),
+		ConflictBg:   rl.NewColor(54, 30, 18, 240),
 	}
 }
 
@@ -299,6 +331,51 @@ func (c *Context) Panel(r Rect) {
 	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), c.Style.PanelBorder)
 }
 
+// Box draws an optional filled rectangle and optional 1px border inside r.
+func (c *Context) Box(r Rect, bg, border rl.Color) {
+	if bg.A > 0 {
+		rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), bg)
+	}
+	if border.A > 0 {
+		rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), border)
+	}
+}
+
+// AccentStrip draws a crisp colored bar along the specified edge(s) of r.
+func (c *Context) AccentStrip(r Rect, side AccentSide, thicknessPx float32, col rl.Color) {
+	t := int32(math.Round(float64(thicknessPx)))
+	if t < 1 {
+		t = 1
+	}
+	switch side {
+	case AccentTop:
+		rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), t, col)
+	case AccentLeft:
+		rl.DrawRectangle(int32(r.X), int32(r.Y), t, int32(r.H), col)
+	case AccentRight:
+		rl.DrawRectangle(int32(r.X+r.W)-t, int32(r.Y), t, int32(r.H), col)
+	case AccentLeftRight:
+		rl.DrawRectangle(int32(r.X), int32(r.Y), t, int32(r.H), col)
+		rl.DrawRectangle(int32(r.X+r.W)-t, int32(r.Y), t, int32(r.H), col)
+	}
+}
+
+// DividerLine draws a crisp 1px horizontal divider line from x0 to x1 at y.
+func (c *Context) DividerLine(x0, x1, y float32, col rl.Color) {
+	if col.A == 0 {
+		col = c.Style.Divider
+	}
+	rl.DrawLine(int32(x0), int32(y), int32(x1), int32(y), col)
+}
+
+// FooterBar paints an opaque footer background strip and top divider inside a modal panel,
+// cleanly isolating pinned bottom buttons from scrolled content above.
+func (c *Context) FooterBar(panel, inner, footer Rect, topPad float32) {
+	divY := footer.Y - c.S(topPad)
+	rl.DrawRectangle(int32(panel.X+1), int32(divY), int32(panel.W-2), int32(panel.Y+panel.H-divY-1), c.Style.FooterBg)
+	c.DividerLine(inner.X, inner.X+inner.W, divY, c.Style.Divider)
+}
+
 // Label draws crisp left-aligned text using the embedded Chakra Petch font.
 func (c *Context) Label(x, y float32, text string, size int32, col rl.Color) {
 	DrawText(text, x, y, c.FontSize(size), col)
@@ -307,6 +384,24 @@ func (c *Context) Label(x, y float32, text string, size int32, col rl.Color) {
 // BoldLabel draws crisp left-aligned bold text (used for titles, headers, and status readouts).
 func (c *Context) BoldLabel(x, y float32, text string, size int32, col rl.Color) {
 	DrawTextBold(text, x, y, c.FontSize(size), col)
+}
+
+// MeasureMonoWidth returns the exact scaled pixel width of text when drawn with MonoLabel.
+func (c *Context) MeasureMonoWidth(text string, size int32) float32 {
+	fs := c.FontSize(size)
+	cellW := float32(math.Round(float64(fs) * 0.62))
+	if cellW < 6 {
+		cellW = 6
+	}
+	return float32(len(text)) * cellW
+}
+
+// MonoLabel draws vertically centered tabular monospace text inside r using the scaled font size.
+func (c *Context) MonoLabel(r Rect, text string, size int32, col rl.Color) {
+	fs := c.FontSize(size)
+	lh := MeasureText("0", fs).Y
+	ty := int32(math.Round(float64(r.Y + (r.H-lh)*0.5)))
+	DrawMonoText(text, int32(math.Round(float64(r.X))), ty, fs, col)
 }
 
 // DrawMonoText draws text with a fixed tabular advance per character so numeric telemetry
@@ -421,6 +516,29 @@ func (c *Context) ProgressBar(r Rect, frac float32, fill rl.Color) {
 	if fw > 0 {
 		rl.DrawRectangle(int32(r.X), int32(r.Y), fw, int32(r.H), fill)
 	}
+}
+
+// ProgressBarBordered draws a horizontal fill bar with a 1px outline border.
+func (c *Context) ProgressBarBordered(r Rect, frac float32, fill, border rl.Color) {
+	c.ProgressBar(r, frac, fill)
+	if border.A == 0 {
+		border = c.Style.PanelBorder
+	}
+	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), border)
+}
+
+// ShimmerBar draws an indeterminate animated progress bar oscillating horizontally with frac in [0..1].
+func (c *Context) ShimmerBar(r Rect, frac float32, accent rl.Color) {
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), c.Style.BarBg)
+	segW := r.W * 0.34
+	rl.DrawRectangle(int32(r.X+(r.W-segW)*frac), int32(r.Y), int32(segW), int32(r.H), accent)
+	rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), c.Style.PanelBorder)
 }
 
 // Badge draws a compact pill label (e.g. size class S/M/L/XL or PAUSED).

@@ -10,15 +10,18 @@ func init() {
 		Key:           "factory",
 		Title:         "Vehicle Factory",
 		Category:      CategoryStructure,
-		DefaultRadius: 4.5,
+		DefaultRadius: 6.7,
 		Icon: Icon2DSpec{
-			HullW: 0.66,
-			HullH: 0.58,
+			HullW: 0.72,
+			HullH: 0.62,
 		},
 		Build: buildFactoryMeshes,
 	})
 }
 
+// buildFactoryMeshes constructs the redesigned +33% linear Vehicle Factory (13.8x11.8u):
+// broad concrete marshaling apron, 4-bay sawtooth skylight assembly hall, side parts annex,
+// heavy yellow double-beam gantry crane, triple industrial smokestacks, and animated east shutter.
 func buildFactoryMeshes() ModelMeshes {
 	var mb MeshBuilder
 	padCol := rl.NewColor(82, 86, 92, 0)
@@ -30,57 +33,72 @@ func buildFactoryMeshes() ModelMeshes {
 	bodyCol := TeamPrimaryColor(255)
 	roofCol := TeamAccentColor(255)
 
-	mb.AddBox(0, 0.25, 0, 10.4, 1.3, 8.8, padCol)
-	for _, sz := range []float64{-2.1, -0.7, 0.7, 2.1} {
-		mb.AddBox(4.35, 0.96, sz, 1.2, 0.14, 0.55, hazardCol)
+	// Expanded concrete plinth & rollout apron (13.8 x 11.8)
+	mb.AddBox(0, 0.32, 0, 13.8, 1.55, 11.8, padCol)
+	for _, sz := range []float64{-2.8, -0.95, 0.95, 2.8} {
+		mb.AddBox(5.75, 1.14, sz, 1.55, 0.16, 0.72, hazardCol)
 	}
 
-	mb.AddBox(-1.45, 2.35, 0, 6.2, 3.0, 7.4, bodyCol)
+	// Main armored assembly hall
+	mb.AddBox(-1.95, 2.95, 0, 8.2, 3.8, 9.6, bodyCol)
 
-	for _, sz := range []float64{-2.25, 0.0, 2.25} {
-		mb.AddBox(-1.45, 4.15, sz-0.25, 5.8, 0.70, 1.55, roofCol)
-		mb.AddBox(-1.45, 4.60, sz-0.65, 5.6, 0.55, 0.80, roofCol)
-		mb.AddBox(-1.45, 4.25, sz+0.55, 5.2, 0.45, 0.34, skylight)
+	// Four sawtooth industrial skylight bays across roof
+	for _, sz := range []float64{-3.3, -1.1, 1.1, 3.3} {
+		mb.AddBox(-1.95, 5.20, sz-0.25, 7.6, 0.85, 1.55, roofCol)
+		mb.AddBox(-1.95, 5.75, sz-0.65, 7.4, 0.62, 0.85, roofCol)
+		mb.AddBox(-1.95, 5.32, sz+0.55, 7.0, 0.52, 0.36, skylight)
 	}
 
-	// Recessed dark vehicle exit tunnel on east (+X) facade
-	mb.AddBox(1.85, 2.05, 0, 0.85, 2.35, 4.2, bayDark)
-	mb.AddBox(2.05, 2.15, -2.45, 1.1, 2.6, 0.85, steelDark)
-	mb.AddBox(2.05, 2.15, +2.45, 1.1, 2.6, 0.85, steelDark)
-	mb.AddBox(2.15, 3.55, 0, 1.25, 0.52, 5.8, hazardCol)
-
-	// Overhead gantry crane over rollout pad
-	mb.AddBox(3.65, 2.25, -3.55, 0.65, 2.9, 0.65, steelDark)
-	mb.AddBox(3.65, 2.25, +3.55, 0.65, 2.9, 0.65, steelDark)
-	mb.AddBox(3.65, 3.92, 0, 0.72, 0.55, 7.9, hazardCol)
-	mb.AddBox(3.65, 3.45, -0.4, 1.05, 0.65, 1.15, steelMid)
-
-	// Twin tall industrial smokestacks
-	for _, sx := range []float64{-3.7, -2.1} {
-		mb.AddCylinder(sx, 2.2, 6.4, -3.7, 0.62, 0.48, 8, steelDark)
-		mb.AddCylinder(sx, 5.4, 5.9, -3.7, 0.56, 0.56, 8, hazardCol)
-		mb.AddCylinder(sx, 6.3, 6.65, -3.7, 0.54, 0.54, 8, steelMid)
+	// South-side logistics & parts storage annex + radiator louvers
+	for _, sx := range []float64{-4.2, -1.7, 0.8} {
+		mb.AddBox(sx, 2.55, 5.15, 1.8, 2.2, 0.95, steelDark)
+		mb.AddBox(sx, 2.55, 5.65, 1.35, 1.5, 0.18, steelMid)
 	}
 
-	for _, sx := range []float64{-3.1, -1.1, 0.8} {
-		mb.AddBox(sx, 2.15, 3.95, 1.3, 1.6, 0.65, steelDark)
-		mb.AddBox(sx, 2.15, 4.30, 0.95, 1.1, 0.14, steelMid)
+	// Wide recessed vehicle rollout tunnel on east (+X) facade
+	mb.AddBox(2.45, 2.55, 0, 1.10, 3.05, 5.6, bayDark)
+	mb.AddBox(2.72, 2.68, -3.25, 1.45, 3.35, 1.10, steelDark)
+	mb.AddBox(2.72, 2.68, +3.25, 1.45, 3.35, 1.10, steelDark)
+	mb.AddBox(2.85, 4.50, 0, 1.60, 0.66, 7.6, hazardCol)
+
+	// Heavy overhead double-beam gantry crane spanning the rollout apron
+	for _, gx := range []float64{4.55, 5.55} {
+		mb.AddBox(gx, 2.85, -4.75, 0.72, 3.75, 0.72, steelDark)
+		mb.AddBox(gx, 2.85, +4.75, 0.72, 3.75, 0.72, steelDark)
+	}
+	mb.AddBox(5.05, 4.98, 0, 1.65, 0.68, 10.4, hazardCol)
+	mb.AddBox(5.05, 4.38, -0.5, 1.35, 0.85, 1.55, steelMid)
+
+	// Triple tall banded industrial smokestacks on north flank
+	for _, sx := range []float64{-4.9, -3.1, -1.3} {
+		mb.AddCylinder(sx, 2.6, 8.2, -4.9, 0.76, 0.58, 10, steelDark)
+		mb.AddCylinder(sx, 6.9, 7.5, -4.9, 0.68, 0.68, 10, hazardCol)
+		mb.AddCylinder(sx, 8.1, 8.55, -4.9, 0.66, 0.66, 10, steelMid)
 	}
 	hull := mb.Upload()
 
-	// Animated rolling steel bay shutter door (lifts into the hazard lintel when DoorOpen -> 1)
+	// Animated rolling steel bay shutter door
 	var dmb MeshBuilder
-	dmb.AddBox(2.18, 2.10, 0, 0.18, 2.20, 4.0, steelMid)
-	dmb.AddBox(2.24, 1.22, 0, 0.22, 0.26, 4.0, hazardCol)
+	dmb.AddBox(2.90, 2.62, 0, 0.24, 2.85, 5.3, steelMid)
+	dmb.AddBox(2.98, 1.52, 0, 0.28, 0.34, 5.3, hazardCol)
 	door := dmb.Upload()
+
+	// Collapsed factory rubble shell (repairable by Engineers)
+	var wmb MeshBuilder
+	wmb.AddBox(0, 0.32, 0, 13.5, 1.40, 11.5, padCol)
+	wmb.AddBox(-2.1, 1.75, -0.8, 7.2, 1.85, 7.6, steelDark)
+	wmb.AddBox(2.4, 1.35, 1.6, 4.2, 1.15, 3.9, colRubbleTone)
+	wmb.AddBox(4.6, 1.45, -3.6, 1.15, 1.50, 1.15, hazardCol)
+	wreck := wmb.Upload()
 
 	return ModelMeshes{
 		HullIntact:     hull,
+		HullWreck:      wreck,
 		BayDoor:        door,
-		BayDoorLiftY:   2.00,
-		BayExitOffset:  vec.V2(3.8, 0),
-		HullLen:        10.4,
-		HullW:          8.8,
+		BayDoorLiftY:   2.55,
+		BayExitOffset:  vec.V2(5.1, 0),
+		HullLen:        13.8,
+		HullW:          11.8,
 		StaticBuilding: true,
 		NoTracks:       true,
 	}

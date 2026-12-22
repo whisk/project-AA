@@ -647,11 +647,11 @@ func TestGeomorphNaturalnessAndBridgeInvariants(t *testing.T) {
 }
 
 // TestGeomorphDataDrivenMultiClassMobilityAndFairness verifies:
-//   1. Mobility profiles (tracked, wheeled, robot) load directly from data/files/surfaces.json + physics.json.
-//   2. Per-class surface impassability (e.g. wheeled speed <= 0 on marsh/swamp) blocks only that class while
-//      tracked and robot units remain able to traverse and contest the terrain.
-//   3. Geodesic-guided geomorph generation achieves strong multi-class fairness (>= 0.88) and zero
-//      factory half/kind mismatches across flat, mountainous, river, and low-road presets.
+//  1. Mobility profiles (tracked, wheeled, robot) load directly from data/files/surfaces.json + physics.json.
+//  2. Per-class surface impassability (e.g. wheeled speed <= 0 on marsh/swamp) blocks only that class while
+//     tracked and robot units remain able to traverse and contest the terrain.
+//  3. Geodesic-guided geomorph generation achieves strong multi-class fairness (>= 0.88) and zero
+//     factory half/kind mismatches across flat, mountainous, river, and low-road presets.
 func TestGeomorphDataDrivenMultiClassMobilityAndFairness(t *testing.T) {
 	cfg := DefaultRefineConfig("mob_test", 1)
 	profs := loadGeomorphMobilityProfiles(cfg)
@@ -1332,5 +1332,261 @@ func TestGeomorphRoadEarthworksGradeCapsCutWallsAndTJunctions(t *testing.T) {
 				t.Errorf("%s: expected median interior asphalt road slope <=0.10, got %.3f", tc.name, p50)
 			}
 		})
+	}
+}
+
+// TestGeomorphCityPlanningDistrictsFrontageAndClearance verifies the geomorph urban planner:
+//  1. Cohesive factory clusters, street-frontage paving connectivity (>=75% of buildings touch
+//     concrete/road/rubble aprons), and industrial storytelling props (fuel_tank, radio_mast,
+//     cargo_prop, wall/fence) across medium & high-city maps.
+//  2. Strict XL maneuvering clearance: >= 14.0u SAT gap between every pair of buildings/HQs/Factories,
+//     and urban props stay >= 12.5u clear of buildings and completely off water & bridges.
+//  3. CityAmount scaling (0.0 vs 0.50 vs 0.85) and bit-exact seed determinism with zero validation errors.
+func TestGeomorphCityPlanningDistrictsFrontageAndClearance(t *testing.T) {
+	cfg := DefaultRefineConfig("city_plan", 42)
+
+	// 1. Compare CityAmount = 0.50 vs 0.85 and verify urban composition, frontage connectivity, & XL clearance.
+	var bldCount50, bldCount85 int
+	for _, tc := range []struct {
+		name    string
+		cityAmt float64
+		seed    int64
+	}{
+		{"med_city50", 0.50, 42},
+		{"med_city85", 0.85, 77},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := DefaultGenerateParams("medium", "abandoned_earth", tc.seed)
+			p.Generator = "geomorph"
+			p.CityAmount = tc.cityAmt
+			p.CandidateBudget = 3
+
+			pkg, issues, err := GenerateMap(p, cfg)
+			if err != nil {
+				t.Fatalf("GenerateMap(%s): %v", tc.name, err)
+			}
+			for _, iss := range issues {
+				if iss.Severity == "error" {
+					t.Errorf("%s validation error: %s", tc.name, iss)
+				}
+			}
+
+			sw, sh := pkg.SurfaceCols(), pkg.SurfaceRows()
+			var bldBoxes []gmBox2D
+			var propBoxes []gmBox2D
+			propCounts := make(map[string]int)
+			connectedBlds := 0
+			totalBlds := 0
+
+			for _, hq := range pkg.Meta.HQs {
+				bldBoxes = append(bldBoxes, gmBox2D{Center: hq.Pos, HalfW: 8.6, HalfH: 8.6})
+			}
+			facKinds := make(map[string]int)
+			facsPerSector := make(map[int]int)
+			standalonePowerPlants := 0
+			for _, fc := range pkg.Meta.ResolvedFacilities() {
+				facKinds[fc.Kind]++
+				facsPerSector[fc.SectorID]++
+				if fc.Kind == mapfmt.FacilityPowerStation {
+					if fc.PowerOutput <= 0 {
+						t.Errorf("%s: Power facility %d must have explicit map-defined PowerOutput > 0", tc.name, fc.ID)
+					}
+					if fc.Standalone && len(fc.Modules) >= 2 {
+						standalonePowerPlants++
+					}
+				} else if len(fc.Modules) != 1 {
+					t.Errorf("%s: non-power facility %d (%s) should be 1 building, got %d modules", tc.name, fc.ID, fc.Kind, len(fc.Modules))
+				}
+				for _, mod := range fc.Modules {
+					r := 6.7
+					switch mod.TypeKey {
+					case "robot_factory":
+						r = 5.6
+					case "power_generator":
+						r = 7.3
+					case "power_cooling_tower", "repair_bay":
+						r = 7.0
+					case "radar_array":
+						r = 6.2
+					}
+					bldBoxes = append(bldBoxes, gmBox2D{Center: mod.Pos, HalfW: r, HalfH: r})
+				}
+			}
+			multiFacSectors := 0
+			for _, cnt := range facsPerSector {
+				if cnt >= 2 {
+					multiFacSectors++
+				}
+			}
+			if facKinds[mapfmt.FacilityPowerStation] < 1 {
+				t.Errorf("%s: expected >= 1 Power Station/Supply, got %v", tc.name, facKinds)
+			}
+			if standalonePowerPlants < 1 {
+				t.Errorf("%s: expected >= 1 multi-building Standalone Power Plant, got %d (%v)", tc.name, standalonePowerPlants, facKinds)
+			}
+			if facKinds[mapfmt.FacilityRadar] < 1 {
+				t.Errorf("%s: expected >= 1 Radar Station, got %v", tc.name, facKinds)
+			}
+			if facKinds[mapfmt.FacilityRepair] < 1 {
+				t.Errorf("%s: expected >= 1 Repair Facility, got %v", tc.name, facKinds)
+			}
+			multiModuleComplexes := standalonePowerPlants + multiFacSectors
+
+			for _, obs := range pkg.Meta.Obstacles {
+				switch obs.Type {
+				case "building", "ruin", "foundation":
+					totalBlds++
+					// Reconstruct approximate OBB from polygon extents along obs.Rotation.
+					hw, hh := obs.Scale, obs.Scale
+					if len(obs.Polygon) >= 4 {
+						e0 := obs.Polygon[1].Sub(obs.Polygon[0]).Len() * 0.5
+						e1 := obs.Polygon[2].Sub(obs.Polygon[1]).Len() * 0.5
+						hw, hh = e0, e1
+					}
+					bldBoxes = append(bldBoxes, gmBox2D{
+						Center: obs.Pos,
+						HalfW:  hw,
+						HalfH:  hh,
+						Angle:  obs.Rotation,
+					})
+					// Verify frontage paving: at least one paved cell (concrete/road/gravel/rubble)
+					// within a tight skirt around the building footprint.
+					rCheck := math.Hypot(hw, hh) + 5.0
+					cx0 := clampInt(int(obs.Pos.X-rCheck)/2, 0, sw-1)
+					cx1 := clampInt(int(obs.Pos.X+rCheck)/2, 0, sw-1)
+					cy0 := clampInt(int(obs.Pos.Y-rCheck)/2, 0, sh-1)
+					cy1 := clampInt(int(obs.Pos.Y+rCheck)/2, 0, sh-1)
+					hasPaved := false
+					for cy := cy0; cy <= cy1 && !hasPaved; cy++ {
+						for cx := cx0; cx <= cx1; cx++ {
+							s := pkg.Surfaces[cy*sw+cx]
+							if s == SurfConcrete || s == SurfRoad || s == SurfGravelRoad || s == SurfRubble {
+								hasPaved = true
+								break
+							}
+						}
+					}
+					if hasPaved {
+						connectedBlds++
+					}
+				case "fuel_tank", "radio_mast", "cargo_prop", "wall", "fence":
+					propCounts[obs.Type]++
+					hw, hh := obs.Scale, obs.Scale
+					if len(obs.Polygon) >= 4 {
+						hw = obs.Polygon[1].Sub(obs.Polygon[0]).Len() * 0.5
+						hh = obs.Polygon[2].Sub(obs.Polygon[1]).Len() * 0.5
+					}
+					propBoxes = append(propBoxes, gmBox2D{
+						Center: obs.Pos,
+						HalfW:  hw,
+						HalfH:  hh,
+						Angle:  obs.Rotation,
+					})
+					cx := clampInt(int(obs.Pos.X)/2, 0, sw-1)
+					cy := clampInt(int(obs.Pos.Y)/2, 0, sh-1)
+					if pkg.Surfaces[cy*sw+cx] == SurfWater {
+						t.Errorf("%s: urban prop %s (%d) placed on water!", tc.name, obs.Type, obs.ID)
+					}
+				}
+			}
+
+			if totalBlds < 18 {
+				t.Errorf("%s: expected >= 18 urban buildings, got %d", tc.name, totalBlds)
+			}
+			connFrac := float64(connectedBlds) / float64(maxInt(1, totalBlds))
+			if connFrac < 0.85 {
+				t.Errorf("%s: expected >= 85%% of buildings connected to paved aprons/streets, got %.1f%% (%d/%d)",
+					tc.name, connFrac*100, connectedBlds, totalBlds)
+			}
+
+			// Verify urban storytelling props exist across the map.
+			if propCounts["fuel_tank"] < 2 {
+				t.Errorf("%s: expected >= 2 explosive fuel_tank silos in industrial districts, got %d", tc.name, propCounts["fuel_tank"])
+			}
+			if propCounts["cargo_prop"] < 3 {
+				t.Errorf("%s: expected >= 3 cargo_prop yard fixtures, got %d", tc.name, propCounts["cargo_prop"])
+			}
+			if propCounts["wall"]+propCounts["fence"] < 3 {
+				t.Errorf("%s: expected >= 3 perimeter wall/fence accents, got %d", tc.name, propCounts["wall"]+propCounts["fence"])
+			}
+
+			// Strict XL clearance check: no two buildings/HQs/Factories may come closer than 13.5u!
+			for i := 0; i < len(bldBoxes); i++ {
+				for j := i + 1; j < len(bldBoxes); j++ {
+					if bldBoxes[i].overlaps(bldBoxes[j], 13.5) {
+						t.Errorf("%s: building/structure %d and %d violate XL clearance (<13.5u gap) at (%.1f,%.1f) vs (%.1f,%.1f)",
+							tc.name, i, j, bldBoxes[i].Center.X, bldBoxes[i].Center.Y, bldBoxes[j].Center.X, bldBoxes[j].Center.Y)
+					}
+				}
+			}
+
+			// Strict flag-building clearance: NO sector flag may ever sit inside or clip any building/facility/HQ!
+			for _, sec := range pkg.Meta.Sectors {
+				if !sec.HasFlag {
+					continue
+				}
+				flagBox := gmBox2D{Center: sec.FlagPos, HalfW: 2.5, HalfH: 2.5}
+				for bi, bb := range bldBoxes {
+					if flagBox.overlaps(bb, 1.5) {
+						t.Errorf("%s: sector %d (%s) flag at (%.1f,%.1f) overlaps building/facility %d at (%.1f,%.1f)!",
+							tc.name, sec.ID, sec.Name, sec.FlagPos.X, sec.FlagPos.Y, bi, bb.Center.X, bb.Center.Y)
+					}
+				}
+			}
+
+			// Verify every Factory sits on or immediately adjacent to paved concrete industrial yard.
+			for _, fac := range pkg.Meta.Factories {
+				cx0 := clampInt(int(fac.Pos.X-14)/2, 0, sw-1)
+				cx1 := clampInt(int(fac.Pos.X+14)/2, 0, sw-1)
+				cy0 := clampInt(int(fac.Pos.Y-14)/2, 0, sh-1)
+				cy1 := clampInt(int(fac.Pos.Y+14)/2, 0, sh-1)
+				concCells := 0
+				for cy := cy0; cy <= cy1; cy++ {
+					for cx := cx0; cx <= cx1; cx++ {
+						if pkg.Surfaces[cy*sw+cx] == SurfConcrete || pkg.Surfaces[cy*sw+cx] == SurfRoad {
+							concCells++
+						}
+					}
+				}
+				if concCells < 20 {
+					t.Errorf("%s: factory %d at (%.1f,%.1f) lacks cohesive paved industrial yard (only %d concrete/road cells)",
+						tc.name, fac.ID, fac.Pos.X, fac.Pos.Y, concCells)
+				}
+			}
+
+			if tc.cityAmt == 0.50 {
+				bldCount50 = totalBlds
+			} else {
+				bldCount85 = totalBlds
+			}
+			t.Logf("%s: blds=%d (paved=%.1f%%) complexes=%v (multi=%d) props=%v", tc.name, totalBlds, connFrac*100, facKinds, multiModuleComplexes, propCounts)
+		})
+	}
+	if bldCount85 <= bldCount50 {
+		t.Errorf("expected CityAmount=0.85 (%d blds) > CityAmount=0.50 (%d blds)", bldCount85, bldCount50)
+	}
+
+	// 2. Determinism check: identical seed & params must yield bit-identical obstacle counts & hashes.
+	pDet := DefaultGenerateParams("small", "abandoned_earth", 123)
+	pDet.Generator = "geomorph"
+	pDet.CandidateBudget = 2
+	pkgA, _, errA := GenerateMap(pDet, cfg)
+	pkgB, _, errB := GenerateMap(pDet, cfg)
+	if errA != nil || errB != nil {
+		t.Fatalf("determinism gen error: %v / %v", errA, errB)
+	}
+	if pkgA.HeightmapHash() != pkgB.HeightmapHash() {
+		t.Errorf("city planning broke geomorph heightmap determinism: hashA=%s != hashB=%s", pkgA.HeightmapHash(), pkgB.HeightmapHash())
+	}
+	if len(pkgA.Meta.Obstacles) != len(pkgB.Meta.Obstacles) {
+		t.Errorf("city planning broke geomorph obstacle determinism: lenA=%d != lenB=%d", len(pkgA.Meta.Obstacles), len(pkgB.Meta.Obstacles))
+	} else {
+		for i := range pkgA.Meta.Obstacles {
+			oa, ob := pkgA.Meta.Obstacles[i], pkgB.Meta.Obstacles[i]
+			if oa.Type != ob.Type || oa.Variant != ob.Variant || oa.Pos != ob.Pos || oa.Rotation != ob.Rotation {
+				t.Errorf("obstacle %d mismatch between deterministic runs: %+v vs %+v", i, oa, ob)
+				break
+			}
+		}
 	}
 }

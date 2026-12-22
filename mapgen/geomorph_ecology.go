@@ -109,6 +109,9 @@ func buildGeomorphEcology(
 	for _, b := range st.BuildingBoxes {
 		solidHash.add(b.Center, b.radius()+2.0)
 	}
+	for _, pb := range st.PropBoxes {
+		solidHash.add(pb.Center, pb.radius()+1.5)
+	}
 	for _, prot := range st.Protected {
 		solidHash.add(prot.Center, prot.radius())
 	}
@@ -1003,13 +1006,21 @@ func (eco *gmEcology) placeTreesAndForestFloor(
 				if treeHash.collides(pos, 0.85, 3.5) {
 					continue
 				}
-				// Exact OBB check against all buildings so the sapling hugs the wall without intersecting it.
+				// Exact OBB check against all buildings and urban props so the sapling hugs walls without intersecting.
 				sapBox := gmBox2D{Center: pos, HalfW: 1.0, HalfH: 1.0}
 				hitsBld := false
 				for _, bb := range st.BuildingBoxes {
 					if sapBox.overlaps(bb, 1.0) {
 						hitsBld = true
 						break
+					}
+				}
+				if !hitsBld {
+					for _, pb := range st.PropBoxes {
+						if sapBox.overlaps(pb, 1.0) {
+							hitsBld = true
+							break
+						}
 					}
 				}
 				if hitsBld {

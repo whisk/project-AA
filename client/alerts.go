@@ -95,11 +95,11 @@ func (am *alertManager) Ingest(events []sim.SimEvent, playerTeam int, spectator 
 
 func alertAllowedByFilter(kind string, f AlertSettings) bool {
 	switch kind {
-	case "under_attack":
+	case "under_attack", "radar_contact":
 		return f.UnderAttack
 	case "sector_captured", "sector_lost":
 		return f.Sectors
-	case "defence_destroyed", "bridge_destroyed":
+	case "defence_destroyed", "bridge_destroyed", "facility_module_collapsed", "facility_module_rebuilt":
 		return f.Structures
 	case "domination_started":
 		return f.Domination
@@ -114,11 +114,13 @@ func alertColorFor(ev sim.SimEvent, playerTeam int) rl.Color {
 	switch ev.Kind {
 	case "under_attack":
 		return rl.NewColor(246, 86, 78, 255)
-	case "sector_captured":
+	case "radar_contact":
+		return rl.NewColor(72, 224, 252, 255)
+	case "sector_captured", "facility_module_rebuilt":
 		return rl.NewColor(84, 224, 142, 255)
 	case "sector_lost":
 		return rl.NewColor(248, 166, 62, 255)
-	case "defence_destroyed", "bridge_destroyed":
+	case "defence_destroyed", "bridge_destroyed", "facility_module_collapsed":
 		return rl.NewColor(250, 128, 66, 255)
 	case "domination_started":
 		if ev.Team == playerTeam {
@@ -210,10 +212,6 @@ func (am *alertManager) DrawFeed(ctx *ui.Context, cam *Camera, topY float32) {
 		if rem := a.MaxAge - a.Age; rem < 1.2 {
 			alphaFrac = vec.Clamp(rem/1.2, 0, 1)
 		}
-		alpha := uint8(math.Round(228 * alphaFrac))
-		if alpha < 12 {
-			continue
-		}
 		txtW := ui.MeasureTextBold(a.Text, ctx.FontSize(12)).X
 		w := txtW + ctx.S(26)
 		if w > maxW {
@@ -224,25 +222,7 @@ func (am *alertManager) DrawFeed(ctx *ui.Context, cam *Camera, topY float32) {
 		}
 		row := col.CutTop(24)
 		r := ui.R(row.X, row.Y, w, row.H)
-		hover := r.Contains(ctx.MouseX, ctx.MouseY)
-		if hover {
-			ctx.ConsumedMouse = true
-			alpha = 246
-		}
-		bg := rl.NewColor(14, 20, 28, alpha)
-		if hover {
-			bg = rl.NewColor(26, 38, 52, alpha)
-		}
-		barCol := rl.NewColor(a.Color.R, a.Color.G, a.Color.B, alpha)
-		border := rl.NewColor(a.Color.R, a.Color.G, a.Color.B, uint8(math.Round(float64(alpha)*0.75)))
-		rl.DrawRectangle(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), bg)
-		rl.DrawRectangle(int32(r.X), int32(r.Y), int32(ctx.S(4)), int32(r.H), barCol)
-		rl.DrawRectangleLines(int32(r.X), int32(r.Y), int32(r.W), int32(r.H), border)
-
-		txtCol := rl.NewColor(238, 244, 252, alpha)
-		ctx.BoldLabel(r.X+ctx.S(10), r.Y+ctx.S(5), a.Text, 12, txtCol)
-
-		if hover && ctx.MousePressed && cam != nil && (a.Pos.X != 0 || a.Pos.Y != 0) {
+		if clicked, _ := ctx.ToastItem(r, a.Text, a.Color, float32(alphaFrac)); clicked && cam != nil && (a.Pos.X != 0 || a.Pos.Y != 0) {
 			cam.X = a.Pos.X
 			cam.Y = a.Pos.Y
 			cam.Clamp()

@@ -2,7 +2,7 @@ package models
 
 import rl "github.com/gen2brain/raylib-go/raylib"
 
-// Nine non-residential commercial/industrial archetypes shared across all 3 structural stages:
+// Thirteen non-residential commercial/industrial archetypes shared across all 3 structural stages:
 //   0: Precast Concrete Office Block
 //   1: Wide-Span Industrial Hangar
 //   2: Sawtooth Factory Plant
@@ -12,12 +12,16 @@ import rl "github.com/gen2brain/raylib-go/raylib"
 //   6: Long Logistics Warehouse / Freight Hall (elongated footprint)
 //   7: L-Shaped Industrial Wing / Admin Complex (L-shaped courtyard footprint)
 //   8: Cross-Shaped (+) Research / Command Facility (cruciform footprint)
+//   9: Mega Logistics Distribution Hall (large 28u x 16u landmark)
+//  10: Heavy Industrial Foundry / Steelworks (large 30u x 19u landmark with twin stacks)
+//  11: Twin-Tower Commercial / Research Complex (large 24u x 22u high-rise landmark)
+//  12: Courtyard Civic / Administrative Block (large 26u x 24u U-shaped landmark)
 //
 // Each archetype uses unit-normalized coordinates: X,Z in [-0.5, 0.5], Y in [0, 1.0],
 // with literal per-vertex weathered concrete, oxidized steel, dark glass/interior, and green
 // ivy/moss colors (alpha = 0) so building -> ruin -> foundation transitions stay seamless.
 
-const NumBuildingArchetypes = 9
+const NumBuildingArchetypes = 13
 
 func init() {
 	Register(Spec{
@@ -114,8 +118,16 @@ func buildIndustrialArchetype(archetype, stage int) rl.Mesh {
 		addLongWarehouse(&mb, stage)
 	case 7:
 		addLShapedComplex(&mb, stage)
-	default:
+	case 8:
 		addCrossShapedFacility(&mb, stage)
+	case 9:
+		addMegaLogisticsHall(&mb, stage)
+	case 10:
+		addHeavyFoundry(&mb, stage)
+	case 11:
+		addTwinTowerComplex(&mb, stage)
+	default:
+		addCourtyardCivicBlock(&mb, stage)
 	}
 	return mb.Upload()
 }
@@ -615,5 +627,178 @@ func addCrossShapedFacility(mb *MeshBuilder, stage int) {
 		addRubbleHeap(mb, 0.18, -0.06, 0.30, 0.28, 0.28, colRubbleTone)
 		addIvyClump(mb, -0.26, 0.18, 0.26, 0.26, 0.14, 0.26)
 		addIvyClump(mb, 0.26, 0.18, 0.26, 0.26, 0.14, 0.26)
+	}
+}
+
+// -------------------------------------------------------------------------
+// Archetype 9: Mega Logistics Distribution Hall (large 28u x 16u landmark)
+// -------------------------------------------------------------------------
+func addMegaLogisticsHall(mb *MeshBuilder, stage int) {
+	mb.AddBox(0, 0.04, 0, 0.98, 0.08, 0.98, colConcSlab)
+
+	switch stage {
+	case 0:
+		// Twin-span freight depot with recessed loading docks along both long sides
+		mb.AddBox(0, 0.40, 0, 0.94, 0.68, 0.84, colConcMid)
+		// Loading dock bays along north/south facades
+		for _, sx := range []float64{-0.36, -0.18, 0.0, 0.18, 0.36} {
+			mb.AddBox(sx, 0.26, 0.44, 0.10, 0.36, 0.06, colGlassDark)
+			mb.AddBox(sx, 0.26, -0.44, 0.10, 0.36, 0.06, colGlassDark)
+		}
+		// Double-pitched ribbed metal roof + central clerestory spine + rooftop HVAC banks
+		mb.AddBox(0, 0.78, -0.20, 0.92, 0.12, 0.36, colRoofMetal)
+		mb.AddBox(0, 0.78, +0.20, 0.92, 0.12, 0.36, colRoofMetal)
+		mb.AddBox(0, 0.88, 0, 0.88, 0.14, 0.18, colConcLight)
+		for _, sx := range []float64{-0.30, 0.0, 0.30} {
+			mb.AddBox(sx, 0.95, 0, 0.12, 0.08, 0.26, colRustSteel)
+		}
+		// End dispatch office mezzanine
+		mb.AddBox(-0.40, 0.56, 0, 0.16, 0.78, 0.88, colConcLight)
+		addIvyClump(mb, 0.44, 0.28, 0.38, 0.10, 0.42, 0.18)
+
+	case 1:
+		mb.AddBox(-0.22, 0.38, 0, 0.50, 0.64, 0.82, colConcMid)
+		mb.AddBox(-0.22, 0.74, -0.18, 0.48, 0.10, 0.36, colRoofMetal)
+		mb.AddBox(0.28, 0.20, -0.38, 0.40, 0.32, 0.08, colConcLight)
+		mb.AddBox(0.24, 0.42, 0.10, 0.42, 0.06, 0.08, colRustSteel)
+		addRubbleHeap(mb, 0.22, 0.08, 0.46, 0.56, 0.32, colRubbleTone)
+		addIvyClump(mb, 0.30, 0.18, -0.24, 0.24, 0.20, 0.24)
+
+	default:
+		mb.AddBox(0, 0.14, 0, 0.96, 0.22, 0.92, colConcSlab)
+		for _, sx := range []float64{-0.36, -0.12, 0.12, 0.36} {
+			mb.AddBox(sx, 0.34, -0.38, 0.08, 0.26, 0.08, colConcMid)
+			mb.AddBox(sx, 0.34, +0.38, 0.08, 0.26, 0.08, colConcMid)
+		}
+		addRubbleHeap(mb, 0.12, 0.06, 0.40, 0.42, 0.28, colRubbleTone)
+		addIvyClump(mb, -0.28, 0.22, 0.26, 0.24, 0.14, 0.24)
+	}
+}
+
+// -------------------------------------------------------------------------
+// Archetype 10: Heavy Industrial Foundry / Steelworks (large 30u x 19u landmark)
+// -------------------------------------------------------------------------
+func addHeavyFoundry(mb *MeshBuilder, stage int) {
+	mb.AddBox(0, 0.04, 0, 0.98, 0.08, 0.98, colConcSlab)
+
+	switch stage {
+	case 0:
+		// Massive main furnace hall + stepped side rolling-mill nave
+		mb.AddBox(-0.08, 0.38, -0.06, 0.76, 0.66, 0.72, colConcDark)
+		mb.AddBox(0.32, 0.28, 0.14, 0.30, 0.46, 0.64, colConcMid)
+		// Sawtooth / monitor roof ridges with dark industrial clerestory glazing
+		for _, sx := range []float64{-0.32, -0.08, 0.16} {
+			mb.AddBox(sx, 0.76, -0.06, 0.18, 0.16, 0.68, colRoofMetal)
+			mb.AddBox(sx+0.06, 0.76, -0.06, 0.06, 0.12, 0.66, colGlassDark)
+		}
+		// Twin tall industrial blast stacks + overhead slag/coal hopper
+		mb.AddCylinder(-0.34, 0.30, 1.00, 0.36, 0.075, 0.055, 10, colRustSteel)
+		mb.AddCylinder(-0.14, 0.30, 0.96, 0.36, 0.075, 0.055, 10, colRustDark)
+		mb.AddBox(0.32, 0.56, 0.14, 0.24, 0.14, 0.52, colRustSteel)
+		addIvyClump(mb, -0.44, 0.22, -0.38, 0.12, 0.34, 0.20)
+
+	case 1:
+		mb.AddBox(-0.18, 0.36, -0.10, 0.52, 0.60, 0.64, colConcDark)
+		mb.AddCylinder(-0.34, 0.25, 0.72, 0.36, 0.075, 0.060, 10, colRustSteel)
+		mb.AddBox(0.28, 0.20, 0.16, 0.32, 0.30, 0.52, colConcMid)
+		addRubbleHeap(mb, 0.18, -0.12, 0.44, 0.44, 0.34, colRubbleTone)
+		addIvyClump(mb, 0.24, 0.16, 0.28, 0.24, 0.20, 0.24)
+
+	default:
+		mb.AddBox(0, 0.14, 0, 0.96, 0.22, 0.92, colConcSlab)
+		mb.AddBox(-0.22, 0.30, -0.12, 0.42, 0.24, 0.48, colConcDark)
+		mb.AddCylinder(-0.34, 0.18, 0.42, 0.36, 0.08, 0.07, 10, colRustDark)
+		addRubbleHeap(mb, 0.16, 0.08, 0.42, 0.40, 0.30, colRubbleTone)
+	}
+}
+
+// -------------------------------------------------------------------------
+// Archetype 11: Twin-Tower Commercial / Research Complex (large 24u x 22u high-rise)
+// -------------------------------------------------------------------------
+func addTwinTowerComplex(mb *MeshBuilder, stage int) {
+	mb.AddBox(0, 0.04, 0, 0.98, 0.08, 0.98, colConcSlab)
+
+	switch stage {
+	case 0:
+		// Shared 2-story brutalist concrete podium uniting twin offset high-rise towers
+		mb.AddBox(0, 0.18, 0, 0.92, 0.24, 0.92, colConcMid)
+		mb.AddBox(0, 0.24, 0, 0.94, 0.06, 0.94, colConcLight)
+		// West taller tower
+		mb.AddBox(-0.24, 0.60, -0.06, 0.38, 0.72, 0.68, colGlassDark)
+		for _, fy := range []float64{0.34, 0.52, 0.70, 0.88} {
+			mb.AddBox(-0.24, fy, -0.06, 0.42, 0.07, 0.72, colConcLight)
+		}
+		mb.AddBox(-0.24, 0.96, -0.06, 0.34, 0.06, 0.60, colRoofTar)
+		// East slightly stepped companion tower + skybridge link
+		mb.AddBox(0.24, 0.52, 0.08, 0.38, 0.56, 0.64, colGlassDark)
+		for _, fy := range []float64{0.34, 0.52, 0.70} {
+			mb.AddBox(0.24, fy, 0.08, 0.42, 0.07, 0.68, colConcLight)
+		}
+		mb.AddBox(0.24, 0.80, 0.08, 0.34, 0.05, 0.56, colRoofTar)
+		// Elevated skybridge connecting both towers!
+		mb.AddBox(0.0, 0.56, 0.0, 0.18, 0.12, 0.24, colConcMid)
+		addIvyClump(mb, 0.38, 0.22, -0.36, 0.18, 0.24, 0.18)
+
+	case 1:
+		mb.AddBox(0, 0.16, 0, 0.92, 0.20, 0.90, colConcMid)
+		// Surviving west tower core (top collapsed)
+		mb.AddBox(-0.24, 0.48, -0.06, 0.38, 0.52, 0.64, colGlassDark)
+		for _, fy := range []float64{0.34, 0.54, 0.70} {
+			mb.AddBox(-0.24, fy, -0.06, 0.42, 0.06, 0.68, colConcLight)
+		}
+		// Collapsed east tower mound + dangling steel girders
+		mb.AddBox(0.26, 0.28, 0.08, 0.34, 0.22, 0.52, colConcDark)
+		mb.AddBox(0.04, 0.54, 0.0, 0.24, 0.05, 0.12, colRustSteel)
+		addRubbleHeap(mb, 0.22, 0.06, 0.44, 0.48, 0.34, colRubbleTone)
+		addIvyClump(mb, -0.40, 0.26, 0.30, 0.14, 0.32, 0.20)
+
+	default:
+		mb.AddBox(0, 0.14, 0, 0.94, 0.22, 0.94, colConcSlab)
+		mb.AddBox(-0.24, 0.30, -0.06, 0.36, 0.22, 0.58, colConcMid)
+		addRubbleHeap(mb, 0.20, 0.08, 0.40, 0.42, 0.28, colRubbleTone)
+		addIvyClump(mb, 0.24, 0.22, -0.26, 0.24, 0.14, 0.24)
+	}
+}
+
+// -------------------------------------------------------------------------
+// Archetype 12: Courtyard Civic / Administrative Block (large 26u x 24u U-shape)
+// -------------------------------------------------------------------------
+func addCourtyardCivicBlock(mb *MeshBuilder, stage int) {
+	// Grand U-shaped civic plinth enclosing a central open courtyard facing +X!
+	mb.AddBox(-0.28, 0.04, 0, 0.42, 0.08, 0.96, colConcSlab)
+	mb.AddBox(0.14, 0.04, -0.32, 0.68, 0.08, 0.34, colConcSlab)
+	mb.AddBox(0.14, 0.04, +0.32, 0.68, 0.08, 0.34, colConcSlab)
+
+	switch stage {
+	case 0:
+		// Main West spine (taller 4-story civic hall)
+		mb.AddBox(-0.28, 0.46, 0, 0.36, 0.80, 0.92, colConcMid)
+		mb.AddBox(-0.28, 0.56, 0, 0.38, 0.14, 0.84, colGlassDark)
+		mb.AddBox(-0.28, 0.88, 0, 0.38, 0.06, 0.94, colConcLight)
+		mb.AddBox(-0.28, 0.93, 0, 0.30, 0.04, 0.82, colRoofTar)
+		// Twin North & South wings enclosing a reclaimed green courtyard
+		for _, sz := range []float64{-0.32, +0.32} {
+			mb.AddBox(0.14, 0.36, sz, 0.64, 0.60, 0.28, colConcMid)
+			mb.AddBox(0.14, 0.42, sz, 0.60, 0.12, 0.30, colGlassDark)
+			mb.AddBox(0.14, 0.68, sz, 0.66, 0.06, 0.30, colConcLight)
+			mb.AddBox(0.14, 0.73, sz, 0.58, 0.04, 0.22, colRoofTar)
+		}
+		// Reclaimed overgrown inner courtyard plaza
+		addIvyClump(mb, 0.16, 0.09, 0.0, 0.42, 0.14, 0.26)
+
+	case 1:
+		// West spine + North wing standing; South wing shattered into rubble
+		mb.AddBox(-0.28, 0.44, 0, 0.36, 0.74, 0.88, colConcMid)
+		mb.AddBox(0.14, 0.34, -0.32, 0.60, 0.54, 0.28, colConcMid)
+		mb.AddBox(0.16, 0.18, 0.32, 0.54, 0.24, 0.26, colConcDark)
+		addRubbleHeap(mb, 0.14, 0.28, 0.44, 0.34, 0.30, colRubbleTone)
+		addIvyClump(mb, 0.16, 0.12, 0.0, 0.44, 0.18, 0.30)
+
+	default:
+		mb.AddBox(-0.28, 0.14, 0, 0.40, 0.22, 0.94, colConcSlab)
+		mb.AddBox(0.14, 0.14, -0.32, 0.66, 0.22, 0.32, colConcSlab)
+		mb.AddBox(0.14, 0.14, +0.32, 0.66, 0.22, 0.32, colConcSlab)
+		addRubbleHeap(mb, -0.22, 0.10, 0.32, 0.38, 0.28, colRubbleTone)
+		addIvyClump(mb, 0.16, 0.14, 0.0, 0.44, 0.16, 0.28)
 	}
 }

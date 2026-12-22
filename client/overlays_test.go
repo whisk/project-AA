@@ -458,3 +458,52 @@ func TestDeployBarDominationBannerAndDefenceToggle(t *testing.T) {
 		t.Fatalf("expected ready MLRS Line2 to show Setup: 3.0s, got %q", infoReady.Line2)
 	}
 }
+
+func TestFacilityComplexUIHelpers(t *testing.T) {
+	gd, err := data.LoadEmbedded()
+	if err != nil {
+		t.Fatalf("LoadEmbedded: %v", err)
+	}
+
+	if got := shortUnitLabel("engineer", "fallback"); got != "Engineer" {
+		t.Errorf("shortUnitLabel(engineer) = %q, want Engineer", got)
+	}
+	if got := queueAbbrev("engineer"); got != "ENG" {
+		t.Errorf("queueAbbrev(engineer) = %q, want ENG", got)
+	}
+
+	// 1. collectIdleFactories deduplicates 3 sibling halls into 1 logical idle factory and excludes offline 0/2 complexes.
+	snaps := []sim.UnitSnapshot{
+		{ID: 10, Kind: sim.EntityStructure, Team: 0, TypeKey: "factory", IsFactory: true, FacilityID: 7, FacilityAlive: 2, FacilityTotal: 3},
+		{ID: 11, Kind: sim.EntityStructure, Team: 0, TypeKey: "factory", IsFactory: true, FacilityID: 7, FacilityAlive: 2, FacilityTotal: 3},
+		{ID: 12, Kind: sim.EntityStructure, Team: 0, TypeKey: "factory", IsFactory: true, FacilityID: 7, FacilityAlive: 2, FacilityTotal: 3, Collapsed: true},
+		{ID: 20, Kind: sim.EntityStructure, Team: 0, TypeKey: "robot_factory", IsFactory: true, FacilityID: 8, FacilityAlive: 0, FacilityTotal: 2, Collapsed: true},
+		{ID: 21, Kind: sim.EntityStructure, Team: 0, TypeKey: "robot_factory", IsFactory: true, FacilityID: 8, FacilityAlive: 0, FacilityTotal: 2, Collapsed: true},
+	}
+	idleFacs := collectIdleFactories(snaps, 0)
+	if len(idleFacs) != 1 || idleFacs[0].ID != 10 {
+		t.Fatalf("collectIdleFactories = %+v, want single representative ID 10", idleFacs)
+	}
+
+	// 2. cycleIdleFactory selects the individual representative factory building cleanly.
+	var hud hudState
+	sel := newSelectionState()
+	hud.cycleIdleFactory(idleFacs, snaps, sel, nil)
+	if !sel.selected[10] || len(sel.selected) != 1 {
+		t.Fatalf("cycleIdleFactory should select individual factory ID 10, got %v", sel.selected)
+	}
+
+	// 3. Unified complex inspector card summarizes intact + collapsed/rebuilding modules.
+	powerSel := []*sim.UnitSnapshot{
+		{ID: 30, Kind: sim.EntityStructure, Team: 0, TypeKey: "power_generator", HP: 400, MaxHP: 400, FacilityID: 3, FacilityAlive: 2, FacilityTotal: 3, FacilityEfficiency: 0.67},
+		{ID: 31, Kind: sim.EntityStructure, Team: 0, TypeKey: "power_generator", HP: 200, MaxHP: 400, FacilityID: 3, FacilityAlive: 2, FacilityTotal: 3, FacilityEfficiency: 0.67},
+		{ID: 32, Kind: sim.EntityStructure, Team: 0, TypeKey: "power_cooling_tower", HP: 180, MaxHP: 450, Collapsed: true, FacilityID: 3, FacilityAlive: 2, FacilityTotal: 3, FacilityEfficiency: 0.67},
+	}
+	cInfo, ok := buildFacilityComplexTooltipInfo(powerSel, nil, gd, 0)
+	if !ok {
+		t.Fatalf("expected buildFacilityComplexTooltipInfo to recognize single complex")
+	}
+	if !strings.Contains(cInfo.Line2, "Turbine 100%") || !strings.Contains(cInfo.Line2, "Turbine 50%") || !strings.Contains(cInfo.Line2, "Cooling REBUILD 40%") {
+		t.Fatalf("unexpected complex module breakdown Line2: %q", cInfo.Line2)
+	}
+}

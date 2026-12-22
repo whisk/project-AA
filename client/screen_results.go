@@ -116,9 +116,7 @@ func (st *resultsScreenState) draw(
 	}
 
 	// 3. Footer actions (opaque strip + divider + equal-width declarative ActionRow)
-	divY := footerR.Y - ctx.S(4)
-	rl.DrawRectangle(int32(panel.X+1), int32(divY), int32(panel.W-2), int32(panel.Y+panel.H-divY-1), rl.NewColor(14, 18, 25, 250))
-	rl.DrawLine(int32(inner.X), int32(divY), int32(inner.X+inner.W), int32(divY), ctx.Style.PanelBorder)
+	ctx.FooterBar(panel, inner, footerR, 4)
 
 	action := resultsActionNone
 	ctx.ActionRow(ui.R(footerR.X, footerR.Y+ctx.S(3), footerR.W, ctx.S(32)), 8,
@@ -214,7 +212,7 @@ func (st *resultsScreenState) drawSummaryTab(ctx *ui.Context, gd *data.GameData,
 				continue
 			}
 			if idx%2 == 1 {
-				rl.DrawRectangle(int32(rr.X), int32(rr.Y), int32(rr.W), int32(rr.H), rl.NewColor(20, 28, 38, 130))
+				ctx.Box(rr, ctx.Style.RowAltBg, rl.Blank)
 			}
 			cells := ctx.SplitCols(rr, 8, 0.54, 0.23, 0.23)
 			ctx.UnitIcon(ui.R(cells[0].X+ctx.S(3), cells[0].Y+ctx.S(2), ctx.S(22), ctx.S(22)), k, accent)

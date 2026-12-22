@@ -51,9 +51,9 @@ func drawHelpPanel(ctx *ui.Context, sandbox bool, km *Keymap) {
 		{
 			title: "SELECTION & ORDERS",
 			rows: []helpRow{
-				{"Left-Click / Drag", "Select unit, HQ/Factory, or box-select squad"},
+				{"Left-Click / Drag", "Select unit, Facility complex, or box-select squad"},
 				{"Double-Click Unit", "Select all on-screen units of same type"},
-				{"Right-Click", "Move / Attack enemy / Set factory rally point"},
+				{"Right-Click", "Move / Attack / Repair (Engineer) / Set rally"},
 				{"Alt + Right-Click", "Full-speed move (no group speed match)"},
 				{fmt.Sprintf("%s / %s / %s / %s / %s", km.Label(ActionAttackMove), km.Label(ActionPatrol), km.Label(ActionAttackGround), km.Label(ActionStop), km.Label(ActionHoldPosition)), "Attack-Move / Patrol / Attack-Ground / Stop / Hold"},
 				{fmt.Sprintf("%s / %s", km.Label(ActionBuildTurret), km.Label(ActionBuildHowitzer)), "Build Gun Turret / Build Howitzer"},

@@ -50,6 +50,11 @@ func TestNewArtilleryAndObstacleSpecsRegistered(t *testing.T) {
 		{key: "wall", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
 		{key: "fence", category: models.CategoryObstacle, minRadius: 3.0, needHeight: true},
 		{key: "tank_trap", category: models.CategoryObstacle, minRadius: 1.0, needHeight: true},
+		{key: "power_generator", category: models.CategoryStructure, minRadius: 5.0},
+		{key: "power_cooling_tower", category: models.CategoryStructure, minRadius: 4.8},
+		{key: "radar_array", category: models.CategoryStructure, minRadius: 4.2},
+		{key: "radar_control", category: models.CategoryStructure, minRadius: 4.5},
+		{key: "repair_bay", category: models.CategoryStructure, minRadius: 4.8},
 	}
 
 	for _, tc := range want {

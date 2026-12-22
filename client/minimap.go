@@ -525,7 +525,20 @@ func (m *minimapWidget) Draw(
 		rl.DrawPoly(rl.NewVector2(fx, fy), 4, 2.5, 0, col)
 	}
 
-	// 2. Structures (HQs, Factories, Turrets) & living mobile units
+	// 1b. Active Radar Complex sweep circles on minimap
+	for _, rz := range view.RadarZones() {
+		rx, ry := m.worldToScreen(rz.Center.X, rz.Center.Y, inner)
+		radPx := float32(rz.Radius / math.Max(1.0, m.mapW) * float64(inner.W))
+		if radPx >= 3.0 {
+			c := rl.NewColor(72, 224, 252, 145)
+			if rz.Team == 1 {
+				c = rl.NewColor(255, 134, 128, 120)
+			}
+			rl.DrawCircleLines(int32(rx), int32(ry), radPx, c)
+		}
+	}
+
+	// 2. Structures (HQs, Factories, Power Stations, Radars, Repair Bays, Turrets) & living mobile units
 	gd := view.GameData()
 	for i := range snaps {
 		u := &snaps[i]
@@ -534,11 +547,23 @@ func (m *minimapWidget) Draw(
 		}
 		ux, uy := m.worldToScreen(u.Pos.X, u.Pos.Y, inner)
 		col := minimapTeamColor(u.Team)
+		if u.Collapsed {
+			col = rl.NewColor(112, 108, 104, 210)
+		}
 
 		if u.Kind == sim.EntityStructure {
 			if u.IsHQ {
 				rl.DrawRectangle(int32(ux-4), int32(uy-4), 8, 8, rl.White)
 				rl.DrawRectangle(int32(ux-3), int32(uy-3), 6, 6, col)
+			} else if u.FacilityKind == "power_station" {
+				rl.DrawRectangle(int32(ux-3), int32(uy-3), 6, 6, rl.NewColor(252, 212, 54, 240))
+				rl.DrawRectangle(int32(ux-2), int32(uy-2), 4, 4, col)
+			} else if u.FacilityKind == "radar" {
+				rl.DrawCircle(int32(ux), int32(uy), 3.4, rl.NewColor(72, 224, 252, 240))
+				rl.DrawCircle(int32(ux), int32(uy), 2.1, col)
+			} else if u.FacilityKind == "repair_facility" {
+				rl.DrawRectangle(int32(ux-3), int32(uy-3), 6, 6, rl.NewColor(72, 228, 124, 240))
+				rl.DrawRectangle(int32(ux-2), int32(uy-2), 4, 4, col)
 			} else if u.IsFactory {
 				if u.TypeKey == "robot_factory" {
 					rl.DrawRectangle(int32(ux-3), int32(uy-3), 6, 6, rl.NewColor(96, 226, 248, 240))
@@ -619,7 +644,7 @@ func (m *minimapWidget) Draw(
 	}
 
 	// Inner border + subtle mode badge in bottom-right corner
-	rl.DrawRectangleLines(int32(inner.X), int32(inner.Y), int32(inner.W), int32(inner.H), ctx.Style.PanelBorder)
+	ctx.Box(inner, rl.Blank, ctx.Style.PanelBorder)
 	if outer.Contains(ctx.MouseX, ctx.MouseY) {
 		ctx.ConsumedMouse = true
 		lbl := "[M] Large"

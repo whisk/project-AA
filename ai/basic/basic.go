@@ -179,20 +179,26 @@ func (a *AI) resolveConfigs(gd *data.GameData) (data.BasicAIMasteryConfig, data.
 }
 
 type worldSurvey struct {
-	myHQ         *sim.UnitSnapshot
-	enemyHQ      *sim.UnitSnapshot
-	myFactories  []*sim.UnitSnapshot
-	myUnits      []*sim.UnitSnapshot
-	myTurrets    []*sim.UnitSnapshot
-	enemyUnits   []*sim.UnitSnapshot
-	enemyStructs []*sim.UnitSnapshot
+	myHQ               *sim.UnitSnapshot
+	enemyHQ            *sim.UnitSnapshot
+	myFactories        []*sim.UnitSnapshot
+	myUnits            []*sim.UnitSnapshot
+	myEngineers        []*sim.UnitSnapshot
+	myTurrets          []*sim.UnitSnapshot
+	damagedFacilities  []*sim.UnitSnapshot
+	enemyUnits         []*sim.UnitSnapshot
+	enemyStructs       []*sim.UnitSnapshot
 
 	armyValue             float64
 	scoutCount            int
 	lightCount            int
+	engineerCount         int
 	turretsUnderConstruct int
 	turretsPerSector      map[int]int
 	factorySectorIDs      map[int]bool
+	powerSectorIDs        map[int]bool
+	radarSectorIDs        map[int]bool
+	repairSectorIDs       map[int]bool
 }
 
 // Step inspects the read-only sim.View and returns deterministic Commands for this tick.
@@ -253,11 +259,27 @@ func (a *AI) buildSurvey(snaps []sim.UnitSnapshot, ter *terrain.Terrain, gd *dat
 	s := worldSurvey{
 		turretsPerSector: make(map[int]int),
 		factorySectorIDs: make(map[int]bool),
+		powerSectorIDs:   make(map[int]bool),
+		radarSectorIDs:   make(map[int]bool),
+		repairSectorIDs:  make(map[int]bool),
 	}
 	for _, f := range ter.Meta.Factories {
 		s.factorySectorIDs[f.SectorID] = true
 	}
+	for _, fc := range ter.Meta.ResolvedFacilities() {
+		switch fc.Kind {
+		case "vehicle_factory", "robot_factory":
+			s.factorySectorIDs[fc.SectorID] = true
+		case "power_station":
+			s.powerSectorIDs[fc.SectorID] = true
+		case "radar":
+			s.radarSectorIDs[fc.SectorID] = true
+		case "repair_facility":
+			s.repairSectorIDs[fc.SectorID] = true
+		}
+	}
 
+	seenFacComplex := make(map[int]bool, 8)
 	for i := range snaps {
 		u := &snaps[i]
 		if !u.Kind.IsAlive() {
@@ -270,13 +292,25 @@ func (a *AI) buildSurvey(snaps []sim.UnitSnapshot, ter *terrain.Terrain, gd *dat
 				if u.IsHQ {
 					s.myHQ = u
 				}
+				if u.FacilityID > 0 && (u.Collapsed || (u.MaxHP > 0 && u.HP < u.MaxHP*0.85)) {
+					s.damagedFacilities = append(s.damagedFacilities, u)
+				}
 				if u.IsFactory {
+					// Deduplicate sibling modules of the same multi-building Factory complex so AI queues once per complex!
+					if u.FacilityID > 0 {
+						if seenFacComplex[u.FacilityID] || (u.FacilityAlive == 0 && u.FacilityTotal > 0) {
+							continue
+						}
+						seenFacComplex[u.FacilityID] = true
+					}
 					s.myFactories = append(s.myFactories, u)
 					for _, qk := range u.BuildQueue {
 						if qk == "scout_buggy" {
 							s.scoutCount++
 						} else if qk == "light_tank" {
 							s.lightCount++
+						} else if qk == "engineer" {
+							s.engineerCount++
 						}
 					}
 				}
@@ -289,6 +323,11 @@ func (a *AI) buildSurvey(snaps []sim.UnitSnapshot, ter *terrain.Terrain, gd *dat
 					s.turretsPerSector[secID]++
 				}
 			case sim.EntityVehicle:
+				if uDef.IsEngineer {
+					s.myEngineers = append(s.myEngineers, u)
+					s.engineerCount++
+					continue
+				}
 				s.myUnits = append(s.myUnits, u)
 				s.armyValue += uDef.Cost
 				switch u.TypeKey {
@@ -301,6 +340,9 @@ func (a *AI) buildSurvey(snaps []sim.UnitSnapshot, ter *terrain.Terrain, gd *dat
 		} else if u.Team >= 0 {
 			switch u.Kind {
 			case sim.EntityStructure:
+				if u.Collapsed && u.HP <= 0 {
+					continue
+				}
 				if u.IsHQ {
 					s.enemyHQ = u
 				}
@@ -313,6 +355,8 @@ func (a *AI) buildSurvey(snaps []sim.UnitSnapshot, ter *terrain.Terrain, gd *dat
 
 	sort.Slice(s.myFactories, func(i, j int) bool { return s.myFactories[i].ID < s.myFactories[j].ID })
 	sort.Slice(s.myUnits, func(i, j int) bool { return s.myUnits[i].ID < s.myUnits[j].ID })
+	sort.Slice(s.myEngineers, func(i, j int) bool { return s.myEngineers[i].ID < s.myEngineers[j].ID })
+	sort.Slice(s.damagedFacilities, func(i, j int) bool { return s.damagedFacilities[i].ID < s.damagedFacilities[j].ID })
 	sort.Slice(s.enemyUnits, func(i, j int) bool { return s.enemyUnits[i].ID < s.enemyUnits[j].ID })
 	return s
 }
@@ -445,10 +489,13 @@ func (a *AI) planProduction(
 			return facAllowed[key] && canQueue(key)
 		}
 
-		// Pick unit: prioritize having a fast scout_buggy while neutral flags exist, early light_tanks
-		// and grunts, then follow the mastery production cycle filtered to this factory's roster.
+		// Pick unit: build an Engineer if friendly facility modules are damaged/collapsed, prioritize a fast
+		// scout_buggy while neutral flags exist, early light_tanks, then follow the mastery production cycle.
 		var unitKey string
-		if s.scoutCount == 0 && (neutralFlags > 0 || tick < 1200) && canQueueAtFac("scout_buggy") {
+		if len(s.damagedFacilities) > 0 && s.engineerCount == 0 && canQueueAtFac("engineer") {
+			unitKey = "engineer"
+			s.engineerCount++
+		} else if s.scoutCount == 0 && (neutralFlags > 0 || tick < 1200) && canQueueAtFac("scout_buggy") {
 			unitKey = "scout_buggy"
 			s.scoutCount++
 		} else if tick < 900 && s.lightCount < 2 && canQueueAtFac("light_tank") {
@@ -673,8 +720,29 @@ func (a *AI) planArmyOrders(
 	mCfg data.BasicAIMasteryConfig,
 	aCfg data.BasicAIAggressionConfig,
 ) []sim.Command {
-	if len(s.myUnits) == 0 {
+	if len(s.myUnits) == 0 && len(s.myEngineers) == 0 {
 		return nil
+	}
+
+	// 0. Dispatch Engineers to repair/rebuild damaged or collapsed friendly facility modules!
+	var engCmds []sim.Command
+	if len(s.myEngineers) > 0 && len(s.damagedFacilities) > 0 {
+		for i, eng := range s.myEngineers {
+			tgt := s.damagedFacilities[i%len(s.damagedFacilities)]
+			if eng.Order.Kind != sim.OrderRepair || eng.Order.TargetUnitID != tgt.ID {
+				engCmds = append(engCmds, sim.Command{
+					Tick:         tick,
+					Player:       a.team,
+					Kind:         sim.CmdRepair,
+					UnitIDs:      []uint32{eng.ID},
+					Target:       tgt.Pos,
+					TargetUnitID: tgt.ID,
+				})
+			}
+		}
+	}
+	if len(s.myUnits) == 0 {
+		return engCmds
 	}
 
 	homeDefR := mCfg.HomeDefenseRadius
@@ -685,6 +753,7 @@ func (a *AI) planArmyOrders(
 
 	assigned := make(map[uint32]bool, len(s.myUnits))
 	var cmds []sim.Command
+	cmds = append(cmds, engCmds...)
 
 	homePos := vec.V2(float64(ter.Width)*0.5, float64(ter.Height)*0.5)
 	if s.myHQ != nil {
@@ -939,8 +1008,17 @@ func (a *AI) planArmyOrders(
 				}
 			}
 			score := sec.FlagPos.Dist(homePos) + a.sectorJitter[sec.ID]
+			if s.powerSectorIDs[sec.ID] {
+				score -= 310.0 // Power Stations are the lifeblood of energy flow!
+			}
 			if s.factorySectorIDs[sec.ID] {
 				score -= 240.0
+			}
+			if s.repairSectorIDs[sec.ID] {
+				score -= 130.0
+			}
+			if s.radarSectorIDs[sec.ID] {
+				score -= 110.0
 			}
 			if sec.Owner < 0 {
 				score -= 95.0

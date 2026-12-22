@@ -25,6 +25,7 @@ const (
 	CmdSetRally
 	CmdToggleRepeat
 	CmdBuildDefence
+	CmdRepair
 	// Sandbox commands (still routed through Command so determinism and replay stay intact)
 	CmdSandboxSpawn
 	CmdSandboxBlast
@@ -82,6 +83,7 @@ const (
 	BehaviorYielding
 	BehaviorReturning
 	BehaviorUnwedging
+	BehaviorRepairing
 )
 
 func (b UnitBehavior) String() string {
@@ -104,6 +106,8 @@ func (b UnitBehavior) String() string {
 		return "Returning"
 	case BehaviorUnwedging:
 		return "Unwedging"
+	case BehaviorRepairing:
+		return "Repairing"
 	default:
 		return "Idle"
 	}
@@ -119,6 +123,7 @@ const (
 	OrderAttackUnit
 	OrderAttackGround
 	OrderPatrol
+	OrderRepair
 )
 
 // Order is a single queued or active unit command.
@@ -214,9 +219,15 @@ type UnitSnapshot struct {
 	FallProgress        float64    // 0..1 tipping animation progress for felled trees (PartTreeFallen)
 	PrevFallProgress    float64
 	IsFactory           bool
-	IsHQ              bool
-	Indestructible    bool
-	SectorID          int      // home/associated sector ID for HQs and sector factories (-1 otherwise)
+	IsHQ                bool
+	Indestructible      bool
+	Collapsed           bool   // true when a destructible facility module is reduced to a repairable rubble shell (offline until 100% HP)
+	FacilityID          int    // owning multi-building FacilityComplex ID (0 for standalone HQ/turrets/mobile units)
+	FacilityKind        string // "vehicle_factory", "robot_factory", "power_station", "radar", "repair_facility"
+	FacilityEfficiency  float64 // 0..1 live complex output ratio (surviving modules / total modules)
+	FacilityAlive       int     // intact online modules in this complex
+	FacilityTotal       int     // total modules in this complex
+	SectorID            int     // home/associated sector ID for HQs and sector facilities (-1 otherwise)
 	BuildQueue        []string // queued unit type keys for factories/HQs (max 5)
 	RepeatQueue       bool     // true when factory loops completed units back to queue tail
 	BuildDrawRate     float64  // flow/sec currently drawn by this factory or under-construction turret
@@ -315,6 +326,50 @@ type DominationStatus struct {
 	TotalSec     float64 // total hold requirement (e.g. 60 s)
 }
 
+// FacilitySnapshot is a read-only view of one multi-building sector facility complex.
+type FacilitySnapshot struct {
+	ID               int
+	Kind             string
+	Name             string
+	SectorID         int
+	Team             int
+	Center           vec.Vec2
+	ModuleIDs        []uint32
+	AliveModules     int
+	TotalModules     int
+	Efficiency       float64 // 0..1 surviving module output ratio
+	PowerOutput      float64 // live energy/s (Power Station)
+	MaxPowerOutput   float64
+	RadarRadius      float64 // live sweep radius (Radar Complex)
+	MaxRadarRadius   float64
+	ActiveRepairBays int // intact bay slots (Repair Facility)
+	BuildQueue       []string
+	BuildProgress    float64
+	BuildTimeLeftSec float64
+	BuildDrawRate    float64
+	RepeatQueue      bool
+	RallyPos         vec.Vec2
+	HasRally         bool
+}
+
+// RadarZoneSnapshot describes an active friendly/enemy Radar sweep circle.
+type RadarZoneSnapshot struct {
+	FacilityID int
+	Team       int
+	Center     vec.Vec2
+	Radius     float64
+}
+
+// RepairLinkSnapshot describes an active repair/welding beam between a Repair Bay or Engineer and its target.
+type RepairLinkSnapshot struct {
+	SourceID  uint32
+	TargetID  uint32
+	SourcePos vec.Vec2
+	TargetPos vec.Vec2
+	Team      int
+	FreeBay   bool // true for Repair Facility bay, false for flow-costing Engineer
+}
+
 // View is the read-only interface exposed by sim to the client renderer and UI.
 type View interface {
 	Tick() int64
@@ -332,6 +387,9 @@ type View interface {
 	Winner() int // -1 ongoing, 0 player 0 wins, 1 player 1 wins, 2 draw
 	MatchStats() MatchStatsSnapshot
 	Units() []UnitSnapshot
+	Facilities() []FacilitySnapshot
+	RadarZones() []RadarZoneSnapshot
+	RepairLinks() []RepairLinkSnapshot
 	Bridges() []BridgeSnapshot
 	Projectiles() []ProjectileSnapshot
 	RecentBlasts() []BlastEvent
@@ -411,8 +469,11 @@ func (v *StaticView) CanBuildUnit(player int, typeKey string) (bool, float64, st
 func (v *StaticView) CanPlaceDefence(player int, typeKey string, pos vec.Vec2) (bool, string) {
 	return false, "Static map viewer"
 }
-func (v *StaticView) HQAlive(player int) bool { return true }
-func (v *StaticView) Winner() int             { return -1 }
+func (v *StaticView) HQAlive(player int) bool          { return true }
+func (v *StaticView) Winner() int                      { return -1 }
+func (v *StaticView) Facilities() []FacilitySnapshot   { return nil }
+func (v *StaticView) RadarZones() []RadarZoneSnapshot  { return nil }
+func (v *StaticView) RepairLinks() []RepairLinkSnapshot { return nil }
 func (v *StaticView) Units() []UnitSnapshot {
 	if v.terrain == nil {
 		return nil

@@ -741,7 +741,25 @@ func rebalancePostRoadObjectives(
 		return di < dj
 	})
 
-	// 1. Optional post-road factory re-pairing on the exact constructed road/bridge network!
+	// 1. Optional post-road multi-facility sector assignment via explicit probability tables!
+	//
+	// Table A — Factory Sector Co-Location Probabilities (every factory is 1 larger building):
+	//   30% Factory only
+	//   30% Factory + Local Power Supply (+6/s, 1 building)
+	//   20% Factory + Repair Facility (2 simultaneous bays, 1 building)
+	//   12% Factory + Local Power Supply (+6/s) + Repair Facility
+	//    8% Factory + Radar Station (220u, 1 building)
+	//
+	// Table B — Non-Factory Sector Archetype Probabilities (Open/Elevated vs Town/Hub terrain):
+	//   Standalone Radar Station (1 bldg):       36% open/elevated  |   8% town/hub
+	//   Standalone Power Plant (2-3 bldgs):      18% open/elevated  |  12% town/hub
+	//   Standalone Repair Facility (1 bldg):     10% open/elevated  |  14% town/hub
+	//   Bonus Factory Hub (rolls Table A):        6% open/elevated  |  22% town/hub
+	//   Local Power Supply + Repair Outpost:      6% open/elevated  |  12% town/hub
+	//   Plain Flag Sector:                       24% open/elevated  |  32% town/hub
+	//
+	// PowerOutput is stamped directly onto each Power Supply / Standalone Power Plant in map.json
+	// at generation time (not derived from map size at runtime).
 	var matchedPairs [][2]int
 	var contestedFacs []int
 	if reassignFactories {
@@ -749,71 +767,368 @@ func rebalancePostRoadObjectives(
 		for i := range zl.Zones {
 			zl.Zones[i].HasFactory = false
 			zl.Zones[i].FactoryKind = ""
+			zl.Zones[i].Facilities = nil
 		}
 
+		// Score terrain openness & elevation for every neutral sector so Standalone Radars strongly
+		// favor open/elevated ground!
+		neutralElevs := make([]float64, 0, len(neutral))
+		zoneElev := make([]float64, n)
+		for _, zi := range neutral {
+			hx := clampInt(int(math.Round(zl.Zones[zi].HubPos.X)), 0, gt.W-1)
+			hy := clampInt(int(math.Round(zl.Zones[zi].HubPos.Y)), 0, gt.H-1)
+			h := float64(gt.Heights[hy*gt.W+hx])
+			zoneElev[zi] = h
+			neutralElevs = append(neutralElevs, h)
+		}
+		sort.Float64s(neutralElevs)
+		medianElev := gt.WaterLevel + 4.0
+		if len(neutralElevs) > 0 {
+			medianElev = neutralElevs[len(neutralElevs)/2]
+		}
+		isOpenElevated := func(zi int) bool {
+			return zl.Zones[zi].PlannedBuildings <= 1 || zoneElev[zi] >= medianElev+1.5
+		}
+
+		makeLocalPower := func() gmSectorFacilityPlan {
+			return gmSectorFacilityPlan{
+				Kind:        mapfmt.FacilityPowerStation,
+				Standalone:  false,
+				PowerOutput: 6.0,
+				Modules:     1,
+			}
+		}
+		rollStandalonePower := func() gmSectorFacilityPlan {
+			// Standalone Power Plants have 2-3 buildings and generate substantially more energy
+			// (explicit map-defined PowerOutput stamped into map.json).
+			if rng.Float64() < 0.55 {
+				return gmSectorFacilityPlan{
+					Kind:        mapfmt.FacilityPowerStation,
+					Standalone:  true,
+					PowerOutput: 20.0,
+					Modules:     3,
+				}
+			}
+			return gmSectorFacilityPlan{
+				Kind:        mapfmt.FacilityPowerStation,
+				Standalone:  true,
+				PowerOutput: 14.0,
+				Modules:     2,
+			}
+		}
+		makeRepair := func() gmSectorFacilityPlan {
+			return gmSectorFacilityPlan{Kind: mapfmt.FacilityRepair, Modules: 1}
+		}
+		makeRadar := func(standalone bool) gmSectorFacilityPlan {
+			return gmSectorFacilityPlan{Kind: mapfmt.FacilityRadar, Standalone: standalone, Modules: 1}
+		}
+
+		// Table A: roll co-located support facilities for a Factory sector.
+		rollFactoryCombo := func(facKind string) []gmSectorFacilityPlan {
+			base := []gmSectorFacilityPlan{{Kind: facKind, Modules: 1}}
+			r := rng.Float64()
+			switch {
+			case r < 0.30:
+				return base
+			case r < 0.60:
+				return append(base, makeLocalPower())
+			case r < 0.80:
+				return append(base, makeRepair())
+			case r < 0.92:
+				return append(base, makeLocalPower(), makeRepair())
+			default:
+				return append(base, makeRadar(false))
+			}
+		}
+
+		// Table B: roll archetype for a non-factory sector based on open/elevated vs town/hub terrain.
+		rollNonFactoryCombo := func(openTerrain bool, nextBonusRobot bool) (plans []gmSectorFacilityPlan, isFac bool, facShortKind string, standaloneRadar bool) {
+			r := rng.Float64()
+			if openTerrain {
+				switch {
+				case r < 0.36:
+					return []gmSectorFacilityPlan{makeRadar(true)}, false, "", true
+				case r < 0.54:
+					return []gmSectorFacilityPlan{rollStandalonePower()}, false, "", false
+				case r < 0.64:
+					return []gmSectorFacilityPlan{makeRepair()}, false, "", false
+				case r < 0.70:
+					fk, sk := mapfmt.FacilityVehicleFactory, "vehicle"
+					if nextBonusRobot {
+						fk, sk = mapfmt.FacilityRobotFactory, "robot"
+					}
+					return rollFactoryCombo(fk), true, sk, false
+				case r < 0.76:
+					return []gmSectorFacilityPlan{makeLocalPower(), makeRepair()}, false, "", false
+				default:
+					return nil, false, "", false
+				}
+			}
+			// Town / road-hub terrain weights
+			switch {
+			case r < 0.08:
+				return []gmSectorFacilityPlan{makeRadar(true)}, false, "", true
+			case r < 0.20:
+				return []gmSectorFacilityPlan{rollStandalonePower()}, false, "", false
+			case r < 0.34:
+				return []gmSectorFacilityPlan{makeRepair()}, false, "", false
+			case r < 0.56:
+				fk, sk := mapfmt.FacilityVehicleFactory, "vehicle"
+				if nextBonusRobot {
+					fk, sk = mapfmt.FacilityRobotFactory, "robot"
+				}
+				return rollFactoryCombo(fk), true, sk, false
+			case r < 0.68:
+				return []gmSectorFacilityPlan{makeLocalPower(), makeRepair()}, false, "", false
+			default:
+				return nil, false, "", false
+			}
+		}
+
+		clonePlans := func(src []gmSectorFacilityPlan) []gmSectorFacilityPlan {
+			if len(src) == 0 {
+				return nil
+			}
+			return append([]gmSectorFacilityPlan(nil), src...)
+		}
+
+		applyPlanToZone := func(zi int, plans []gmSectorFacilityPlan, isFac bool, facShortKind string, standaloneRadar bool) {
+			zl.Zones[zi].Facilities = clonePlans(plans)
+			if isFac {
+				zl.Zones[zi].HasFactory = true
+				zl.Zones[zi].FactoryKind = facShortKind
+				if p.CityAmount >= 0.15 && zl.Zones[zi].PlannedBuildings < 2 {
+					zl.Zones[zi].PlannedBuildings = 2
+				}
+			}
+			if standaloneRadar {
+				// Keep standalone open-terrain Radar Stations cleanly out in open ground.
+				zl.Zones[zi].PlannedBuildings = 0
+			}
+		}
+
+		usedZone := make([]bool, n)
 		wantPairs := minInt(target/2, minInt(len(blueSide), len(redSide)))
 		matchedPairs = matchBalancedZonePairs(blueSide, redSide, t0, t1, roadConn, wantPairs)
 
 		placed := 0
 		for k, pr := range matchedPairs {
 			kind := "vehicle"
+			fKind := mapfmt.FacilityVehicleFactory
 			if k%2 == 1 {
 				kind = "robot"
+				fKind = mapfmt.FacilityRobotFactory
 			} else if k == 0 && len(matchedPairs) == 1 && rng.Chance(0.35) {
 				kind = "robot"
+				fKind = mapfmt.FacilityRobotFactory
 			}
+			combo := rollFactoryCombo(fKind)
 			bi, ri := pr[0], pr[1]
-			zl.Zones[bi].HasFactory = true
-			zl.Zones[bi].FactoryKind = kind
-			zl.Zones[ri].HasFactory = true
-			zl.Zones[ri].FactoryKind = kind
-			if p.CityAmount >= 0.15 {
-				if zl.Zones[bi].PlannedBuildings < 2 {
-					zl.Zones[bi].PlannedBuildings = 2
-				}
-				if zl.Zones[ri].PlannedBuildings < 2 {
-					zl.Zones[ri].PlannedBuildings = 2
-				}
-			}
+			applyPlanToZone(bi, combo, true, kind, false)
+			applyPlanToZone(ri, combo, true, kind, false)
+			usedZone[bi] = true
+			usedZone[ri] = true
 			placed += 2
 		}
 
-		// Fill remaining slots (odd target or lopsided flank count) strictly in contested central zones.
+		// Fill remaining core factory slots strictly in contested central zones.
 		for _, mi := range midSide {
 			if placed >= target {
 				break
 			}
 			kind := "vehicle"
+			fKind := mapfmt.FacilityVehicleFactory
 			if placed%2 == 1 {
 				kind = "robot"
+				fKind = mapfmt.FacilityRobotFactory
 			}
-			zl.Zones[mi].HasFactory = true
-			zl.Zones[mi].FactoryKind = kind
-			if p.CityAmount >= 0.15 && zl.Zones[mi].PlannedBuildings < 2 {
-				zl.Zones[mi].PlannedBuildings = 2
-			}
+			combo := rollFactoryCombo(fKind)
+			applyPlanToZone(mi, combo, true, kind, false)
+			usedZone[mi] = true
 			contestedFacs = append(contestedFacs, mi)
 			placed++
 		}
 
-		// Zero-factory guard: if extreme terrain left 0 factories despite neutral zones existing,
-		// place 1-2 factories on the most balanced reachable neutral zones!
+		// Zero-factory guard: ensure at least 1-2 factories exist whenever neutral zones exist.
 		if placed == 0 {
 			byBal := append([]int(nil), neutral...)
 			sort.Slice(byBal, func(i, j int) bool {
-				di := math.Abs(t0[byBal[i]] - t1[byBal[i]])
-				dj := math.Abs(t0[byBal[j]] - t1[byBal[j]])
-				return di < dj
+				return math.Abs(t0[byBal[i]]-t1[byBal[i]]) < math.Abs(t0[byBal[j]]-t1[byBal[j]])
 			})
 			cnt := minInt(len(byBal), 2)
 			for i := 0; i < cnt; i++ {
 				zi := byBal[i]
-				zl.Zones[zi].HasFactory = true
-				zl.Zones[zi].FactoryKind = "vehicle"
-				if p.CityAmount >= 0.15 && zl.Zones[zi].PlannedBuildings < 2 {
-					zl.Zones[zi].PlannedBuildings = 2
-				}
+				applyPlanToZone(zi, rollFactoryCombo(mapfmt.FacilityVehicleFactory), true, "vehicle", false)
+				usedZone[zi] = true
 				contestedFacs = append(contestedFacs, zi)
+			}
+		}
+
+		filterFree := func(in []int) []int {
+			out := make([]int, 0, len(in))
+			for _, zi := range in {
+				if !usedZone[zi] {
+					out = append(out, zi)
+				}
+			}
+			return out
+		}
+		registerPairTargets := func(bi, ri int) {
+			sharedOwn := 0.5 * (t0[bi] + t1[ri])
+			sharedOpp := 0.5 * (t1[bi] + t0[ri])
+			tgt.HasFactoryTarget[bi] = true
+			tgt.FactorySide[bi] = 0
+			tgt.FactoryTargetOwn[bi] = sharedOwn
+			tgt.FactoryTargetOpp[bi] = sharedOpp
+			tgt.HasFactoryTarget[ri] = true
+			tgt.FactorySide[ri] = 1
+			tgt.FactoryTargetOwn[ri] = sharedOwn
+			tgt.FactoryTargetOpp[ri] = sharedOpp
+		}
+		registerContestedTarget := func(zi int) {
+			midT := 0.5 * (t0[zi] + t1[zi])
+			tgt.HasFactoryTarget[zi] = true
+			tgt.FactorySide[zi] = 2
+			tgt.FactoryTargetOwn[zi] = midT
+			tgt.FactoryTargetOpp[zi] = midT
+		}
+
+		// 1B. Guarantee at least 1 Standalone Multi-Building Power Plant pair (or 1 contested central
+		// Standalone Power Plant on compact maps) so Power-Station economy is always strongly anchored.
+		bFree := filterFree(blueSide)
+		rFree := filterFree(redSide)
+		mFree := filterFree(midSide)
+		if len(bFree) > 0 && len(rFree) > 0 {
+			pPair := matchBalancedZonePairs(bFree, rFree, t0, t1, roadConn, 1)
+			if len(pPair) == 1 {
+				sp := []gmSectorFacilityPlan{rollStandalonePower()}
+				bi, ri := pPair[0][0], pPair[0][1]
+				applyPlanToZone(bi, sp, false, "", false)
+				applyPlanToZone(ri, sp, false, "", false)
+				usedZone[bi] = true
+				usedZone[ri] = true
+				registerPairTargets(bi, ri)
+			}
+		} else if len(mFree) > 0 {
+			mi := mFree[0]
+			applyPlanToZone(mi, []gmSectorFacilityPlan{rollStandalonePower()}, false, "", false)
+			usedZone[mi] = true
+			registerContestedTarget(mi)
+		}
+
+		// 1C. Roll remaining free mirrored pairs & contested neutral sectors from Table B!
+		bFree = filterFree(blueSide)
+		rFree = filterFree(redSide)
+		bonusIdx := 0
+		if kRem := minInt(len(bFree), len(rFree)); kRem > 0 {
+			remPairs := matchBalancedZonePairs(bFree, rFree, t0, t1, roadConn, kRem)
+			for _, pr := range remPairs {
+				bi, ri := pr[0], pr[1]
+				openPair := isOpenElevated(bi) || isOpenElevated(ri)
+				plans, isFac, shortKind, isStandaloneRad := rollNonFactoryCombo(openPair, bonusIdx%2 == 1)
+				if len(plans) > 0 {
+					applyPlanToZone(bi, plans, isFac, shortKind, isStandaloneRad)
+					applyPlanToZone(ri, plans, isFac, shortKind, isStandaloneRad)
+					registerPairTargets(bi, ri)
+					if isFac {
+						matchedPairs = append(matchedPairs, pr)
+						bonusIdx++
+					}
+				}
+				usedZone[bi] = true
+				usedZone[ri] = true
+			}
+		}
+		for _, zi := range neutral {
+			if usedZone[zi] {
+				continue
+			}
+			plans, isFac, shortKind, isStandaloneRad := rollNonFactoryCombo(isOpenElevated(zi), bonusIdx%2 == 1)
+			if len(plans) > 0 {
+				applyPlanToZone(zi, plans, isFac, shortKind, isStandaloneRad)
+				registerContestedTarget(zi)
+				if isFac {
+					contestedFacs = append(contestedFacs, zi)
+					bonusIdx++
+				}
+			}
+			usedZone[zi] = true
+		}
+
+		// 1D. Soft minimum guarantees on medium+ maps (>= 6 neutral sectors):
+		// ensure at least 1 Standalone Radar (preferring highest/most open plain sector) and 1 Repair Facility exist.
+		countKind := func(kind string) int {
+			c := 0
+			for _, zi := range neutral {
+				for _, fp := range zl.Zones[zi].Facilities {
+					if fp.Kind == kind {
+						c++
+					}
+				}
+			}
+			return c
+		}
+		if len(neutral) >= 6 && countKind(mapfmt.FacilityRadar) == 0 {
+			// Pass 1: promote the highest/most open plain sector to a Standalone Radar Station.
+			bestZ := -1
+			bestScore := -1e9
+			for _, zi := range neutral {
+				if len(zl.Zones[zi].Facilities) > 0 {
+					continue
+				}
+				sc := zoneElev[zi]*2.0 - float64(zl.Zones[zi].PlannedBuildings)*4.0 - math.Abs(t0[zi]-t1[zi])*0.01
+				if sc > bestScore {
+					bestScore = sc
+					bestZ = zi
+				}
+			}
+			// Pass 2: if every sector already rolled a facility, convert the most open/elevated
+			// non-factory, non-standalone-power sector into a Standalone Radar Station.
+			if bestZ < 0 {
+				for _, zi := range neutral {
+					if zl.Zones[zi].HasFactory {
+						continue
+					}
+					hasStandalonePow := false
+					for _, fp := range zl.Zones[zi].Facilities {
+						if fp.Kind == mapfmt.FacilityPowerStation && fp.Standalone {
+							hasStandalonePow = true
+							break
+						}
+					}
+					if hasStandalonePow {
+						continue
+					}
+					sc := zoneElev[zi]*2.0 - float64(zl.Zones[zi].PlannedBuildings)*4.0 - math.Abs(t0[zi]-t1[zi])*0.01
+					if sc > bestScore {
+						bestScore = sc
+						bestZ = zi
+					}
+				}
+			}
+			if bestZ >= 0 {
+				applyPlanToZone(bestZ, []gmSectorFacilityPlan{makeRadar(true)}, false, "", true)
+				registerContestedTarget(bestZ)
+			} else if len(neutral) > 0 {
+				// Pass 3 (tiny/all-core fallback): co-locate a Radar on the most open neutral sector.
+				bestZ = neutral[0]
+				for _, zi := range neutral {
+					if zoneElev[zi] > zoneElev[bestZ] {
+						bestZ = zi
+					}
+				}
+				zl.Zones[bestZ].Facilities = append(zl.Zones[bestZ].Facilities, makeRadar(false))
+			}
+		}
+		if len(neutral) >= 6 && countKind(mapfmt.FacilityRepair) == 0 {
+			// Attach a Repair Facility to the first factory sector pair (or a contested factory).
+			if len(matchedPairs) > 0 {
+				bi, ri := matchedPairs[0][0], matchedPairs[0][1]
+				zl.Zones[bi].Facilities = append(zl.Zones[bi].Facilities, makeRepair())
+				zl.Zones[ri].Facilities = append(zl.Zones[ri].Facilities, makeRepair())
+			} else if len(contestedFacs) > 0 {
+				zi := contestedFacs[0]
+				zl.Zones[zi].Facilities = append(zl.Zones[zi].Facilities, makeRepair())
 			}
 		}
 	} else {

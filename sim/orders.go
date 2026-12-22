@@ -261,6 +261,51 @@ func (w *World) issueOrderCommand(cmd Command) {
 		}
 		return
 
+	case CmdRepair:
+		for _, u := range targets {
+			if !w.gd.Units.Units[u.TypeKey].IsEngineer {
+				continue
+			}
+			tid := cmd.TargetUnitID
+			var tgt *Unit
+			if tid != 0 {
+				if cand := w.units[tid]; w.isValidEngineerRepairTarget(u, cand) {
+					tgt = cand
+				}
+			}
+			if tgt == nil {
+				// Fallback: pick nearest valid repair target within 18u of click position.
+				bestD := 18.0 * 18.0
+				for _, oid := range w.order {
+					cand := w.units[oid]
+					if !w.isValidEngineerRepairTarget(u, cand) {
+						continue
+					}
+					if dSq := cand.Pos.DistSq(cmd.Target); dSq < bestD {
+						bestD = dSq
+						tgt = cand
+					}
+				}
+			}
+			if tgt == nil {
+				continue
+			}
+			ord := Order{
+				Kind:         OrderRepair,
+				Target:       tgt.Pos,
+				TargetUnitID: tgt.ID,
+			}
+			if cmd.Queue && u.order.Kind != OrderNone {
+				u.orderQueue = append(u.orderQueue, ord)
+				continue
+			}
+			u.orderQueue = u.orderQueue[:0]
+			u.patrolRoute = u.patrolRoute[:0]
+			u.patrolIdx = 0
+			w.startUnitOrder(u, ord, tgt.Pos, false)
+		}
+		return
+
 	case CmdPatrol:
 		w.issueGroupPatrolOrder(targets, cmd.Target, cmd.Queue, cmd.FullSpeed)
 		return
@@ -603,6 +648,7 @@ func (w *World) startUnitOrder(u *Unit, ord Order, dest vec.Vec2, inFormation bo
 	u.hasTacticalGoal = false
 	u.tacticalGoalKind = BehaviorIdle
 	u.hasCombatMove = false
+	u.repairTargetID = 0
 	u.excursionActive = false
 	u.idleDriveActive = false
 	u.repathCooldown = 0
@@ -657,6 +703,7 @@ func (w *World) clearUnitOrder(u *Unit) {
 	u.hasTacticalGoal = false
 	u.tacticalGoalKind = BehaviorIdle
 	u.hasCombatMove = false
+	u.repairTargetID = 0
 	u.excursionActive = false
 	u.yieldTimer = 0
 	u.idleDriveActive = false

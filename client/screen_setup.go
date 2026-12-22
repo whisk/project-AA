@@ -450,7 +450,7 @@ func (st *setupScreenState) draw(
 		prevRow := col.CutTopPx(prevSize)
 		prevBox := ui.R(prevRow.X+(prevRow.W-prevSize)*0.5, prevRow.Y, prevSize, prevSize)
 		if ctx.RectVisible(prevBox) {
-			rl.DrawRectangle(int32(prevBox.X), int32(prevBox.Y), int32(prevBox.W), int32(prevBox.H), rl.NewColor(10, 14, 20, 235))
+			ctx.Box(prevBox, ctx.Style.BarBg, rl.Blank)
 			if st.hasPreviewTex {
 				tw := float32(st.previewTex.Width)
 				th := float32(st.previewTex.Height)
@@ -460,7 +460,7 @@ func (st *setupScreenState) draw(
 				rl.DrawTexturePro(st.previewTex, rl.NewRectangle(0, 0, tw, th), dst, rl.NewVector2(0, 0), 0, rl.White)
 			}
 			if st.previewLoading {
-				rl.DrawRectangle(int32(prevBox.X), int32(prevBox.Y), int32(prevBox.W), int32(prevBox.H), rl.NewColor(8, 12, 18, 165))
+				ctx.Box(prevBox, rl.NewColor(8, 12, 18, 165), rl.Blank)
 				dots := int(st.previewAnimT*3.0) % 4
 				ctx.CenteredBoldLabel(prevBox, "Generating preview"+"..."[:dots], 13, accent)
 			} else if st.previewErr != "" {
@@ -468,7 +468,7 @@ func (st *setupScreenState) draw(
 			} else if !st.hasPreviewTex {
 				ctx.CenteredLabel(prevBox, "No preview loaded", 12, ctx.Style.TextMuted)
 			}
-			rl.DrawRectangleLines(int32(prevBox.X), int32(prevBox.Y), int32(prevBox.W), int32(prevBox.H), ctx.Style.PanelBorder)
+			ctx.Box(prevBox, rl.Blank, ctx.Style.PanelBorder)
 		}
 
 		if st.previewPkg != nil {
